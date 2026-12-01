@@ -1,0 +1,221 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use amulator_display::DisplayInputEvent;
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+use crate::device::VirtioDevice;
+use crate::queue::VirtQueue;
+
+const VIRTIO_ID_INPUT: u32 = 18;
+const QUEUE_MAX_SIZES: &[u16] = &[64, 16]; // 0 = eventq, 1 = statusq
+
+// Linux input event types
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+
+#[derive(Debug, Clone, Copy)]
+pub enum InputKind {
+    Keyboard,
+    Tablet,
+}
+
+/// VirtIO input device (`virtio-input`, device ID 18) for keyboard or absolute pointer (tablet).
+pub struct VirtioInput {
+    mem: Arc<GuestMemoryMmap>,
+    kind: InputKind,
+    pending: Arc<Mutex<VecDeque<[u8; 8]>>>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    config_select: u8,
+    config_subsel: u8,
+}
+
+impl VirtioInput {
+    pub fn new(mem: Arc<GuestMemoryMmap>, kind: InputKind) -> Self {
+        Self {
+            mem,
+            kind,
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+            waker: None,
+            config_select: 0,
+            config_subsel: 0,
+        }
+    }
+
+    pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.waker = Some(waker);
+    }
+
+    /// Returns a thread-safe handle to push `DisplayInputEvent`s from the window thread.
+    pub fn event_handle(&self, waker: Arc<dyn Fn() + Send + Sync>) -> InputEventHandle {
+        InputEventHandle {
+            kind: self.kind,
+            pending: self.pending.clone(),
+            waker,
+        }
+    }
+
+    fn drain_events(&mut self, eventq: &mut VirtQueue) -> bool {
+        if !eventq.ready {
+            return false;
+        }
+        let mut raised = false;
+        while eventq.has_avail(self.mem.as_ref()) {
+            let Some(ev) = self.pending.lock().unwrap().pop_front() else {
+                break;
+            };
+            let Ok(Some(chain)) = eventq.pop_avail(self.mem.as_ref()) else {
+                break;
+            };
+            let mut written = 0u32;
+            if let Some(d) = chain.descs.iter().find(|d| d.is_write && d.len >= 8) {
+                if self.mem.write_slice(&ev, GuestAddress(d.addr)).is_ok() {
+                    written = 8;
+                }
+            }
+            if eventq
+                .push_used(self.mem.as_ref(), chain.head_idx, written)
+                .is_ok()
+            {
+                raised = true;
+            }
+        }
+        raised
+    }
+}
+
+/// Thread-safe handle for pushing window input events to a `VirtioInput` device.
+#[derive(Clone)]
+pub struct InputEventHandle {
+    kind: InputKind,
+    pending: Arc<Mutex<VecDeque<[u8; 8]>>>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl InputEventHandle {
+    pub fn push(&self, ev: DisplayInputEvent) {
+        let mut q = self.pending.lock().unwrap();
+        match (self.kind, ev) {
+            (InputKind::Keyboard, DisplayInputEvent::Key { keycode, pressed }) => {
+                q.push_back(encode_ev(EV_KEY, keycode, i32::from(pressed)));
+                q.push_back(encode_ev(EV_SYN, 0, 0));
+                drop(q);
+                (self.waker)();
+            }
+            (InputKind::Tablet, DisplayInputEvent::PointerMove { x_norm, y_norm }) => {
+                q.push_back(encode_ev(EV_ABS, 0 /* ABS_X */, i32::from(x_norm)));
+                q.push_back(encode_ev(EV_ABS, 1 /* ABS_Y */, i32::from(y_norm)));
+                q.push_back(encode_ev(EV_SYN, 0, 0));
+                drop(q);
+                (self.waker)();
+            }
+            (InputKind::Tablet, DisplayInputEvent::PointerButton { button, pressed }) => {
+                q.push_back(encode_ev(EV_KEY, button, i32::from(pressed)));
+                q.push_back(encode_ev(EV_SYN, 0, 0));
+                drop(q);
+                (self.waker)();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn encode_ev(ev_type: u16, code: u16, value: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0..2].copy_from_slice(&ev_type.to_le_bytes());
+    b[2..4].copy_from_slice(&code.to_le_bytes());
+    b[4..8].copy_from_slice(&value.to_le_bytes());
+    b
+}
+
+impl VirtioDevice for VirtioInput {
+    fn device_type(&self) -> u32 {
+        VIRTIO_ID_INPUT
+    }
+
+    fn features(&self) -> u64 {
+        0
+    }
+
+    fn queue_max_sizes(&self) -> &[u16] {
+        QUEUE_MAX_SIZES
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        let mut cfg = [0u8; 136];
+        cfg[0] = self.config_select;
+        cfg[1] = self.config_subsel;
+
+        // virtio_input_config: select=1 (ID_NAME), 2 (ID_SERIAL), 0x11 (EV_BITS), 0x12 (ABS_INFO)
+        match (self.config_select, self.config_subsel, self.kind) {
+            (0x01, 0, InputKind::Keyboard) => {
+                let name = b"Amulator Keyboard";
+                cfg[2] = name.len() as u8;
+                cfg[8..8 + name.len()].copy_from_slice(name);
+            }
+            (0x01, 0, InputKind::Tablet) => {
+                let name = b"Amulator Tablet";
+                cfg[2] = name.len() as u8;
+                cfg[8..8 + name.len()].copy_from_slice(name);
+            }
+            (0x11, 1, InputKind::Keyboard) => {
+                // EV_KEY bitmap: keys 1..=120
+                cfg[2] = 16;
+                cfg[8..24].fill(0xff);
+            }
+            (0x11, 1, InputKind::Tablet) => {
+                // EV_KEY bitmap: BTN_LEFT/RIGHT/MIDDLE (0x110..0x112 => byte 0x22)
+                cfg[2] = 40;
+                cfg[8 + 0x22] = 0x07;
+            }
+            (0x11, 3, InputKind::Tablet) => {
+                // EV_ABS bitmap: ABS_X (0), ABS_Y (1)
+                cfg[2] = 1;
+                cfg[8] = 0x03;
+            }
+            (0x12, 0 | 1, InputKind::Tablet) => {
+                // virtio_input_absinfo: min=0, max=32767
+                cfg[2] = 20;
+                cfg[12..16].copy_from_slice(&32767i32.to_le_bytes());
+            }
+            _ => {}
+        }
+
+        for (i, byte) in data.iter_mut().enumerate() {
+            let idx = offset.saturating_add(i as u64) as usize;
+            *byte = cfg.get(idx).copied().unwrap_or(0);
+        }
+    }
+
+    fn write_config(&mut self, offset: u64, data: &[u8]) {
+        for (i, &b) in data.iter().enumerate() {
+            match offset + i as u64 {
+                0 => self.config_select = b,
+                1 => self.config_subsel = b,
+                _ => {}
+            }
+        }
+    }
+
+    fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue]) -> bool {
+        match queue_idx {
+            0 => self.drain_events(&mut queues[0]),
+            1 => {
+                while let Ok(Some(c)) = queues[1].pop_avail(self.mem.as_ref()) {
+                    let _ = queues[1].push_used(self.mem.as_ref(), c.head_idx, 0);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn poll(&mut self, queues: &mut [VirtQueue]) -> bool {
+        if let Some(q) = queues.get_mut(0) {
+            self.drain_events(q)
+        } else {
+            false
+        }
+    }
+}

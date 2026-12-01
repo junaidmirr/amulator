@@ -58,9 +58,11 @@ impl VirtioPci {
     fn config_dword(&self, reg: u16) -> u32 {
         let dev_id = 0x1040u16.wrapping_add(self.device.device_type() as u16);
         let class_rev = match self.device.device_type() {
-            1 => 0x0200_0001, // Network controller, rev 1
-            2 => 0x0180_0001, // Mass storage controller, rev 1
-            _ => 0x00ff_0001, // Misc / RNG, rev 1
+            1 => 0x0200_0001,  // Network controller, rev 1
+            2 => 0x0180_0001,  // Mass storage controller, rev 1
+            16 => 0x0300_0001, // Display controller, rev 1
+            18 => 0x0980_0001, // Input device controller, rev 1
+            _ => 0x00ff_0001,  // Misc / RNG, rev 1
         };
         match reg {
             0x00 => u32::from(VIRTIO_PCI_VENDOR) | (u32::from(dev_id) << 16),

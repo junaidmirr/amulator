@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 amulator-devices.workspace = true
+amulator-display.workspace = true
 amulator-hv.workspace = true
 amulator-net.workspace = true
 amulator-virtio.workspace = true

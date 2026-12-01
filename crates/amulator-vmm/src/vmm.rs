@@ -9,10 +9,12 @@ use amulator_devices::{
     set_current_vcpu_id, Bus, LapicCluster, PciHostBridge, Pic8259, Pit8254, Uart8250, COM1_IRQ,
     COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
 };
+use amulator_display::{DisplayInputEvent, DisplaySink};
 use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
 use amulator_net::{NetBackend, PortForward, SlirpBackend};
 use amulator_virtio::{
-    VirtioBlk, VirtioDevice, VirtioMmio, VirtioNet, VirtioPci, VirtioRng, VirtioTransport,
+    InputKind, VirtioBlk, VirtioDevice, VirtioGpu, VirtioInput, VirtioMmio, VirtioNet, VirtioPci,
+    VirtioRng, VirtioTransport,
 };
 use tracing::{debug, warn};
 
@@ -74,20 +76,24 @@ pub struct DiskConfig {
 #[derive(Debug, Clone)]
 pub struct BootConfig {
     pub ram_size: usize,
-    pub disk: Option<DiskConfig>,
+    pub disks: Vec<DiskConfig>,
     pub net_forwards: Vec<PortForward>,
     pub transport: TransportKind,
     pub cpus: u8,
+    pub display_width: u32,
+    pub display_height: u32,
 }
 
 impl Default for BootConfig {
     fn default() -> Self {
         Self {
             ram_size: DEFAULT_LINUX_RAM_SIZE,
-            disk: None,
+            disks: Vec::new(),
             net_forwards: Vec::new(),
             transport: TransportKind::Mmio,
             cpus: 1,
+            display_width: 1080,
+            display_height: 1920,
         }
     }
 }
@@ -436,6 +442,7 @@ pub fn boot_linux<H: Hypervisor>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn boot_linux_with_config<H: Hypervisor>(
     hv: &H,
     kernel: &[u8],
@@ -444,6 +451,23 @@ pub fn boot_linux_with_config<H: Hypervisor>(
     config: &BootConfig,
     serial_out: Box<dyn Write + Send>,
     rx: Option<&mpsc::Receiver<Vec<u8>>>,
+) -> Result<RunStats> {
+    boot_linux_with_display(
+        hv, kernel, initrd, cmdline, config, serial_out, rx, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn boot_linux_with_display<H: Hypervisor>(
+    hv: &H,
+    kernel: &[u8],
+    initrd: Option<&[u8]>,
+    cmdline: &str,
+    config: &BootConfig,
+    serial_out: Box<dyn Write + Send>,
+    rx: Option<&mpsc::Receiver<Vec<u8>>>,
+    display_sink: Option<Arc<dyn DisplaySink>>,
+    input_rx: Option<mpsc::Receiver<DisplayInputEvent>>,
 ) -> Result<RunStats> {
     let mut vm = hv.create_vm()?;
     let mut mem = GuestMemory::new(config.ram_size)?;
@@ -459,14 +483,24 @@ pub fn boot_linux_with_config<H: Hypervisor>(
         full_cmdline.push_str(&format!(
             " virtio_mmio.device=4K@0x{VIRTIO_MMIO_BASE:x}:{VIRTIO_RNG_IRQ}"
         ));
-        if config.disk.is_some() {
-            full_cmdline.push_str(&format!(
-                " virtio_mmio.device=4K@0x{VIRTIO_BLK_ADDR:x}:{VIRTIO_BLK_IRQ}"
-            ));
-        }
         full_cmdline.push_str(&format!(
             " virtio_mmio.device=4K@0x{VIRTIO_NET_ADDR:x}:{VIRTIO_NET_IRQ}"
         ));
+        for idx in 0..config.disks.len() {
+            let addr = VIRTIO_BLK_ADDR + (idx as u64 + 2) * 0x1000;
+            let irq = if idx == 0 {
+                VIRTIO_BLK_IRQ
+            } else {
+                10 + (idx as u8 - 1)
+            };
+            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{addr:x}:{irq}"));
+        }
+        if display_sink.is_some() {
+            let base = VIRTIO_BLK_ADDR + (config.disks.len() as u64 + 2) * 0x1000;
+            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{base:x}:12"));
+            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{:x}:14", base + 0x1000));
+            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{:x}:15", base + 0x2000));
+        }
     }
 
     let num_cpus = config.cpus.max(1);
@@ -508,25 +542,9 @@ pub fn boot_linux_with_config<H: Hypervisor>(
         VIRTIO_RNG_IRQ,
         Box::new(VirtioRng::new(mem.mmap())),
     );
-    if let Some(ref disk) = config.disk {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(!disk.read_only)
-            .open(&disk.path)
-            .map_err(VmmError::Alloc)?;
-        let blk = VirtioBlk::new(mem.mmap(), file, disk.read_only).map_err(VmmError::Alloc)?;
-        blk.set_waker(waker_fn.clone());
-        register_virtio(
-            2,
-            VIRTIO_BLK_ADDR,
-            VIRTIO_PCI_BAR_BASE + 0x1000,
-            VIRTIO_BLK_IRQ,
-            Box::new(blk),
-        );
-    }
     let net_backend: Box<dyn NetBackend> = match SlirpBackend::new(&config.net_forwards) {
         Ok(mut slirp) => {
-            slirp.set_rx_waker(waker_fn);
+            slirp.set_rx_waker(waker_fn.clone());
             Box::new(slirp)
         }
         Err(err) => {
@@ -535,12 +553,76 @@ pub fn boot_linux_with_config<H: Hypervisor>(
         }
     };
     register_virtio(
-        3,
+        2,
         VIRTIO_NET_ADDR,
-        VIRTIO_PCI_BAR_BASE + 0x2000,
+        VIRTIO_PCI_BAR_BASE + 0x1000,
         VIRTIO_NET_IRQ,
         Box::new(VirtioNet::new(mem.mmap(), net_backend)),
     );
+    for (idx, disk) in config.disks.iter().enumerate() {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(!disk.read_only)
+            .open(&disk.path)
+            .map_err(VmmError::Alloc)?;
+        let blk = VirtioBlk::new(mem.mmap(), file, disk.read_only).map_err(VmmError::Alloc)?;
+        blk.set_waker(waker_fn.clone());
+        let mmio_addr = VIRTIO_BLK_ADDR + (idx as u64 + 2) * 0x1000;
+        let bar0 = VIRTIO_PCI_BAR_BASE + (idx as u32 + 2) * 0x1000;
+        let irq = if idx == 0 {
+            VIRTIO_BLK_IRQ
+        } else {
+            10 + (idx as u8 - 1)
+        };
+        register_virtio(3 + idx as u8, mmio_addr, bar0, irq, Box::new(blk));
+    }
+
+    if let Some(sink) = display_sink {
+        let base_slot = 3 + config.disks.len() as u8;
+        let base_mmio = VIRTIO_BLK_ADDR + (config.disks.len() as u64 + 2) * 0x1000;
+        let base_bar = VIRTIO_PCI_BAR_BASE + (config.disks.len() as u32 + 2) * 0x1000;
+        register_virtio(
+            base_slot,
+            base_mmio,
+            base_bar,
+            12,
+            Box::new(VirtioGpu::new(
+                mem.mmap(),
+                config.display_width,
+                config.display_height,
+                sink,
+            )),
+        );
+        let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);
+        let tablet = VirtioInput::new(mem.mmap(), InputKind::Tablet);
+        if let Some(rx_ev) = input_rx {
+            let kbd_h = kbd.event_handle(waker_fn.clone());
+            let tab_h = tablet.event_handle(waker_fn.clone());
+            std::thread::Builder::new()
+                .name("amulator-input".to_string())
+                .spawn(move || {
+                    while let Ok(ev) = rx_ev.recv() {
+                        kbd_h.push(ev);
+                        tab_h.push(ev);
+                    }
+                })
+                .map_err(VmmError::Alloc)?;
+        }
+        register_virtio(
+            base_slot + 1,
+            base_mmio + 0x1000,
+            base_bar + 0x1000,
+            14,
+            Box::new(kbd),
+        );
+        register_virtio(
+            base_slot + 2,
+            base_mmio + 0x2000,
+            base_bar + 0x2000,
+            15,
+            Box::new(tablet),
+        );
+    }
 
     let vm = Mutex::new(vm);
     let shutdown = AtomicBool::new(false);

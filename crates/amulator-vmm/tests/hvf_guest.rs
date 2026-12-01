@@ -263,13 +263,14 @@ fn boot_disk_with_opts<F: FnOnce()>(
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let config = BootConfig {
         ram_size: 512 * 1024 * 1024,
-        disk: Some(DiskConfig {
+        disks: vec![DiskConfig {
             path: disk_path,
             read_only: false,
-        }),
+        }],
         net_forwards,
         transport,
         cpus,
+        ..Default::default()
     };
 
     let handle = std::thread::spawn(move || {

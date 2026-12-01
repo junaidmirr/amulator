@@ -2,12 +2,13 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
+use amulator_display::{run_window_loop, DisplayInputEvent, HeadlessDisplay, WindowDisplaySink};
 use amulator_hv::{HvfHypervisor, Hypervisor};
 use amulator_net::PortForward;
 use amulator_vmm::{
-    boot_linux_with_config, run_hello_guest, BootConfig, DiskConfig, GuestMode, StopReason,
+    boot_linux_with_display, run_hello_guest, BootConfig, DiskConfig, GuestMode, StopReason,
     TransportKind,
 };
 use anyhow::{bail, Context, Result};
@@ -29,10 +30,10 @@ struct BootArgs {
     /// Optional path to initrd / initramfs image.
     #[arg(long)]
     initrd: Option<PathBuf>,
-    /// Optional raw disk image for virtio-blk (/dev/vda).
-    #[arg(long)]
-    disk: Option<PathBuf>,
-    /// Attach disk read-only.
+    /// Raw disk image(s) for virtio-blk (/dev/vda, /dev/vdb, ...). Append `:ro` for read-only.
+    #[arg(long = "disk")]
+    disks: Vec<String>,
+    /// Attach first disk read-only.
     #[arg(long)]
     ro: bool,
     /// Guest RAM size (e.g. 256M, 512M, 1G).
@@ -47,6 +48,12 @@ struct BootArgs {
     /// Number of vCPUs.
     #[arg(long, default_value_t = 1)]
     cpus: u8,
+    /// Virtual display resolution (WxH).
+    #[arg(long, default_value = "1080x1920")]
+    display: String,
+    /// Run without opening a GUI window (HeadlessDisplay sink).
+    #[arg(long)]
+    headless: bool,
     /// Kernel command line.
     #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
     cmdline: String,
@@ -177,6 +184,22 @@ fn parse_ram_size(spec: &str) -> Result<usize> {
     val.checked_mul(mult).context("RAM size overflows usize")
 }
 
+fn parse_display_size(spec: &str) -> Result<(u32, u32)> {
+    let (w_str, h_str) = spec
+        .split_once(['x', 'X'])
+        .with_context(|| format!("invalid display size '{spec}' (expected WxH)"))?;
+    let w: u32 = w_str
+        .parse()
+        .with_context(|| format!("invalid display width '{w_str}'"))?;
+    let h: u32 = h_str
+        .parse()
+        .with_context(|| format!("invalid display height '{h_str}'"))?;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        bail!("display dimensions must be in 1..=4096");
+    }
+    Ok((w, h))
+}
+
 fn run_boot(args: BootArgs) -> Result<()> {
     let hv = HvfHypervisor::new();
     if !hv.is_supported() {
@@ -197,20 +220,34 @@ fn run_boot(args: BootArgs) -> Result<()> {
         ),
         None => None,
     };
-    let disk = args.disk.map(|path| DiskConfig {
-        path,
-        read_only: args.ro,
-    });
+    let disks = args
+        .disks
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let (path_str, ro_suffix) = match spec.strip_suffix(":ro") {
+                Some(p) => (p, true),
+                None => (spec.as_str(), false),
+            };
+            DiskConfig {
+                path: PathBuf::from(path_str),
+                read_only: ro_suffix || (i == 0 && args.ro),
+            }
+        })
+        .collect();
     let transport = match args.transport {
         TransportArg::Mmio => TransportKind::Mmio,
         TransportArg::Pci => TransportKind::Pci,
     };
+    let (display_width, display_height) = parse_display_size(&args.display)?;
     let config = BootConfig {
         ram_size,
-        disk,
+        disks,
         net_forwards,
         transport,
         cpus: args.cpus.max(1),
+        display_width,
+        display_height,
     };
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -229,19 +266,60 @@ fn run_boot(args: BootArgs) -> Result<()> {
 
     let _tty_guard = RawTerminalGuard::enter();
 
-    let stats = boot_linux_with_config(
-        &hv,
-        &kernel,
-        initrd.as_deref(),
-        &args.cmdline,
-        &config,
-        Box::new(io::stdout()),
-        Some(&rx),
-    )?;
-    println!(
-        "\nVM stopped ({:?}) after {} exits.",
-        stats.stop_reason, stats.exits
-    );
+    if args.headless {
+        let sink = Arc::new(HeadlessDisplay::new());
+        let stats = boot_linux_with_display(
+            &hv,
+            &kernel,
+            initrd.as_deref(),
+            &args.cmdline,
+            &config,
+            Box::new(io::stdout()),
+            Some(&rx),
+            Some(sink),
+            None,
+        )?;
+        println!(
+            "\nVM stopped ({:?}) after {} exits.",
+            stats.stop_reason, stats.exits
+        );
+        return Ok(());
+    }
+
+    let sink = WindowDisplaySink::new(display_width, display_height);
+    let (input_tx, input_rx) = mpsc::channel::<DisplayInputEvent>();
+    let vmm_sink = sink.clone();
+    let vmm_cmdline = args.cmdline;
+    let vmm_handle = std::thread::Builder::new()
+        .name("amulator-vmm".to_string())
+        .spawn(move || {
+            let hv = HvfHypervisor::new();
+            let res = boot_linux_with_display(
+                &hv,
+                &kernel,
+                initrd.as_deref(),
+                &vmm_cmdline,
+                &config,
+                Box::new(io::stdout()),
+                Some(&rx),
+                Some(vmm_sink.clone()),
+                Some(input_rx),
+            );
+            vmm_sink.request_quit();
+            res
+        })?;
+
+    run_window_loop("Amulator", display_width, display_height, sink, move |ev| {
+        let _ = input_tx.send(ev);
+    })
+    .map_err(|e| anyhow::anyhow!("display window error: {e}"))?;
+
+    if let Ok(Ok(stats)) = vmm_handle.join() {
+        println!(
+            "\nVM stopped ({:?}) after {} exits.",
+            stats.stop_reason, stats.exits
+        );
+    }
     Ok(())
 }
 

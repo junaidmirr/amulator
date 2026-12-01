@@ -171,10 +171,10 @@ fn bench_disk_and_shell(kernel: Vec<u8>, initrd: Vec<u8>, disk_src: std::path::P
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let config = BootConfig {
         ram_size: 512 * 1024 * 1024,
-        disk: Some(DiskConfig {
+        disks: vec![DiskConfig {
             path: tmp_disk.clone(),
             read_only: false,
-        }),
+        }],
         ..Default::default()
     };
 

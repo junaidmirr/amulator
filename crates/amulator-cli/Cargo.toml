@@ -9,6 +9,7 @@ name = "amulator"
 path = "src/main.rs"
 
 [dependencies]
+amulator-display.workspace = true
 amulator-hv.workspace = true
 amulator-net.workspace = true
 amulator-vmm.workspace = true

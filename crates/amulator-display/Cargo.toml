@@ -1,0 +1,10 @@
+[package]
+name = "amulator-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+softbuffer = "0.4"
+tracing.workspace = true
+winit = "0.30"
