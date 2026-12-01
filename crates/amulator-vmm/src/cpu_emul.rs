@@ -9,9 +9,9 @@ use tracing::debug;
 use crate::error::{Result, VmmError};
 use crate::memory::GuestMemory;
 
-fn host_tsc_mhz() -> u32 {
-    static MHZ: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MHZ.get_or_init(|| {
+pub fn host_tsc_hz() -> u64 {
+    static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HZ.get_or_init(|| {
         let mut freq: u64 = 0;
         let mut size = std::mem::size_of::<u64>();
         // SAFETY: `hw.cpufrequency` is a static C string and `freq`/`size` point to stack storage.
@@ -25,11 +25,15 @@ fn host_tsc_mhz() -> u32 {
             )
         };
         if rc == 0 && freq >= 100_000_000 {
-            (freq / 1_000_000) as u32
+            freq
         } else {
-            2000
+            2_000_000_000
         }
     })
+}
+
+fn host_tsc_mhz() -> u32 {
+    (host_tsc_hz() / 1_000_000) as u32
 }
 
 /// Emulates `CPUID` with a safe, filtered x86_64 feature set (hypervisor bit cleared).
@@ -47,9 +51,10 @@ pub fn handle_cpuid<V: Vcpu>(
             let eax = 0x0005_0654;
             let cpus = u32::from(num_cpus.max(1));
             let ebx = (u32::from(vcpu_id) << 24) | (cpus << 16) | 0x0800;
-            // ECX: SSE3(0) | SSSE3(9) | SSE4.1(19) | SSE4.2(20) | POPCNT(23) | AES(25)
+            // ECX: SSE3(0) | SSSE3(9) | SSE4.1(19) | SSE4.2(20) | POPCNT(23) | TSC-Deadline(24) | AES(25)
             // Explicitly omit VMX(5), X2APIC(21), HYPERVISOR(31).
-            let ecx = (1 << 0) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
+            let ecx =
+                (1 << 0) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 24) | (1 << 25);
             // EDX: FPU(0) | TSC(4) | MSR(5) | PAE(6) | CX8(8) | APIC(9) | SEP(11) |
             //      PGE(13) | CMOV(15) | PAT(16) | CLFSH(19) | MMX(23) | FXSR(24) | SSE(25) | SSE2(26)
             let mut edx = (1 << 0)
@@ -110,6 +115,7 @@ impl Default for MsrState {
     fn default() -> Self {
         let mut msrs = HashMap::new();
         msrs.insert(0x0000_001b, 0xfee0_0900); // IA32_APIC_BASE (BSP | Enable)
+        msrs.insert(0x0000_008b, 0x0200_005e << 32); // IA32_BIOS_SIGN_ID (microcode rev >= 0x2000014)
         msrs.insert(0x0000_00fe, 0x0000_0508); // IA32_MTRRCAP
         msrs.insert(0x0000_01a0, 0x0000_0001); // IA32_MISC_ENABLE
         msrs.insert(0x0000_0277, 0x0007_0406_0007_0406); // IA32_PAT
@@ -150,6 +156,9 @@ impl MsrState {
     }
 
     pub fn write<V: Vcpu>(&mut self, vcpu: &mut V, msr: u32, val: u64) -> Result<()> {
+        if msr == 0x8b {
+            return Ok(());
+        }
         if msr == 0xc000_0080 {
             vcpu.write_efer(val)?;
             return Ok(());

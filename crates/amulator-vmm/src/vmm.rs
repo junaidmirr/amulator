@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use amulator_devices::{
     set_current_vcpu_id, Bus, CmosRtc, LapicCluster, PciHostBridge, Pic8259, Pit8254, Uart8250,
-    COM1_IRQ, COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
+    COM1_IRQ, COM1_PORT, IA32_TSC_DEADLINE_MSR, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT,
+    PIT_IRQ,
 };
 use amulator_display::{DisplayInputEvent, DisplaySink};
 use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
@@ -23,7 +24,7 @@ use crate::boot::{
     load_bzimage, setup_gdt, setup_long_mode_page_tables, write_long_mode_trampoline,
     BOOT_PARAMS_ADDR, GDT_ADDR, GDT_LIMIT, TRAMPOLINE_ADDR,
 };
-use crate::cpu_emul::{emulate_mmio, handle_cpuid, handle_cr_access, MsrState};
+use crate::cpu_emul::{emulate_mmio, handle_cpuid, handle_cr_access, host_tsc_hz, MsrState};
 use crate::error::{Result, VmmError};
 use crate::event::{EventLoop, VcpuWakeGate};
 use crate::guest::{build_long_mode_hello, build_real_mode_hello, GUEST_CODE_ADDR};
@@ -108,6 +109,7 @@ struct PlatformDevices {
     lapic: Arc<Mutex<LapicCluster>>,
     pci: Arc<Mutex<PciHostBridge>>,
     virtio_devs: Vec<(u8, Arc<Mutex<dyn VirtioTransport>>)>,
+    event_loop: Option<Arc<EventLoop>>,
 }
 
 impl PlatformDevices {
@@ -136,6 +138,7 @@ impl PlatformDevices {
             lapic,
             pci,
             virtio_devs: Vec::new(),
+            event_loop: None,
         }
     }
 
@@ -161,8 +164,14 @@ impl PlatformDevices {
                 }
             }
 
-            if self.pit.lock().unwrap().tick() {
-                self.pic.lock().unwrap().raise_irq(PIT_IRQ);
+            if !self.pic.lock().unwrap().is_masked(PIT_IRQ) {
+                let mut pit = self.pit.lock().unwrap();
+                if pit.tick() {
+                    self.pic.lock().unwrap().raise_irq(PIT_IRQ);
+                    if let Some(ref el) = self.event_loop {
+                        el.schedule_pit_timer(Some(pit.period_ns()));
+                    }
+                }
             }
             if self.uart.lock().unwrap().irq_pending() {
                 self.pic.lock().unwrap().raise_irq(COM1_IRQ);
@@ -302,7 +311,7 @@ fn run_vcpu_loop<V: Vcpu>(
                     vcpu.advance_rip(insn_len)?;
                     if !devs.has_pending_irq(vcpu_id, rx) && !shutdown.load(Ordering::Acquire) {
                         if let Some(gate) = wake_gate {
-                            gate.wait();
+                            gate.wait_vcpu(vcpu_id);
                         } else {
                             std::thread::sleep(Duration::from_millis(10));
                         }
@@ -335,6 +344,15 @@ fn run_vcpu_loop<V: Vcpu>(
                 if !devs.bus.pio_write(port, size, data) {
                     debug!(port = format_args!("{port:#x}"), data, "ignored IO out");
                 }
+                if matches!(port, 0x21 | 0x40 | 0x43) {
+                    if let Some(ref el) = devs.event_loop {
+                        if devs.pic.lock().unwrap().is_masked(PIT_IRQ) {
+                            el.schedule_pit_timer(None);
+                        } else {
+                            el.schedule_pit_timer(Some(devs.pit.lock().unwrap().period_ns()));
+                        }
+                    }
+                }
                 vcpu.advance_rip(insn_len)?;
             }
             VmExit::IoIn {
@@ -355,13 +373,26 @@ fn run_vcpu_loop<V: Vcpu>(
                 vcpu.advance_rip(insn_len)?;
             }
             VmExit::Rdmsr { msr, insn_len } => {
-                let val = msrs.read(vcpu, msr)?;
+                let val = if msr == IA32_TSC_DEADLINE_MSR {
+                    devs.lapic.lock().unwrap().read_tsc_deadline(vcpu_id)
+                } else {
+                    msrs.read(vcpu, msr)?
+                };
                 vcpu.write_reg(Reg::Rax, val & 0xffff_ffff)?;
                 vcpu.write_reg(Reg::Rdx, val >> 32)?;
                 vcpu.advance_rip(insn_len)?;
             }
             VmExit::Wrmsr { msr, val, insn_len } => {
-                msrs.write(vcpu, msr, val)?;
+                if msr == IA32_TSC_DEADLINE_MSR {
+                    // SAFETY: RDTSC is unprivileged and `VMCS_CTRL_TSC_OFFSET` is 0.
+                    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                    devs.lapic
+                        .lock()
+                        .unwrap()
+                        .write_tsc_deadline(vcpu_id, val, now_tsc);
+                } else {
+                    msrs.write(vcpu, msr, val)?;
+                }
                 vcpu.advance_rip(insn_len)?;
             }
             VmExit::CrAccess {
@@ -588,16 +619,30 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     vcpu.write_reg(Reg::Rbx, 0)?;
     vcpu.write_reg(Reg::Rsp, 0x8000)?;
 
-    let wake_gate = Arc::new(VcpuWakeGate::new());
-    wake_gate.register_vcpu(vcpu.interrupt_handle());
-    let _event_loop = EventLoop::start(wake_gate.clone(), 10).map_err(VmmError::Alloc)?;
+    let wake_gate = Arc::new(VcpuWakeGate::new(num_cpus));
+    wake_gate.register_vcpu(0, vcpu.interrupt_handle());
+    let event_loop = Arc::new(EventLoop::start(wake_gate.clone()).map_err(VmmError::Alloc)?);
     let waker_fn: Arc<dyn Fn() + Send + Sync> = {
         let gate = wake_gate.clone();
         Arc::new(move || gate.wake())
     };
+    let vcpu_waker_fn: amulator_devices::lapic::VcpuWaker = {
+        let gate = wake_gate.clone();
+        Arc::new(move |id| gate.wake_vcpu(id))
+    };
+    let timer_armer_fn: amulator_devices::lapic::TimerArmer = {
+        let el = event_loop.clone();
+        Arc::new(move |id, delay_ns| el.schedule_lapic_timer(id, delay_ns))
+    };
 
     let mut devs = PlatformDevices::new(serial_out, num_cpus);
-    devs.lapic.lock().unwrap().set_waker(waker_fn.clone());
+    devs.event_loop = Some(event_loop);
+    {
+        let mut lapic = devs.lapic.lock().unwrap();
+        lapic.set_tsc_hz(host_tsc_hz());
+        lapic.set_vcpu_waker(vcpu_waker_fn);
+        lapic.set_timer_armer(timer_armer_fn);
+    }
     let mut register_virtio =
         |slot: u8, mmio_addr: u64, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>| match config
             .transport
@@ -716,7 +761,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                         if let Some(vec) = devs_ref.lapic.lock().unwrap().take_sipi(ap_id) {
                             break vec;
                         }
-                        gate_ref.wait();
+                        gate_ref.wait_vcpu(ap_id);
                     };
                     let Ok(mut ap_vcpu) = vm_ref.lock().unwrap().create_vcpu() else {
                         return;
@@ -732,7 +777,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                     };
                     let _ = ap_vcpu.set_segment(Segment::Cs, cs);
                     let _ = ap_vcpu.write_reg(Reg::Rip, 0);
-                    gate_ref.register_vcpu(ap_vcpu.interrupt_handle());
+                    gate_ref.register_vcpu(ap_id, ap_vcpu.interrupt_handle());
                     let _ = run_vcpu_loop(
                         &mut ap_vcpu,
                         mem_ref,

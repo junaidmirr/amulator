@@ -7,91 +7,115 @@ use std::time::Duration;
 use amulator_hv::VcpuInterruptHandle;
 use tracing::warn;
 
-const TIMER_IDENT: usize = 1;
 const USER_WAKE_IDENT: usize = 2;
+const LAPIC_TIMER_BASE_IDENT: usize = 100;
+const PIT_TIMER_IDENT: usize = 200;
 
-/// Coordinates vCPU wakeups between `HLT` waits and `hv_vcpu_interrupt` kicks.
-pub struct VcpuWakeGate {
+struct VcpuSlot {
     pending: Mutex<bool>,
     cvar: Condvar,
-    handles: Mutex<Vec<Arc<dyn VcpuInterruptHandle>>>,
+    handle: Mutex<Option<Arc<dyn VcpuInterruptHandle>>>,
 }
 
-impl Default for VcpuWakeGate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VcpuWakeGate {
-    pub fn new() -> Self {
+impl VcpuSlot {
+    fn new() -> Self {
         Self {
             pending: Mutex::new(false),
             cvar: Condvar::new(),
-            handles: Mutex::new(Vec::new()),
+            handle: Mutex::new(None),
         }
     }
 
-    pub fn register_vcpu(&self, handle: Arc<dyn VcpuInterruptHandle>) {
-        self.handles.lock().unwrap().push(handle);
-    }
-
-    /// Wakes any halted vCPU waiting in `wait()` and kicks running vCPUs out of HVF.
-    pub fn wake(&self) {
+    fn wake(&self) {
         {
             let mut p = self.pending.lock().unwrap();
             *p = true;
-            self.cvar.notify_all();
+            self.cvar.notify_one();
         }
-        let handles = self.handles.lock().unwrap();
-        for h in handles.iter() {
+        if let Some(ref h) = *self.handle.lock().unwrap() {
             h.interrupt();
         }
     }
 
-    /// Blocks until `wake()` is called (replaces 1 ms polling in `HLT`).
-    pub fn wait(&self) {
+    fn wait(&self) {
         let guard = self.pending.lock().unwrap();
         let mut guard = self.cvar.wait_while(guard, |p| !*p).unwrap();
         *guard = false;
     }
 }
 
-/// `kqueue`-backed event loop driving timer ticks and async device wakeups.
+/// Coordinates per-vCPU `HLT` sleeps and `hv_vcpu_interrupt` kicks without polling.
+pub struct VcpuWakeGate {
+    slots: Vec<VcpuSlot>,
+}
+
+impl Default for VcpuWakeGate {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl VcpuWakeGate {
+    pub fn new(num_cpus: u8) -> Self {
+        let count = usize::from(num_cpus.max(1));
+        let slots = (0..count).map(|_| VcpuSlot::new()).collect();
+        Self { slots }
+    }
+
+    pub fn register_vcpu(&self, vcpu_id: u8, handle: Arc<dyn VcpuInterruptHandle>) {
+        if let Some(slot) = self.slots.get(usize::from(vcpu_id)) {
+            *slot.handle.lock().unwrap() = Some(handle);
+        }
+    }
+
+    /// Wakes a specific vCPU from `HLT` sleep or kicks it out of `hv_vcpu_run`.
+    pub fn wake_vcpu(&self, vcpu_id: u8) {
+        if let Some(slot) = self.slots.get(usize::from(vcpu_id)) {
+            slot.wake();
+        }
+    }
+
+    /// Wakes all vCPUs (used for broadcast device IRQs and shutdown).
+    pub fn wake(&self) {
+        for slot in &self.slots {
+            slot.wake();
+        }
+    }
+
+    /// Blocks `vcpu_id` until `wake_vcpu(vcpu_id)` or `wake()` is called.
+    pub fn wait_vcpu(&self, vcpu_id: u8) {
+        if let Some(slot) = self.slots.get(usize::from(vcpu_id)) {
+            slot.wait();
+        }
+    }
+}
+
+/// `kqueue`-backed event loop driving exact-deadline LAPIC/PIT timers and async wakeups.
 pub struct EventLoop {
     kq: RawFd,
+    gate: Arc<VcpuWakeGate>,
     stop: Arc<AtomicBool>,
     done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl EventLoop {
-    pub fn start(gate: Arc<VcpuWakeGate>, timer_ms: isize) -> std::io::Result<Self> {
+    pub fn start(gate: Arc<VcpuWakeGate>) -> std::io::Result<Self> {
         // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
             return Err(std::io::Error::last_os_error());
         }
 
-        let changes = [
-            libc::kevent {
-                ident: TIMER_IDENT,
-                filter: libc::EVFILT_TIMER,
-                flags: libc::EV_ADD | libc::EV_ENABLE,
-                fflags: 0,
-                data: timer_ms,
-                udata: std::ptr::null_mut(),
-            },
-            libc::kevent {
-                ident: USER_WAKE_IDENT,
-                filter: libc::EVFILT_USER,
-                flags: libc::EV_ADD | libc::EV_CLEAR,
-                fflags: 0,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            },
-        ];
-        // SAFETY: registering timer and user events on our valid `kq` fd.
+        let changes = [libc::kevent {
+            ident: USER_WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }];
+        // SAFETY: registering user wake event on our valid `kq` fd.
         let rc = unsafe {
             libc::kevent(
                 kq,
@@ -113,6 +137,7 @@ impl EventLoop {
         let stop_clone = stop.clone();
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_clone = done.clone();
+        let gate_clone = gate.clone();
         let thread = thread::Builder::new()
             .name("amulator-kqueue".to_string())
             .spawn(move || {
@@ -123,7 +148,7 @@ impl EventLoop {
                     fflags: 0,
                     data: 0,
                     udata: std::ptr::null_mut(),
-                }; 8];
+                }; 16];
                 while !stop_clone.load(Ordering::Acquire) {
                     // SAFETY: `kq` is valid and `events` is a stack buffer.
                     let n = unsafe {
@@ -139,7 +164,20 @@ impl EventLoop {
                     if n <= 0 || stop_clone.load(Ordering::Acquire) {
                         break;
                     }
-                    gate.wake();
+                    for ev in &events[..n as usize] {
+                        let ident = ev.ident;
+                        if ev.filter == libc::EVFILT_TIMER {
+                            if ident == PIT_TIMER_IDENT {
+                                gate_clone.wake_vcpu(0);
+                            } else if (LAPIC_TIMER_BASE_IDENT..PIT_TIMER_IDENT).contains(&ident) {
+                                gate_clone.wake_vcpu((ident - LAPIC_TIMER_BASE_IDENT) as u8);
+                            } else {
+                                gate_clone.wake();
+                            }
+                        } else {
+                            gate_clone.wake();
+                        }
+                    }
                 }
                 let (lock, cv) = &*done_clone;
                 *lock.lock().unwrap() = true;
@@ -148,10 +186,59 @@ impl EventLoop {
 
         Ok(Self {
             kq,
+            gate,
             stop,
             done,
             thread: Some(thread),
         })
+    }
+
+    fn schedule_timer(&self, ident: usize, delay_ns: Option<u64>) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let ev = match delay_ns {
+            Some(ns) if ns < 10_000 => {
+                if ident == PIT_TIMER_IDENT {
+                    self.gate.wake_vcpu(0);
+                } else if (LAPIC_TIMER_BASE_IDENT..PIT_TIMER_IDENT).contains(&ident) {
+                    self.gate.wake_vcpu((ident - LAPIC_TIMER_BASE_IDENT) as u8);
+                }
+                return;
+            }
+            Some(ns) => libc::kevent {
+                ident,
+                filter: libc::EVFILT_TIMER,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+                fflags: libc::NOTE_NSECONDS,
+                data: ns.min(isize::MAX as u64) as isize,
+                udata: std::ptr::null_mut(),
+            },
+            None => libc::kevent {
+                ident,
+                filter: libc::EVFILT_TIMER,
+                flags: libc::EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+        };
+        // SAFETY: `self.kq` is valid until `Drop`; `ev` is a stack `kevent`.
+        let rc =
+            unsafe { libc::kevent(self.kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if rc < 0 && delay_ns.is_some() {
+            warn!(err = %std::io::Error::last_os_error(), "kqueue timer schedule failed");
+        }
+    }
+
+    /// Arms or cancels the exact-deadline one-shot kqueue timer for `vcpu_id`'s LAPIC.
+    pub fn schedule_lapic_timer(&self, vcpu_id: u8, delay_ns: Option<u64>) {
+        self.schedule_timer(LAPIC_TIMER_BASE_IDENT + usize::from(vcpu_id), delay_ns);
+    }
+
+    /// Arms or cancels the exact-deadline one-shot kqueue timer for PIT channel 0.
+    pub fn schedule_pit_timer(&self, delay_ns: Option<u64>) {
+        self.schedule_timer(PIT_TIMER_IDENT, delay_ns);
     }
 
     /// Triggers an immediate wakeup through `EVFILT_USER`.
