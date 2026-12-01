@@ -22,8 +22,16 @@ cargo build --workspace
 # Download Alpine Linux test kernel + initramfs (x86_64)
 ./scripts/fetch-test-kernel.sh
 
-# Boot an x86_64 Linux bzImage kernel to serial console
-./target/debug/amulator boot --kernel target/alpine/vmlinuz-virt --initrd target/alpine/initramfs-virt --cmdline "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr"
+# Build an ext4 Alpine root disk image + ext4-enabled initramfs (requires brew install e2fsprogs squashfs)
+./scripts/make-test-disk.sh
+
+# Boot Alpine Linux with a real ext4 root disk
+./target/debug/amulator boot \
+  --kernel target/alpine/vmlinuz-virt \
+  --initrd target/alpine/initramfs-ext4 \
+  --disk target/alpine/disk.img \
+  --ram 512M \
+  --cmdline "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr root=/dev/vda rootfstype=ext4 rw modules=ext4"
 ```
 
 ### Tests & Benchmark
@@ -49,12 +57,15 @@ amulator/
 ├── entitlements.plist             # com.apple.security.hypervisor
 ├── scripts/
 │   ├── codesign.sh                # ad-hoc codesign helper
+│   ├── fetch-test-kernel.sh       # Alpine Linux kernel + initramfs fetcher
+│   ├── make-test-disk.sh          # Alpine ext4 root disk builder (no Docker/root)
 │   └── build-test-kernel.sh       # tiny Linux bzImage + busybox initrd builder
 ├── docs/architecture.md           # crate & trait architecture
 └── crates/
     ├── amulator-hv/               # Hypervisor, Vm, Vcpu traits + HVF FFI backend
     ├── amulator-devices/          # Device trait, Bus, 8250 UART, 8259 PIC, 8254 PIT, LAPIC
-    ├── amulator-vmm/              # GuestMemory (mmap), bzImage loader, CPUID/MSR/MMIO, run loop
+    ├── amulator-virtio/           # Split virtqueue, VirtioMmio v2, rng, blk, net
+    ├── amulator-vmm/              # GuestMemory, bzImage loader, CPUID/MSR/MMIO, run loop
     └── amulator-cli/              # `doctor`, `run-test`, and `boot`
 ```
 
@@ -62,5 +73,6 @@ amulator/
 
 - **Phase 1 (done):** Workspace setup, `amulator-hv` HVF backend, `mmap` guest memory, real-mode `"hello from guest"`, CLI `doctor`/`run-test`, unit/integration tests, and microbenchmark.
 - **Phase 2 (done):** 64-bit long-mode trampoline, `CPUID`/`MSR`/`CR`/EPT-lookup exit handling, `amulator-devices` (8250 UART, 8259 PIC, 8254 PIT, LAPIC, Bus), Linux `x86_64` `bzImage` loader (`boot_params`, E820, initrd, cmdline), and `amulator boot`.
-- **Phase 3:** Virtio devices (`virtio-blk`, `virtio-net`, `virtio-rng`) and Android goldfish/ramdisk boot.
+- **Phase 3 (done):** `amulator-virtio` (split virtqueue, `virtio-mmio` v2, `virtio-rng`, `virtio-blk` with worker-thread `pread`/`pwrite`, `virtio-net` loopback), PIT ch2 / port `0x61` TSC calibration, raw TTY mode, `scripts/make-test-disk.sh`, and Alpine ext4 root disk boot (`root=/dev/vda`).
+- **Phase 3b:** Real host networking for `virtio-net` (vmnet / user-mode SLIRP) and Android goldfish/ramdisk boot.
 - **Phase 4:** Linux (`KVM`) and Windows (`WHPX`) backends in `amulator-hv`, plus Android graphics/ADB integration.

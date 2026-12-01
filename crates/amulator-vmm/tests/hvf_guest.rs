@@ -2,7 +2,10 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use amulator_hv::{HvError, HvfHypervisor, Hypervisor};
-use amulator_vmm::{boot_linux, run_hello_guest, GuestMode, StopReason, VmmError};
+use amulator_vmm::{
+    boot_linux, boot_linux_with_config, run_hello_guest, BootConfig, DiskConfig, GuestMode,
+    StopReason, VmmError,
+};
 
 // HVF allows only one active VM per process, so integration tests must serialize.
 static VM_LOCK: Mutex<()> = Mutex::new(());
@@ -216,4 +219,181 @@ fn hvf_boots_alpine_linux_to_init() {
         panic!("did not see 'Alpine Init' in serial output; got:\n{text}");
     }
     assert!(saw_init);
+}
+
+fn boot_disk_and_run(
+    kernel: Vec<u8>,
+    initrd: Vec<u8>,
+    disk_path: std::path::PathBuf,
+    commands: &str,
+    marker: &str,
+    timeout_secs: u64,
+) -> Option<String> {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let out_clone = out.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let config = BootConfig {
+        ram_size: 512 * 1024 * 1024,
+        disk: Some(DiskConfig {
+            path: disk_path,
+            read_only: false,
+        }),
+    };
+
+    let handle = std::thread::spawn(move || {
+        let hv = HvfHypervisor::new();
+        boot_linux_with_config(
+            &hv,
+            &kernel,
+            Some(&initrd),
+            "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr root=/dev/vda rootfstype=ext4 rw modules=ext4",
+            &config,
+            Box::new(SharedBuf(out_clone)),
+            Some(&rx),
+        )
+    });
+
+    let start = std::time::Instant::now();
+    let mut sent = false;
+    let mut saw_marker = false;
+    while start.elapsed() < std::time::Duration::from_secs(timeout_secs) {
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        if !sent && text.contains("Mounting root: ok.") && text.contains("~ #") {
+            let _ = tx.send(commands.as_bytes().to_vec());
+            sent = true;
+        }
+        if sent && text.contains(marker) {
+            saw_marker = true;
+            break;
+        }
+        if handle.is_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let _ = tx.send(b"\npoweroff -f\n".to_vec());
+    match handle.join() {
+        Ok(Err(VmmError::Hv(HvError::Denied))) => {
+            eprintln!("SKIP: HVF returned HV_DENIED (unsigned test binary)");
+            return None;
+        }
+        Ok(Err(e)) => panic!("boot_linux_with_config failed: {e}"),
+        Err(_) => panic!("VM thread panicked"),
+        Ok(Ok(_)) => {}
+    }
+    let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+    assert!(
+        saw_marker,
+        "did not observe marker '{marker}' in output:\n{text}"
+    );
+    Some(text)
+}
+
+#[test]
+fn hvf_virtio_blk_persists_across_reboot() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-ext4");
+    let disk_src = alpine_dir.join("disk.img");
+    if !kernel_path.exists() || !initrd_path.exists() || !disk_src.exists() {
+        eprintln!("SKIP: run scripts/fetch-test-kernel.sh and scripts/make-test-disk.sh first");
+        return;
+    }
+
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let tmp_disk =
+        std::env::temp_dir().join(format!("amulator_persist_{}.img", std::process::id()));
+    std::fs::copy(&disk_src, &tmp_disk).unwrap();
+
+    let first = boot_disk_and_run(
+        kernel.clone(),
+        initrd.clone(),
+        tmp_disk.clone(),
+        "\nmount -o remount,rw / && echo amulator-persist-ok > /root/persist.txt && sync && printf 'WRITE_' && echo 'DONE'\n",
+        "WRITE_DONE",
+        25,
+    );
+    if first.is_none() {
+        let _ = std::fs::remove_file(&tmp_disk);
+        return;
+    }
+
+    let second = boot_disk_and_run(
+        kernel,
+        initrd,
+        tmp_disk.clone(),
+        "\ncat /root/persist.txt\n",
+        "amulator-persist-ok",
+        25,
+    );
+    let _ = std::fs::remove_file(&tmp_disk);
+    if let Some(text) = second {
+        assert!(text.contains("amulator-persist-ok"));
+    }
+}
+
+#[test]
+fn hvf_virtio_blk_dd_100mb_checksum() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-ext4");
+    let disk_src = alpine_dir.join("disk.img");
+    if !kernel_path.exists() || !initrd_path.exists() || !disk_src.exists() {
+        eprintln!("SKIP: run scripts/fetch-test-kernel.sh and scripts/make-test-disk.sh first");
+        return;
+    }
+
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let tmp_disk = std::env::temp_dir().join(format!("amulator_dd100m_{}.img", std::process::id()));
+    std::fs::copy(&disk_src, &tmp_disk).unwrap();
+
+    let cmd = concat!(
+        "\nmount -o remount,rw / && ",
+        "dd if=/dev/urandom of=/root/blob100m bs=1M count=100 && sync && ",
+        "sha256sum /root/blob100m && ",
+        "echo 3 > /proc/sys/vm/drop_caches && ",
+        "sha256sum /root/blob100m && ",
+        "printf 'DD_CHECKSUM_' && echo 'OK'\n"
+    );
+    let res = boot_disk_and_run(kernel, initrd, tmp_disk.clone(), cmd, "DD_CHECKSUM_OK", 90);
+    let _ = std::fs::remove_file(&tmp_disk);
+    let Some(text) = res else {
+        return;
+    };
+
+    let hashes: Vec<&str> = text
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_suffix("/root/blob100m")
+                .map(str::trim)
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+        .collect();
+    assert_eq!(
+        hashes.len(),
+        2,
+        "expected 2 sha256sum lines, got: {hashes:?}"
+    );
+    assert_eq!(hashes[0], hashes[1], "100MB write/read checksum mismatch");
 }

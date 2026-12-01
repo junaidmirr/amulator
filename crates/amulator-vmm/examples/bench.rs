@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use amulator_hv::{HvError, HvfHypervisor, Hypervisor, MemPerm, Reg, Vcpu, Vm, VmExit};
-use amulator_vmm::{boot_linux, GuestMemory, VmmError};
+use amulator_vmm::{boot_linux, boot_linux_with_config, BootConfig, DiskConfig, GuestMemory};
 
 struct FirstByteTracker {
     start: Instant,
@@ -103,58 +103,153 @@ fn main() {
         .expect("unmap_memory");
     drop(vm);
 
-    // 3. Real Alpine Linux boot-to-first-serial-output (fallback to synthetic bzImage if missing)
-    let alpine_kernel = std::path::Path::new("target/alpine/vmlinuz-virt");
-    let alpine_initrd = std::path::Path::new("target/alpine/initramfs-virt");
-    let (kernel, initrd, label) = if alpine_kernel.exists() {
-        (
-            std::fs::read(alpine_kernel).expect("read vmlinuz-virt"),
-            alpine_initrd
-                .exists()
-                .then(|| std::fs::read(alpine_initrd).expect("read initramfs-virt")),
-            "Alpine Linux",
-        )
-    } else {
-        (synthetic_bzimage(), None, "synthetic bzImage")
-    };
+    // 3. Boot-to-first-byte + boot-to-shell + virtio-blk disk read/write MB/s
+    let alpine_dir = std::path::Path::new("target/alpine");
+    let alpine_kernel = alpine_dir.join("vmlinuz-virt");
+    let alpine_ext4 = alpine_dir.join("initramfs-ext4");
+    let alpine_disk = alpine_dir.join("disk.img");
 
-    let first_byte_ns = Arc::new(Mutex::new(None));
-    let tracker = FirstByteTracker {
-        start: Instant::now(),
-        first_byte_ns: first_byte_ns.clone(),
-    };
-    let tracker_clone = first_byte_ns.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let handle = std::thread::spawn(move || {
-        let hv = HvfHypervisor::new();
-        boot_linux(
-            &hv,
+    if alpine_kernel.exists() && alpine_ext4.exists() && alpine_disk.exists() {
+        bench_disk_and_shell(
+            std::fs::read(alpine_kernel).expect("read vmlinuz-virt"),
+            std::fs::read(alpine_ext4).expect("read initramfs-ext4"),
+            alpine_disk,
+        );
+    } else {
+        let kernel = synthetic_bzimage();
+        let first_byte_ns = Arc::new(Mutex::new(None));
+        let tracker = FirstByteTracker {
+            start: Instant::now(),
+            first_byte_ns: first_byte_ns.clone(),
+        };
+        let hv2 = HvfHypervisor::new();
+        let _ = boot_linux(
+            &hv2,
             &kernel,
-            initrd.as_deref(),
+            None,
             "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr",
             Box::new(tracker),
+            None,
+        );
+        if let Some(ns) = *first_byte_ns.lock().unwrap() {
+            println!(
+                "synthetic bzImage boot to first serial byte: {:.2} ms",
+                (ns as f64) / 1e6
+            );
+        };
+    }
+    std::process::exit(0);
+}
+
+struct CaptureWriter {
+    buf: Arc<Mutex<Vec<u8>>>,
+    start: Instant,
+    first_byte_ns: Arc<Mutex<Option<u128>>>,
+}
+impl Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        {
+            let mut fb = self.first_byte_ns.lock().unwrap();
+            if fb.is_none() && !buf.is_empty() {
+                *fb = Some(self.start.elapsed().as_nanos());
+            }
+        }
+        self.buf.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bench_disk_and_shell(kernel: Vec<u8>, initrd: Vec<u8>, disk_src: std::path::PathBuf) {
+    let tmp_disk = std::env::temp_dir().join(format!("amulator_bench_{}.img", std::process::id()));
+    std::fs::copy(&disk_src, &tmp_disk).expect("copy disk.img");
+
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let first_byte_ns = Arc::new(Mutex::new(None));
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let config = BootConfig {
+        ram_size: 512 * 1024 * 1024,
+        disk: Some(DiskConfig {
+            path: tmp_disk.clone(),
+            read_only: false,
+        }),
+    };
+
+    let boot_start = Instant::now();
+    let writer = CaptureWriter {
+        buf: out.clone(),
+        start: boot_start,
+        first_byte_ns: first_byte_ns.clone(),
+    };
+    let handle = std::thread::spawn(move || {
+        let hv = HvfHypervisor::new();
+        boot_linux_with_config(
+            &hv,
+            &kernel,
+            Some(&initrd),
+            "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr root=/dev/vda rootfstype=ext4 rw modules=ext4",
+            &config,
+            Box::new(writer),
             Some(&rx),
         )
     });
 
-    let wait_start = Instant::now();
-    while wait_start.elapsed() < std::time::Duration::from_secs(10) {
-        if tracker_clone.lock().unwrap().is_some() || handle.is_finished() {
+    let mut shell_ms = None;
+    while boot_start.elapsed() < std::time::Duration::from_secs(20) {
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        if text.contains("Mounting root: ok.") && text.contains("~ #") {
+            shell_ms = Some(boot_start.elapsed().as_secs_f64() * 1000.0);
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        if handle.is_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    drop(tx);
 
-    if let Some(ns) = *first_byte_ns.lock().unwrap() {
-        println!(
-            "{label} boot to first serial byte: {:.2} ms",
-            (ns as f64) / 1e6
+    if let Some(ms) = shell_ms {
+        if let Some(ns) = *first_byte_ns.lock().unwrap() {
+            println!(
+                "Alpine boot to first serial byte: {:.2} ms",
+                (ns as f64) / 1e6
+            );
+        }
+        println!("Alpine boot to ext4 shell: {ms:.1} ms");
+
+        // Write 64 MiB
+        let write_start = Instant::now();
+        let _ = tx.send(
+            b"\nmount -o remount,rw / && dd if=/dev/zero of=/root/bench.bin bs=1M count=64 && sync && printf 'W_' && echo 'DONE'\n"
+                .to_vec(),
         );
-    } else if handle.is_finished() {
-        if let Ok(Err(VmmError::Hv(HvError::Denied))) = handle.join() {
-            eprintln!("HV_DENIED on boot bench");
+        while write_start.elapsed() < std::time::Duration::from_secs(30) {
+            if String::from_utf8_lossy(&out.lock().unwrap()).contains("W_DONE") {
+                let mb_s = 64.0 / write_start.elapsed().as_secs_f64();
+                println!("virtio-blk 64 MiB write: {mb_s:.1} MB/s");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Read 64 MiB (after dropping page cache)
+        let read_start = Instant::now();
+        let _ = tx.send(
+            b"\necho 3 > /proc/sys/vm/drop_caches && dd if=/root/bench.bin of=/dev/null bs=1M && printf 'R_' && echo 'DONE'\n"
+                .to_vec(),
+        );
+        while read_start.elapsed() < std::time::Duration::from_secs(30) {
+            if String::from_utf8_lossy(&out.lock().unwrap()).contains("R_DONE") {
+                let mb_s = 64.0 / read_start.elapsed().as_secs_f64();
+                println!("virtio-blk 64 MiB read:  {mb_s:.1} MB/s");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    std::process::exit(0);
+
+    let _ = tx.send(b"\npoweroff -f\n".to_vec());
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&tmp_disk);
 }
