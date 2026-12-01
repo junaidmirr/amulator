@@ -17,7 +17,7 @@ use crate::error::{Result, VmmError};
 use crate::guest::{build_long_mode_hello, build_real_mode_hello, GUEST_CODE_ADDR};
 use crate::memory::GuestMemory;
 
-pub const DEFAULT_LINUX_RAM_SIZE: usize = 128 * 1024 * 1024;
+pub const DEFAULT_LINUX_RAM_SIZE: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestMode {
@@ -69,7 +69,7 @@ impl PlatformDevices {
         }
     }
 
-    fn poll_pending_vector(&self, rx: Option<&mpsc::Receiver<Vec<u8>>>) -> Option<u8> {
+    fn has_pending_irq(&self, rx: Option<&mpsc::Receiver<Vec<u8>>>) -> bool {
         if let Some(rx_chan) = rx {
             while let Ok(bytes) = rx_chan.try_recv() {
                 self.uart.lock().unwrap().push_rx(&bytes);
@@ -83,6 +83,10 @@ impl PlatformDevices {
             self.pic.lock().unwrap().raise_irq(COM1_IRQ);
         }
 
+        self.lapic.lock().unwrap().has_pending_timer() || self.pic.lock().unwrap().has_pending()
+    }
+
+    fn take_pending_vector(&self) -> Option<u8> {
         if let Some(vec) = self.lapic.lock().unwrap().poll_timer() {
             return Some(vec);
         }
@@ -104,13 +108,13 @@ fn run_vcpu_loop<V: Vcpu>(
     let mut ept_streak = 0u32;
 
     loop {
-        if let Some(vec) = devs.poll_pending_vector(rx) {
+        if devs.has_pending_irq(rx) {
             if vcpu.is_interrupt_window_open()? {
-                vcpu.inject_irq(vec)?;
+                if let Some(vec) = devs.take_pending_vector() {
+                    vcpu.inject_irq(vec)?;
+                }
                 vcpu.set_irq_window_exit(false)?;
             } else {
-                // Keep vector pending? Re-raise? Since PIC already moved to ISR only on ack,
-                // we only request IRQ window here; simpler: poll after IrqWindow.
                 vcpu.set_irq_window_exit(true)?;
             }
         }
@@ -207,9 +211,6 @@ fn run_vcpu_loop<V: Vcpu>(
             }
             VmExit::IrqWindow => {
                 vcpu.set_irq_window_exit(false)?;
-                if let Some(vec) = devs.poll_pending_vector(rx) {
-                    vcpu.inject_irq(vec)?;
-                }
             }
             VmExit::TripleFault => {
                 let rip = vcpu.read_reg(Reg::Rip).unwrap_or(0);
@@ -327,15 +328,16 @@ pub fn boot_linux<H: Hypervisor>(
         vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
     }
 
-    let entry_64 = load_bzimage(&mut mem, kernel, initrd, cmdline)?;
+    let entry_32 = load_bzimage(&mut mem, kernel, initrd, cmdline)?;
     setup_gdt(&mut mem)?;
-    let ram_size = mem.size() as u64;
-    setup_long_mode_page_tables(&mut mem, ram_size)?;
-    write_long_mode_trampoline(&mut mem, entry_64, BOOT_PARAMS_ADDR)?;
 
+    // Linux 32-bit boot protocol: flat 32-bit segments, paging off, ESI = boot_params.
     vcpu.configure_protected_mode(GDT_ADDR, GDT_LIMIT)?;
-    vcpu.write_reg(Reg::Cr3, crate::boot::PML4_ADDR)?;
-    vcpu.write_reg(Reg::Rip, TRAMPOLINE_ADDR)?;
+    vcpu.write_reg(Reg::Rip, entry_32)?;
+    vcpu.write_reg(Reg::Rsi, BOOT_PARAMS_ADDR)?;
+    vcpu.write_reg(Reg::Rbp, 0)?;
+    vcpu.write_reg(Reg::Rdi, 0)?;
+    vcpu.write_reg(Reg::Rbx, 0)?;
     vcpu.write_reg(Reg::Rsp, 0x8000)?;
 
     let devs = PlatformDevices::new(serial_out);

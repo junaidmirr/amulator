@@ -152,6 +152,47 @@ pub fn handle_cr_access<V: Vcpu>(vcpu: &mut V, cr: u8, is_write: bool, gpr: u8) 
     Ok(())
 }
 
+/// Translates a guest virtual address (`gva`) to a guest physical address using `CR3`/`CR0`.
+fn translate_gva(mem: &GuestMemory, cr3: u64, cr0: u64, gva: u64) -> Option<u64> {
+    if (cr0 & (1 << 31)) == 0 {
+        return Some(gva);
+    }
+    let addr_mask = 0x000f_ffff_ffff_f000u64;
+    let pml4e = mem
+        .read_u64((cr3 & addr_mask) + ((gva >> 39) & 0x1ff) * 8)
+        .ok()?;
+    if (pml4e & 1) == 0 {
+        return None;
+    }
+    let pdpte = mem
+        .read_u64((pml4e & addr_mask) + ((gva >> 30) & 0x1ff) * 8)
+        .ok()?;
+    if (pdpte & 1) == 0 {
+        return None;
+    }
+    if (pdpte & 0x80) != 0 {
+        // 1 GiB huge page
+        return Some((pdpte & 0x000f_ffff_c000_0000) | (gva & 0x3fff_ffff));
+    }
+    let pde = mem
+        .read_u64((pdpte & addr_mask) + ((gva >> 21) & 0x1ff) * 8)
+        .ok()?;
+    if (pde & 1) == 0 {
+        return None;
+    }
+    if (pde & 0x80) != 0 {
+        // 2 MiB huge page
+        return Some((pde & 0x000f_ffff_ffe0_0000) | (gva & 0x1f_ffff));
+    }
+    let pte = mem
+        .read_u64((pde & addr_mask) + ((gva >> 12) & 0x1ff) * 8)
+        .ok()?;
+    if (pte & 1) == 0 {
+        return None;
+    }
+    Some((pte & addr_mask) | (gva & 0xfff))
+}
+
 /// Decodes and emulates x86 MMIO instructions (`MOV`, `MOVZX`, `STOS`, `XCHG`, `TEST`, `OR`, `AND`)
 /// at `RIP` against `bus`.
 pub fn emulate_mmio<V: Vcpu>(
@@ -161,7 +202,10 @@ pub fn emulate_mmio<V: Vcpu>(
     gpa: u64,
     _is_write: bool,
 ) -> Result<()> {
-    let rip = vcpu.read_reg(Reg::Rip)?;
+    let rip_va = vcpu.read_reg(Reg::Rip)?;
+    let cr3 = vcpu.read_reg(Reg::Cr3)?;
+    let cr0 = vcpu.read_reg(Reg::Cr0)?;
+    let rip = translate_gva(mem, cr3, cr0, rip_va).ok_or(VmmError::UnmappedGpa(gpa))?;
     let mut insn = [0u8; 15];
     let read_len = insn.len().min(mem.size().saturating_sub(rip as usize));
     if read_len == 0 {

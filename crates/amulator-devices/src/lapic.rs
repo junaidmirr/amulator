@@ -62,6 +62,16 @@ impl Lapic {
         }
     }
 
+    /// Non-destructive check whether the LAPIC timer is ready to fire.
+    pub fn has_pending_timer(&self) -> bool {
+        if self.timer_init == 0 || (self.lvt_timer & (1 << 16)) != 0 {
+            return false;
+        }
+        let freq_hz = 1_000_000_000u128 / u128::from(self.divider());
+        let period_ns = (u128::from(self.timer_init) * 1_000_000_000) / freq_hz.max(1);
+        self.last_fire.elapsed().as_nanos() >= period_ns.max(1_000_000)
+    }
+
     /// Returns a timer vector if the LAPIC timer is unmasked and has expired.
     pub fn poll_timer(&mut self) -> Option<u8> {
         if self.timer_init == 0 || (self.lvt_timer & (1 << 16)) != 0 {

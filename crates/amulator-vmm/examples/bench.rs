@@ -31,7 +31,7 @@ fn synthetic_bzimage() -> Vec<u8> {
     img[0x202..0x206].copy_from_slice(&0x5372_6448u32.to_le_bytes());
     img[0x206..0x208].copy_from_slice(&0x020fu16.to_le_bytes());
     img[0x214..0x218].copy_from_slice(&0x10_0000u32.to_le_bytes());
-    let entry_off = payload_off + 0x200;
+    let entry_off = payload_off;
     let code = [0x66, 0xba, 0xf8, 0x03, 0xb0, b'X', 0xee, 0xfa, 0xf4];
     img[entry_off..entry_off + code.len()].copy_from_slice(&code);
     img
@@ -89,6 +89,7 @@ fn main() {
             VmExit::IoOut { insn_len, .. } => {
                 vcpu.advance_rip(insn_len).expect("advance_rip");
             }
+            VmExit::IrqWindow | VmExit::EptViolation { .. } => {}
             other => panic!("unexpected exit: {other:?}"),
         }
     }
@@ -102,20 +103,58 @@ fn main() {
         .expect("unmap_memory");
     drop(vm);
 
-    // 3. Boot-to-first-serial-output
-    let kernel = synthetic_bzimage();
+    // 3. Real Alpine Linux boot-to-first-serial-output (fallback to synthetic bzImage if missing)
+    let alpine_kernel = std::path::Path::new("target/alpine/vmlinuz-virt");
+    let alpine_initrd = std::path::Path::new("target/alpine/initramfs-virt");
+    let (kernel, initrd, label) = if alpine_kernel.exists() {
+        (
+            std::fs::read(alpine_kernel).expect("read vmlinuz-virt"),
+            alpine_initrd
+                .exists()
+                .then(|| std::fs::read(alpine_initrd).expect("read initramfs-virt")),
+            "Alpine Linux",
+        )
+    } else {
+        (synthetic_bzimage(), None, "synthetic bzImage")
+    };
+
     let first_byte_ns = Arc::new(Mutex::new(None));
     let tracker = FirstByteTracker {
         start: Instant::now(),
         first_byte_ns: first_byte_ns.clone(),
     };
-    match boot_linux(&hv, &kernel, None, "console=ttyS0", Box::new(tracker), None) {
-        Ok(_) => {
-            if let Some(ns) = *first_byte_ns.lock().unwrap() {
-                println!("Boot to first serial byte: {:.2} ms", (ns as f64) / 1e6);
-            }
+    let tracker_clone = first_byte_ns.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let handle = std::thread::spawn(move || {
+        let hv = HvfHypervisor::new();
+        boot_linux(
+            &hv,
+            &kernel,
+            initrd.as_deref(),
+            "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr",
+            Box::new(tracker),
+            Some(&rx),
+        )
+    });
+
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < std::time::Duration::from_secs(10) {
+        if tracker_clone.lock().unwrap().is_some() || handle.is_finished() {
+            break;
         }
-        Err(VmmError::Hv(HvError::Denied)) => eprintln!("HV_DENIED on boot bench"),
-        Err(e) => panic!("boot bench failed: {e}"),
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    drop(tx);
+
+    if let Some(ns) = *first_byte_ns.lock().unwrap() {
+        println!(
+            "{label} boot to first serial byte: {:.2} ms",
+            (ns as f64) / 1e6
+        );
+    } else if handle.is_finished() {
+        if let Ok(Err(VmmError::Hv(HvError::Denied))) = handle.join() {
+            eprintln!("HV_DENIED on boot bench");
+        }
+    }
+    std::process::exit(0);
 }

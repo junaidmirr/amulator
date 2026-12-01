@@ -118,6 +118,17 @@ impl Pic8259 {
         }
     }
 
+    /// Returns `true` if an unmasked interrupt is ready to be delivered.
+    pub fn has_pending(&self) -> bool {
+        let Some(irq) = self.master.pending_irq() else {
+            return false;
+        };
+        if irq == 2 {
+            return self.slave.pending_irq().is_some();
+        }
+        true
+    }
+
     /// Acknowledges and returns the highest-priority pending interrupt vector, if any.
     pub fn next_vector(&mut self) -> Option<u8> {
         let irq = self.master.pending_irq()?;

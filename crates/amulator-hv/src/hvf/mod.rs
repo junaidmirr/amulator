@@ -104,7 +104,120 @@ pub struct HvfVcpu {
     id: ffi::HvVcpuId,
 }
 
+const CR0_ET: u64 = 1 << 4;
+const CR0_NE: u64 = 1 << 5;
+const CR0_NW: u64 = 1 << 29;
+const CR0_CD: u64 = 1 << 30;
+const CR0_PG: u64 = 1 << 31;
+const CR0_MASK: u64 = CR0_PG | CR0_CD | CR0_NW | CR0_NE | CR0_ET;
+
+const CR4_PAE: u64 = 1 << 5;
+const CR4_VMXE: u64 = 1 << 13;
+
+const EFER_LME: u64 = 1 << 8;
+const EFER_LMA: u64 = 1 << 10;
+
 impl HvfVcpu {
+    fn enter_long_mode(&mut self, efer: u64) -> Result<()> {
+        let new_efer = efer | EFER_LMA;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, new_efer)?;
+        let entry_ctls = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS)?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+            entry_ctls | ffi::VMENTRY_GUEST_IA32E,
+        )?;
+        let tr_ar = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_TR_AR)?;
+        if (tr_ar & 0x0f) != 11 {
+            ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_TR_AR, (tr_ar & !0x0f) | 11)?;
+        }
+        Ok(())
+    }
+
+    fn exit_long_mode(&mut self, efer: u64) -> Result<()> {
+        let new_efer = efer & !EFER_LMA;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, new_efer)?;
+        let entry_ctls = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS)?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+            entry_ctls & !ffi::VMENTRY_GUEST_IA32E,
+        )?;
+        Ok(())
+    }
+
+    fn set_cr0(&mut self, mut cr0: u64) -> Result<()> {
+        let efer = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER)?;
+        let old_cr0 = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR0)?;
+        let changed = old_cr0 ^ cr0;
+
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_MASK, CR0_MASK)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_SHADOW, cr0)?;
+
+        if (efer & EFER_LME) != 0 {
+            if (changed & CR0_PG) != 0 {
+                if (cr0 & CR0_PG) != 0 {
+                    self.enter_long_mode(efer)?;
+                } else {
+                    self.exit_long_mode(efer)?;
+                }
+            }
+        } else {
+            let entry_ctls = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS)?;
+            ffi::vmx_write_vmcs(
+                self.id,
+                ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+                entry_ctls & !ffi::VMENTRY_GUEST_IA32E,
+            )?;
+        }
+
+        cr0 &= !(CR0_MASK & !CR0_PG);
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_CR0, cr0 | CR0_NE | CR0_ET)?;
+        ffi::vcpu_invalidate_tlb(self.id)?;
+        Ok(())
+    }
+
+    fn set_cr4(&mut self, cr4: u64) -> Result<()> {
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_CR4, cr4 | CR4_VMXE)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR4_SHADOW, cr4)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR4_MASK, CR4_VMXE)?;
+        ffi::vcpu_invalidate_tlb(self.id)?;
+        Ok(())
+    }
+
+    fn sync_mode_after_exit(&mut self) -> Result<()> {
+        let cr0 = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR0)?;
+        let cr4 = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR4)?;
+        let efer = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER)?;
+        let entry_ctls = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS)?;
+
+        let in_long_mode = (cr0 & CR0_PG) != 0 && (cr4 & CR4_PAE) != 0 && (efer & EFER_LME) != 0;
+        if in_long_mode {
+            if (efer & EFER_LMA) == 0 {
+                ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, efer | EFER_LMA)?;
+            }
+            if (entry_ctls & ffi::VMENTRY_GUEST_IA32E) == 0 {
+                ffi::vmx_write_vmcs(
+                    self.id,
+                    ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+                    entry_ctls | ffi::VMENTRY_GUEST_IA32E,
+                )?;
+            }
+        } else {
+            if (efer & EFER_LMA) != 0 {
+                ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, efer & !EFER_LMA)?;
+            }
+            if (entry_ctls & ffi::VMENTRY_GUEST_IA32E) != 0 {
+                ffi::vmx_write_vmcs(
+                    self.id,
+                    ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+                    entry_ctls & !ffi::VMENTRY_GUEST_IA32E,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn init_vmcs(&mut self) -> Result<()> {
         let cap_pin = ffi::vmx_read_capability(ffi::HV_VMX_CAP_PINBASED)?;
         let cap_proc = ffi::vmx_read_capability(ffi::HV_VMX_CAP_PROCBASED)?;
@@ -147,9 +260,9 @@ impl HvfVcpu {
             cap2ctrl(cap_exit, cur_exit),
         )?;
         ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_EXC_BITMAP, 0)?;
-        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_MASK, 0)?;
-        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_SHADOW, 0)?;
-        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR4_MASK, 0)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_MASK, CR0_MASK)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_SHADOW, CR0_NE | CR0_ET)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR4_MASK, CR4_VMXE)?;
         ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR4_SHADOW, 0)?;
 
         // Initialize TR (usable 16/32-bit busy TSS) and LDTR (unusable) for valid VMX guest state.
@@ -186,116 +299,140 @@ impl HvfVcpu {
 
 impl Vcpu for HvfVcpu {
     fn run(&mut self) -> Result<VmExit> {
-        loop {
-            if let Err(e) = ffi::vcpu_run(self.id) {
-                let instr_err = ffi::vmx_read_vmcs(self.id, 0x0000_4400).unwrap_or(0);
-                let reason = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_REASON).unwrap_or(0);
-                tracing::debug!(
-                    error = %e,
-                    instr_err,
-                    reason = format_args!("{reason:#x}"),
-                    "hv_vcpu_run failed"
-                );
-                return Err(e);
-            }
-            let reason = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_REASON)? & 0xffff;
-            if reason == ffi::VMX_REASON_IRQ {
-                continue;
-            }
-            let qualification = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_QUALIFIC)?;
-            let insn_len = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_VMEXIT_INSTR_LEN)?;
+        if let Err(e) = ffi::vcpu_run(self.id) {
+            let instr_err = ffi::vmx_read_vmcs(self.id, 0x0000_4400).unwrap_or(0);
+            let reason = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_REASON).unwrap_or(0);
+            tracing::debug!(
+                error = %e,
+                instr_err,
+                reason = format_args!("{reason:#x}"),
+                "hv_vcpu_run failed"
+            );
+            return Err(e);
+        }
+        let reason = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_REASON)? & 0xffff;
+        self.sync_mode_after_exit()?;
+        if reason == ffi::VMX_REASON_IRQ {
+            return Ok(VmExit::IrqWindow);
+        }
+        let qualification = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_QUALIFIC)?;
+        let insn_len = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_VMEXIT_INSTR_LEN)?;
 
-            return match reason {
-                ffi::VMX_REASON_TRIPLE_FAULT => Ok(VmExit::TripleFault),
-                ffi::VMX_REASON_IRQ_WND => Ok(VmExit::IrqWindow),
-                ffi::VMX_REASON_CPUID => {
-                    let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)? as u32;
-                    let rcx = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
-                    Ok(VmExit::Cpuid { rax, rcx, insn_len })
-                }
-                ffi::VMX_REASON_HLT => Ok(VmExit::Hlt { insn_len }),
-                ffi::VMX_REASON_MOV_CR => {
-                    let cr = (qualification & 0xf) as u8;
-                    let access_type = (qualification >> 4) & 0x3;
-                    let gpr = ((qualification >> 8) & 0xf) as u8;
-                    Ok(VmExit::CrAccess {
-                        cr,
-                        is_write: access_type == 0,
-                        gpr,
+        match reason {
+            ffi::VMX_REASON_TRIPLE_FAULT => Ok(VmExit::TripleFault),
+            ffi::VMX_REASON_IRQ_WND => Ok(VmExit::IrqWindow),
+            ffi::VMX_REASON_CPUID => {
+                let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)? as u32;
+                let rcx = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
+                Ok(VmExit::Cpuid { rax, rcx, insn_len })
+            }
+            ffi::VMX_REASON_HLT => Ok(VmExit::Hlt { insn_len }),
+            ffi::VMX_REASON_MOV_CR => {
+                let cr = (qualification & 0xf) as u8;
+                let access_type = (qualification >> 4) & 0x3;
+                let gpr = ((qualification >> 8) & 0xf) as u8;
+                Ok(VmExit::CrAccess {
+                    cr,
+                    is_write: access_type == 0,
+                    gpr,
+                    insn_len,
+                })
+            }
+            ffi::VMX_REASON_IO => {
+                let size = ((qualification & 0x7) as u8) + 1;
+                let is_in = (qualification & (1 << 3)) != 0;
+                let port = ((qualification >> 16) & 0xffff) as u16;
+                if is_in {
+                    Ok(VmExit::IoIn {
+                        port,
+                        size,
+                        insn_len,
+                    })
+                } else {
+                    let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)?;
+                    Ok(VmExit::IoOut {
+                        port,
+                        size,
+                        data: rax as u32,
                         insn_len,
                     })
                 }
-                ffi::VMX_REASON_IO => {
-                    let size = ((qualification & 0x7) as u8) + 1;
-                    let is_in = (qualification & (1 << 3)) != 0;
-                    let port = ((qualification >> 16) & 0xffff) as u16;
-                    if is_in {
-                        Ok(VmExit::IoIn {
-                            port,
-                            size,
-                            insn_len,
-                        })
-                    } else {
-                        let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)?;
-                        Ok(VmExit::IoOut {
-                            port,
-                            size,
-                            data: rax as u32,
-                            insn_len,
-                        })
-                    }
-                }
-                ffi::VMX_REASON_RDMSR => {
-                    let msr = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
-                    Ok(VmExit::Rdmsr { msr, insn_len })
-                }
-                ffi::VMX_REASON_WRMSR => {
-                    let msr = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
-                    let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)? & 0xffff_ffff;
-                    let rdx = ffi::vcpu_read_register(self.id, ffi::HV_X86_RDX)? & 0xffff_ffff;
-                    Ok(VmExit::Wrmsr {
-                        msr,
-                        val: rax | (rdx << 32),
-                        insn_len,
-                    })
-                }
-                ffi::VMX_REASON_EPT_VIOLATION => {
-                    let gpa = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_PHYSICAL_ADDRESS)?;
-                    Ok(VmExit::EptViolation {
-                        gpa,
-                        is_read: (qualification & 0x1) != 0,
-                        is_write: (qualification & 0x2) != 0,
-                        is_exec: (qualification & 0x4) != 0,
-                    })
-                }
-                _ => {
-                    let rip = self.read_reg(Reg::Rip).unwrap_or(0);
-                    let gpa =
-                        ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_PHYSICAL_ADDRESS).unwrap_or(0);
-                    let cs_base = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CS_BASE).unwrap_or(0);
-                    tracing::debug!(
-                        reason,
-                        qualification = format_args!("{qualification:#x}"),
-                        rip = format_args!("{rip:#x}"),
-                        gpa = format_args!("{gpa:#x}"),
-                        cs_base = format_args!("{cs_base:#x}"),
-                        "unhandled VM exit"
-                    );
-                    Ok(VmExit::Unknown {
-                        reason,
-                        qualification,
-                    })
-                }
-            };
+            }
+            ffi::VMX_REASON_RDMSR => {
+                let msr = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
+                Ok(VmExit::Rdmsr { msr, insn_len })
+            }
+            ffi::VMX_REASON_WRMSR => {
+                let msr = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
+                let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)? & 0xffff_ffff;
+                let rdx = ffi::vcpu_read_register(self.id, ffi::HV_X86_RDX)? & 0xffff_ffff;
+                Ok(VmExit::Wrmsr {
+                    msr,
+                    val: rax | (rdx << 32),
+                    insn_len,
+                })
+            }
+            ffi::VMX_REASON_EPT_VIOLATION => {
+                let gpa = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_PHYSICAL_ADDRESS)?;
+                Ok(VmExit::EptViolation {
+                    gpa,
+                    is_read: (qualification & 0x1) != 0,
+                    is_write: (qualification & 0x2) != 0,
+                    is_exec: (qualification & 0x4) != 0,
+                })
+            }
+            _ => {
+                let rip = self.read_reg(Reg::Rip).unwrap_or(0);
+                let gpa =
+                    ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_PHYSICAL_ADDRESS).unwrap_or(0);
+                let cr0 = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR0).unwrap_or(0);
+                let cr4 = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR4).unwrap_or(0);
+                let efer = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER).unwrap_or(0);
+                let ent = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS).unwrap_or(0);
+                let cs_ar = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CS_AR).unwrap_or(0);
+                let tr_ar = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_TR_AR).unwrap_or(0);
+                let irq_info =
+                    ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_IRQ_INFO).unwrap_or(0);
+                tracing::warn!(
+                    reason,
+                    qualification = format_args!("{qualification:#x}"),
+                    rip = format_args!("{rip:#x}"),
+                    gpa = format_args!("{gpa:#x}"),
+                    cr0 = format_args!("{cr0:#x}"),
+                    cr4 = format_args!("{cr4:#x}"),
+                    efer = format_args!("{efer:#x}"),
+                    ent = format_args!("{ent:#x}"),
+                    cs_ar = format_args!("{cs_ar:#x}"),
+                    tr_ar = format_args!("{tr_ar:#x}"),
+                    irq_info = format_args!("{irq_info:#x}"),
+                    "unhandled VM exit"
+                );
+                Ok(VmExit::Unknown {
+                    reason,
+                    qualification,
+                })
+            }
         }
     }
 
     fn read_reg(&self, reg: Reg) -> Result<u64> {
-        ffi::vcpu_read_register(self.id, map_reg(reg))
+        match reg {
+            Reg::Cr0 => ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR0),
+            Reg::Cr4 => ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR4),
+            _ => ffi::vcpu_read_register(self.id, map_reg(reg)),
+        }
     }
 
     fn write_reg(&mut self, reg: Reg, val: u64) -> Result<()> {
-        ffi::vcpu_write_register(self.id, map_reg(reg), val)
+        match reg {
+            Reg::Cr0 => self.set_cr0(val),
+            Reg::Cr4 => self.set_cr4(val),
+            Reg::Cr3 => {
+                ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_CR3, val)?;
+                ffi::vcpu_invalidate_tlb(self.id)
+            }
+            _ => ffi::vcpu_write_register(self.id, map_reg(reg), val),
+        }
     }
 
     fn set_segment(&mut self, seg: Segment, val: SegmentReg) -> Result<()> {
@@ -437,8 +574,13 @@ impl Vcpu for HvfVcpu {
     }
 
     fn write_efer(&mut self, val: u64) -> Result<()> {
-        // HVF manages LMA internally and rejects manual LMA writes in VMCS_GUEST_IA32_EFER.
-        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, val & !(1 << 10))
+        let cr0 = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR0)?;
+        let cr4 = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_CR4)?;
+        if (cr0 & CR0_PG) != 0 && (cr4 & CR4_PAE) != 0 && (val & EFER_LME) != 0 {
+            self.enter_long_mode(val)
+        } else {
+            self.exit_long_mode(val)
+        }
     }
 
     fn inject_irq(&mut self, vector: u8) -> Result<()> {

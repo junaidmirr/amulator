@@ -63,6 +63,9 @@ pub const HV_VMX_CAP_EXIT: u32 = 4;
 // VMCS field IDs from <Hypervisor/hv_arch_vmx.h>
 pub const VMCS_GUEST_PHYSICAL_ADDRESS: u32 = 0x0000_2400;
 pub const VMCS_GUEST_IA32_EFER: u32 = 0x0000_2806;
+pub const VMCS_GUEST_CR0: u32 = 0x0000_6800;
+pub const VMCS_GUEST_CR3: u32 = 0x0000_6802;
+pub const VMCS_GUEST_CR4: u32 = 0x0000_6804;
 pub const VMCS_CTRL_PIN_BASED: u32 = 0x0000_4000;
 pub const VMCS_CTRL_CPU_BASED: u32 = 0x0000_4002;
 pub const VMCS_CTRL_EXC_BITMAP: u32 = 0x0000_4004;
@@ -113,6 +116,7 @@ pub const CPU_BASED_VIRTUAL_INTR_WINDOW: u64 = 1 << 2;
 pub const CPU_BASED_HLT: u64 = 1 << 7;
 pub const CPU_BASED_SECONDARY_CTLS: u64 = 1 << 31;
 pub const CPU_BASED2_UNRESTRICTED: u64 = 1 << 7;
+pub const VMENTRY_GUEST_IA32E: u64 = 1 << 9;
 
 pub const VMX_REASON_IRQ: u64 = 1;
 pub const VMX_REASON_TRIPLE_FAULT: u64 = 2;
@@ -136,6 +140,7 @@ extern "C" {
     fn hv_vcpu_run(vcpu: HvVcpuId) -> HvReturn;
     fn hv_vcpu_read_register(vcpu: HvVcpuId, reg: u32, value: *mut u64) -> HvReturn;
     fn hv_vcpu_write_register(vcpu: HvVcpuId, reg: u32, value: u64) -> HvReturn;
+    fn hv_vcpu_invalidate_tlb(vcpu: HvVcpuId) -> HvReturn;
     fn hv_vcpu_enable_native_msr(vcpu: HvVcpuId, msr: u32, enable: bool) -> HvReturn;
     fn hv_vmx_vcpu_read_vmcs(vcpu: HvVcpuId, field: u32, value: *mut u64) -> HvReturn;
     fn hv_vmx_vcpu_write_vmcs(vcpu: HvVcpuId, field: u32, value: u64) -> HvReturn;
@@ -199,6 +204,12 @@ pub fn vcpu_read_register(vcpu: HvVcpuId, reg: u32) -> Result<u64> {
 pub fn vcpu_write_register(vcpu: HvVcpuId, reg: u32, val: u64) -> Result<()> {
     // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
     let rc = unsafe { hv_vcpu_write_register(vcpu, reg, val) };
+    HvError::check_hvf(rc)
+}
+
+pub fn vcpu_invalidate_tlb(vcpu: HvVcpuId) -> Result<()> {
+    // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
+    let rc = unsafe { hv_vcpu_invalidate_tlb(vcpu) };
     HvError::check_hvf(rc)
 }
 

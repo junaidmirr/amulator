@@ -198,7 +198,12 @@ pub fn load_bzimage(
         .copy_from_slice(&(CMDLINE_ADDR as u32).to_le_bytes());
 
     if let Some(rd) = initrd {
-        let rd_addr = (code32_start + (payload.len() as u64)).next_multiple_of(4096);
+        // Place initrd well above the decompressed kernel (init_size); 64 MiB when RAM >= 96 MiB.
+        let rd_addr = if mem.size() >= 96 * 1024 * 1024 {
+            0x0400_0000u64
+        } else {
+            (code32_start + (payload.len() as u64)).next_multiple_of(4096)
+        };
         mem.write_bytes(rd_addr, rd)?;
         bp[RAMDISK_IMAGE_OFFSET..RAMDISK_IMAGE_OFFSET + 4]
             .copy_from_slice(&(rd_addr as u32).to_le_bytes());
@@ -216,7 +221,7 @@ pub fn load_bzimage(
     }
 
     mem.write_bytes(BOOT_PARAMS_ADDR, &bp)?;
-    Ok(code32_start + KERNEL_64_OFFSET)
+    Ok(code32_start)
 }
 
 #[cfg(test)]
@@ -273,7 +278,7 @@ mod tests {
             "console=ttyS0 earlyprintk=serial,ttyS0",
         )
         .unwrap();
-        assert_eq!(entry, 0x10_0200);
+        assert_eq!(entry, 0x10_0000);
 
         let mut bp = [0u8; 4096];
         mem.read_bytes(BOOT_PARAMS_ADDR, &mut bp).unwrap();
