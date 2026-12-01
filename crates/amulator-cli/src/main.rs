@@ -10,8 +10,8 @@ use amulator_display::{
 use amulator_hv::{HvfHypervisor, Hypervisor};
 use amulator_net::PortForward;
 use amulator_vmm::{
-    boot_linux_with_display, run_hello_guest, BootConfig, DiskConfig, GuestMode, StopReason,
-    TransportKind,
+    boot_linux_with_display, run_hello_guest, BootConfig, DiskConfig, GpuMode, GuestMode,
+    StopReason, TransportKind,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -53,6 +53,9 @@ struct BootArgs {
     /// Virtual display resolution (WxH).
     #[arg(long, default_value = "1080x1920")]
     display: String,
+    /// GPU rendering mode (software 2D or virgl 3D).
+    #[arg(long, value_enum, default_value_t = GpuArg::Software)]
+    gpu: GpuArg,
     /// Run without opening a GUI window (HeadlessDisplay sink).
     #[arg(long)]
     headless: bool,
@@ -95,6 +98,12 @@ enum ModeArg {
 enum TransportArg {
     Mmio,
     Pci,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GpuArg {
+    Software,
+    Virgl,
 }
 
 fn main() -> Result<()> {
@@ -251,6 +260,10 @@ fn run_boot(args: BootArgs) -> Result<()> {
         TransportArg::Pci => TransportKind::Pci,
     };
     let (display_width, display_height) = parse_display_size(&args.display)?;
+    let gpu_mode = match args.gpu {
+        GpuArg::Software => GpuMode::Software,
+        GpuArg::Virgl => GpuMode::Virgl,
+    };
     let config = BootConfig {
         ram_size,
         disks,
@@ -259,6 +272,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
         cpus: args.cpus.max(1),
         display_width,
         display_height,
+        gpu_mode,
         print_stats: args.stats,
     };
 

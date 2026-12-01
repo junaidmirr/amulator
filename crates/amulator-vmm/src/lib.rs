@@ -9,6 +9,7 @@ pub mod guest;
 pub mod memory;
 pub mod vmm;
 
+pub use amulator_virtio::GpuMode;
 pub use error::{Result, VmmError};
 pub use memory::GuestMemory;
 pub use vmm::{

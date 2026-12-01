@@ -27,5 +27,10 @@
    - `acpi`: `RSDP`, `XSDT`, `FADT`, `DSDT`, `FACS`, and `MADT` (per-vCPU LAPIC entries) at `0xE0000..0xE5000`.
    - `vmm`: one OS thread per vCPU (`--cpus N`), BSP + AP `SIPI` startup, `CPUID` topology, and `cpu_emul` MMIO/MSR/CR emulation.
 
-6. **`amulator-cli` (CLI)**
-   - `amulator doctor`, `amulator run-test`, and `amulator boot --kernel ... [--initrd ...] [--disk ...] [--ro] [--ram 512M] [--forward tcp:5555-:5555] [--transport mmio|pci] [--cpus 2] [--cmdline "..."]`.
+6. **`amulator-gpu3d` & `VirtioGpu` 3D Threading (`--gpu virgl`)**
+   - OpenGL/CGL contexts are thread-affine (`CGLSetCurrentContext` binds to one OS thread). `VirglService` in `amulator-gpu3d` spawns a single dedicated `"amulator-virgl"` render thread that creates and holds the CGL 3.2 Core context and owns all `virglrenderer` calls (`virgl_renderer_init`, `submit_cmd`, `transfer_*`, `create_fence`, `poll`, and `virgl_renderer_transfer_read_iov` scanout readback).
+   - `VirtioGpu` (called from vCPU VM-exit threads) validates all guest sizes, resource IDs, context IDs, and iovec bounds up front, then sends commands to the render thread over a bounded `std::sync::mpsc` channel.
+   - Commands with `VIRTIO_GPU_FLAG_FENCE` are held pending in `VirtioGpu` and are only completed in the used ring when `virglrenderer`'s `write_fence` callback fires on the render thread and kicks the vCPU via `VcpuWakeGate`. A lightweight poll timer ensures `virgl_renderer_poll()` drains completed GL fences even while vCPUs are halted.
+
+7. **`amulator-cli` (CLI)**
+   - `amulator doctor`, `amulator run-test`, and `amulator boot --kernel ... [--initrd ...] [--disk ...] [--ro] [--ram 512M] [--forward tcp:5555-:5555] [--transport mmio|pci] [--cpus 2] [--gpu software|virgl] [--cmdline "..."]`.

@@ -14,8 +14,8 @@ use amulator_display::{DisplayInputEvent, DisplaySink};
 use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
 use amulator_net::{NetBackend, PortForward, SlirpBackend};
 use amulator_virtio::{
-    InputKind, VirtioBlk, VirtioDevice, VirtioGpu, VirtioInput, VirtioMmio, VirtioNet, VirtioPci,
-    VirtioRng, VirtioTransport,
+    GpuMode, InputKind, VirtioBlk, VirtioDevice, VirtioGpu, VirtioInput, VirtioMmio, VirtioNet,
+    VirtioPci, VirtioRng, VirtioTransport,
 };
 use tracing::{debug, warn};
 
@@ -83,6 +83,7 @@ pub struct BootConfig {
     pub cpus: u8,
     pub display_width: u32,
     pub display_height: u32,
+    pub gpu_mode: GpuMode,
     pub print_stats: bool,
 }
 
@@ -96,6 +97,7 @@ impl Default for BootConfig {
             cpus: 1,
             display_width: 1080,
             display_height: 1920,
+            gpu_mode: GpuMode::Software,
             print_stats: false,
         }
     }
@@ -702,11 +704,13 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             base_mmio,
             base_bar,
             12,
-            Box::new(VirtioGpu::new(
+            Box::new(VirtioGpu::new_with_mode(
                 mem.mmap(),
                 config.display_width,
                 config.display_height,
                 sink,
+                config.gpu_mode,
+                Some(waker_fn.clone()),
             )),
         );
         let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);
