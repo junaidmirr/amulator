@@ -24,6 +24,8 @@ pub fn current_vcpu_id() -> u8 {
 /// Per-vCPU Local APIC state (`0xfee0_0000..0xfee0_1000`).
 pub struct Lapic {
     id: u32,
+    ldr: u32,
+    dfr: u32,
     tpr: u32,
     svr: u32,
     lvt_timer: u32,
@@ -55,6 +57,8 @@ impl Lapic {
         let now = Instant::now();
         Self {
             id: u32::from(apic_id) << 24,
+            ldr: 0,
+            dfr: 0xffff_ffff,
             tpr: 0,
             svr: 0x1ff,
             lvt_timer: 0x1_0000, // masked
@@ -125,6 +129,8 @@ impl Lapic {
             0x020 => self.id,
             0x030 => 0x0005_0014, // Version: 6 LVT entries, v1.4
             0x080 => self.tpr,
+            0x0d0 => self.ldr,
+            0x0e0 => self.dfr,
             0x0f0 => self.svr,
             0x300 => self.icr_lo & !(1 << 12), // Delivery status = Idle
             0x310 => self.icr_hi,
@@ -152,6 +158,8 @@ impl Lapic {
             0x020 => self.id = val,
             0x080 => self.tpr = val,
             0x0b0 => {} // EOI
+            0x0d0 => self.ldr = val,
+            0x0e0 => self.dfr = val,
             0x0f0 => self.svr = val,
             0x300 => self.icr_lo = val,
             0x310 => self.icr_hi = val,
@@ -222,11 +230,22 @@ impl LapicCluster {
     fn deliver_icr(&mut self, sender_id: u8, icr_lo: u32, icr_hi: u32) {
         let vector = (icr_lo & 0xff) as u8;
         let delivery_mode = (icr_lo >> 8) & 0x7;
+        let dest_logical = (icr_lo & (1 << 11)) != 0;
         let shorthand = (icr_lo >> 18) & 0x3;
         let dest = ((icr_hi >> 24) & 0xff) as usize;
         let sender = usize::from(sender_id);
 
         let targets: Vec<usize> = match shorthand {
+            0 if dest_logical => (0..self.lapics.len())
+                .filter(|&i| {
+                    let ldr_bits = (self.lapics[i].ldr >> 24) as usize;
+                    if ldr_bits != 0 {
+                        (ldr_bits & dest) != 0
+                    } else {
+                        (dest & (1 << i)) != 0
+                    }
+                })
+                .collect(),
             0 => (0..self.lapics.len()).filter(|&i| i == dest).collect(),
             1 => vec![sender],
             2 => (0..self.lapics.len()).collect(),
