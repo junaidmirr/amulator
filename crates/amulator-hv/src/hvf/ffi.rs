@@ -68,10 +68,12 @@ pub const VMCS_CTRL_CPU_BASED: u32 = 0x0000_4002;
 pub const VMCS_CTRL_EXC_BITMAP: u32 = 0x0000_4004;
 pub const VMCS_CTRL_VMEXIT_CONTROLS: u32 = 0x0000_400c;
 pub const VMCS_CTRL_VMENTRY_CONTROLS: u32 = 0x0000_4012;
+pub const VMCS_CTRL_VMENTRY_IRQ_INFO: u32 = 0x0000_4016;
 pub const VMCS_CTRL_CPU_BASED2: u32 = 0x0000_401e;
 pub const VMCS_RO_EXIT_REASON: u32 = 0x0000_4402;
 pub const VMCS_RO_VMEXIT_INSTR_LEN: u32 = 0x0000_440c;
 pub const VMCS_RO_EXIT_QUALIFIC: u32 = 0x0000_6400;
+pub const VMCS_GUEST_INTERRUPTIBILITY: u32 = 0x0000_4824;
 
 pub const VMCS_GUEST_ES_LIMIT: u32 = 0x0000_4800;
 pub const VMCS_GUEST_CS_LIMIT: u32 = 0x0000_4802;
@@ -107,14 +109,20 @@ pub const VMCS_CTRL_CR0_SHADOW: u32 = 0x0000_6004;
 pub const VMCS_CTRL_CR4_SHADOW: u32 = 0x0000_6006;
 
 // VMCS control bits and exit reasons
+pub const CPU_BASED_VIRTUAL_INTR_WINDOW: u64 = 1 << 2;
 pub const CPU_BASED_HLT: u64 = 1 << 7;
 pub const CPU_BASED_SECONDARY_CTLS: u64 = 1 << 31;
 pub const CPU_BASED2_UNRESTRICTED: u64 = 1 << 7;
-pub const VMENTRY_GUEST_IA32E: u64 = 1 << 9;
 
 pub const VMX_REASON_IRQ: u64 = 1;
+pub const VMX_REASON_TRIPLE_FAULT: u64 = 2;
+pub const VMX_REASON_IRQ_WND: u64 = 7;
+pub const VMX_REASON_CPUID: u64 = 10;
 pub const VMX_REASON_HLT: u64 = 12;
+pub const VMX_REASON_MOV_CR: u64 = 28;
 pub const VMX_REASON_IO: u64 = 30;
+pub const VMX_REASON_RDMSR: u64 = 31;
+pub const VMX_REASON_WRMSR: u64 = 32;
 pub const VMX_REASON_EPT_VIOLATION: u64 = 48;
 
 #[link(name = "Hypervisor", kind = "framework")]

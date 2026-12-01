@@ -89,6 +89,30 @@ pub enum VmExit {
     },
     /// Guest executed an `IN` port I/O instruction.
     IoIn { port: u16, size: u8, insn_len: u64 },
+    /// Guest executed `CPUID`.
+    Cpuid { rax: u32, rcx: u32, insn_len: u64 },
+    /// Guest executed `RDMSR`.
+    Rdmsr { msr: u32, insn_len: u64 },
+    /// Guest executed `WRMSR`.
+    Wrmsr { msr: u32, val: u64, insn_len: u64 },
+    /// Guest accessed a control register (`MOV CRn`).
+    CrAccess {
+        cr: u8,
+        is_write: bool,
+        gpr: u8,
+        insn_len: u64,
+    },
+    /// Guest accessed an unmapped or permission-faulted guest physical address.
+    EptViolation {
+        gpa: u64,
+        is_read: bool,
+        is_write: bool,
+        is_exec: bool,
+    },
+    /// Guest hit a triple fault.
+    TripleFault,
+    /// Interrupt window opened (ready to inject a pending external IRQ).
+    IrqWindow,
     /// Unhandled or platform-specific exit.
     Unknown { reason: u64, qualification: u64 },
 }
@@ -145,8 +169,23 @@ pub trait Vcpu {
     /// Configures the vCPU for 16-bit real mode execution.
     fn configure_real_mode(&mut self) -> Result<()>;
 
-    /// Configures the vCPU for 64-bit long mode execution with the given `CR3` page table root.
-    fn configure_long_mode(&mut self, cr3: u64) -> Result<()>;
+    /// Configures the vCPU for 32-bit flat protected mode with the given GDT.
+    fn configure_protected_mode(&mut self, gdt_base: u64, gdt_limit: u16) -> Result<()>;
+
+    /// Reads `IA32_EFER`.
+    fn read_efer(&self) -> Result<u64>;
+
+    /// Writes `IA32_EFER`.
+    fn write_efer(&mut self, val: u64) -> Result<()>;
+
+    /// Injects an external maskable interrupt vector on the next VM entry.
+    fn inject_irq(&mut self, vector: u8) -> Result<()>;
+
+    /// Enables or disables VM exit when the guest interrupt window opens.
+    fn set_irq_window_exit(&mut self, enable: bool) -> Result<()>;
+
+    /// Returns `true` if the guest can currently accept a maskable external interrupt.
+    fn is_interrupt_window_open(&self) -> Result<bool>;
 
     /// Advances `RIP` past the current instruction.
     fn advance_rip(&mut self, insn_len: u64) -> Result<()> {

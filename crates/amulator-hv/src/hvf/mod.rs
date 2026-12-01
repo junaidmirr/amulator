@@ -168,7 +168,6 @@ impl HvfVcpu {
 
 impl Vcpu for HvfVcpu {
     fn run(&mut self) -> Result<VmExit> {
-        let mut ept_retries = 0u32;
         loop {
             if let Err(e) = ffi::vcpu_run(self.id) {
                 let instr_err = ffi::vmx_read_vmcs(self.id, 0x0000_4400).unwrap_or(0);
@@ -185,17 +184,29 @@ impl Vcpu for HvfVcpu {
             if reason == ffi::VMX_REASON_IRQ {
                 continue;
             }
-            // HVF can surface a first-touch EPT violation before populating the EPT entry;
-            // re-enter once or twice, and only report Unknown if it persists (e.g. unmapped MMIO).
-            if reason == ffi::VMX_REASON_EPT_VIOLATION && ept_retries < 4 {
-                ept_retries += 1;
-                continue;
-            }
             let qualification = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_QUALIFIC)?;
             let insn_len = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_VMEXIT_INSTR_LEN)?;
 
             return match reason {
+                ffi::VMX_REASON_TRIPLE_FAULT => Ok(VmExit::TripleFault),
+                ffi::VMX_REASON_IRQ_WND => Ok(VmExit::IrqWindow),
+                ffi::VMX_REASON_CPUID => {
+                    let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)? as u32;
+                    let rcx = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
+                    Ok(VmExit::Cpuid { rax, rcx, insn_len })
+                }
                 ffi::VMX_REASON_HLT => Ok(VmExit::Hlt { insn_len }),
+                ffi::VMX_REASON_MOV_CR => {
+                    let cr = (qualification & 0xf) as u8;
+                    let access_type = (qualification >> 4) & 0x3;
+                    let gpr = ((qualification >> 8) & 0xf) as u8;
+                    Ok(VmExit::CrAccess {
+                        cr,
+                        is_write: access_type == 0,
+                        gpr,
+                        insn_len,
+                    })
+                }
                 ffi::VMX_REASON_IO => {
                     let size = ((qualification & 0x7) as u8) + 1;
                     let is_in = (qualification & (1 << 3)) != 0;
@@ -215,6 +226,29 @@ impl Vcpu for HvfVcpu {
                             insn_len,
                         })
                     }
+                }
+                ffi::VMX_REASON_RDMSR => {
+                    let msr = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
+                    Ok(VmExit::Rdmsr { msr, insn_len })
+                }
+                ffi::VMX_REASON_WRMSR => {
+                    let msr = ffi::vcpu_read_register(self.id, ffi::HV_X86_RCX)? as u32;
+                    let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)? & 0xffff_ffff;
+                    let rdx = ffi::vcpu_read_register(self.id, ffi::HV_X86_RDX)? & 0xffff_ffff;
+                    Ok(VmExit::Wrmsr {
+                        msr,
+                        val: rax | (rdx << 32),
+                        insn_len,
+                    })
+                }
+                ffi::VMX_REASON_EPT_VIOLATION => {
+                    let gpa = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_PHYSICAL_ADDRESS)?;
+                    Ok(VmExit::EptViolation {
+                        gpa,
+                        is_read: (qualification & 0x1) != 0,
+                        is_write: (qualification & 0x2) != 0,
+                        is_exec: (qualification & 0x4) != 0,
+                    })
                 }
                 _ => {
                     let rip = self.read_reg(Reg::Rip).unwrap_or(0);
@@ -340,39 +374,34 @@ impl Vcpu for HvfVcpu {
         Ok(())
     }
 
-    fn configure_long_mode(&mut self, cr3: u64) -> Result<()> {
+    fn configure_protected_mode(&mut self, gdt_base: u64, gdt_limit: u16) -> Result<()> {
         let cap_entry = ffi::vmx_read_capability(ffi::HV_VMX_CAP_ENTRY)?;
-        let cur_entry = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS)?;
         ffi::vmx_write_vmcs(
             self.id,
             ffi::VMCS_CTRL_VMENTRY_CONTROLS,
-            cap2ctrl(cap_entry, cur_entry | ffi::VMENTRY_GUEST_IA32E),
+            cap2ctrl(cap_entry, 0),
         )?;
-        // EFER: LME (bit 8) | LMA (bit 10)
-        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, (1 << 8) | (1 << 10))?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, 0)?;
 
-        self.write_reg(Reg::Cr3, cr3)?;
-        // CR4: PAE (bit 5) | VMXE (bit 13)
-        self.write_reg(Reg::Cr4, (1 << 5) | (1 << 13))?;
-        // CR0: PE (bit 0) | ET (bit 4) | NE (bit 5) | PG (bit 31)
-        self.write_reg(Reg::Cr0, (1 << 31) | (1 << 5) | (1 << 4) | 1)?;
+        self.write_reg(Reg::GdtBase, gdt_base)?;
+        self.write_reg(Reg::GdtLimit, u64::from(gdt_limit))?;
+        self.write_reg(Reg::Cr4, 0x2000)?; // VMXE
+        self.write_reg(Reg::Cr0, 0x31)?; // PE | ET | NE
         self.write_reg(Reg::Rflags, 0x2)?;
 
-        // 64-bit code segment (L=1, D=0, G=1, P=1, S=1, Type=0xb) -> AR = 0xa09b
-        let code64 = SegmentReg {
+        let code32 = SegmentReg {
             selector: 0x08,
             base: 0,
             limit: 0xffff_ffff,
-            access_rights: 0xa09b,
+            access_rights: 0xc09b,
         };
-        // 64-bit data segment (G=1, B=1, P=1, S=1, Type=0x3) -> AR = 0xc093
-        let data64 = SegmentReg {
+        let data32 = SegmentReg {
             selector: 0x10,
             base: 0,
             limit: 0xffff_ffff,
             access_rights: 0xc093,
         };
-        self.set_segment(Segment::Cs, code64)?;
+        self.set_segment(Segment::Cs, code32)?;
         for seg in [
             Segment::Ss,
             Segment::Ds,
@@ -380,9 +409,47 @@ impl Vcpu for HvfVcpu {
             Segment::Fs,
             Segment::Gs,
         ] {
-            self.set_segment(seg, data64)?;
+            self.set_segment(seg, data32)?;
         }
         Ok(())
+    }
+
+    fn read_efer(&self) -> Result<u64> {
+        ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER)
+    }
+
+    fn write_efer(&mut self, val: u64) -> Result<()> {
+        // HVF manages LMA internally and rejects manual LMA writes in VMCS_GUEST_IA32_EFER.
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, val & !(1 << 10))
+    }
+
+    fn inject_irq(&mut self, vector: u8) -> Result<()> {
+        let info = (1u64 << 31) | u64::from(vector);
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_IRQ_INFO, info)
+    }
+
+    fn set_irq_window_exit(&mut self, enable: bool) -> Result<()> {
+        let cap_proc = ffi::vmx_read_capability(ffi::HV_VMX_CAP_PROCBASED)?;
+        let cur_proc = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_CPU_BASED)?;
+        let desired = if enable {
+            cur_proc | ffi::CPU_BASED_VIRTUAL_INTR_WINDOW
+        } else {
+            cur_proc & !ffi::CPU_BASED_VIRTUAL_INTR_WINDOW
+        };
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_CPU_BASED,
+            cap2ctrl(cap_proc, desired),
+        )
+    }
+
+    fn is_interrupt_window_open(&self) -> Result<bool> {
+        let rflags = self.read_reg(Reg::Rflags)?;
+        if (rflags & (1 << 9)) == 0 {
+            return Ok(false);
+        }
+        let irq_state = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_INTERRUPTIBILITY)?;
+        Ok((irq_state & 0x3) == 0)
     }
 }
 
