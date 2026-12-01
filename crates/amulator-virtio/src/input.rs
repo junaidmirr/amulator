@@ -10,10 +10,11 @@ use crate::queue::VirtQueue;
 const VIRTIO_ID_INPUT: u32 = 18;
 const QUEUE_MAX_SIZES: &[u16] = &[64, 16]; // 0 = eventq, 1 = statusq
 
-// Linux input event types
+// Linux input event types & codes
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
+const BTN_TOUCH: u16 = 0x14a;
 
 #[derive(Debug, Clone, Copy)]
 pub enum InputKind {
@@ -111,7 +112,8 @@ impl InputEventHandle {
                 (self.waker)();
             }
             (InputKind::Tablet, DisplayInputEvent::PointerButton { button, pressed }) => {
-                q.push_back(encode_ev(EV_KEY, button, i32::from(pressed)));
+                let code = if button == 0x110 { BTN_TOUCH } else { button };
+                q.push_back(encode_ev(EV_KEY, code, i32::from(pressed)));
                 q.push_back(encode_ev(EV_SYN, 0, 0));
                 drop(q);
                 (self.waker)();
@@ -164,10 +166,15 @@ impl VirtioDevice for VirtioInput {
                 cfg[2] = 16;
                 cfg[8..24].fill(0xff);
             }
+            (0x10, 0, InputKind::Tablet) => {
+                // VIRTIO_INPUT_CFG_PROP_BITS: INPUT_PROP_DIRECT (bit 1 = 0x02)
+                cfg[2] = 1;
+                cfg[8] = 0x02;
+            }
             (0x11, 1, InputKind::Tablet) => {
-                // EV_KEY bitmap: BTN_LEFT/RIGHT/MIDDLE (0x110..0x112 => byte 0x22)
-                cfg[2] = 40;
-                cfg[8 + 0x22] = 0x07;
+                // EV_KEY bitmap: BTN_TOUCH (0x14a = 330 => byte 41, bit 2 = 0x04)
+                cfg[2] = 42;
+                cfg[8 + 41] = 0x04;
             }
             (0x11, 3, InputKind::Tablet) => {
                 // EV_ABS bitmap: ABS_X (0), ABS_Y (1)
