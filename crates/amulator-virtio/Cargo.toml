@@ -1,0 +1,11 @@
+[package]
+name = "amulator-virtio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+amulator-devices.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+vm-memory.workspace = true
