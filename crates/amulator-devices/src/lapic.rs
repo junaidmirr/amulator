@@ -1,12 +1,16 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::bus::Device;
 
 pub const LAPIC_BASE: u64 = 0xfee0_0000;
 pub const LAPIC_SIZE: u64 = 0x1000;
+pub const IA32_TSC_DEADLINE_MSR: u32 = 0x6e0;
+
+/// APIC bus / core crystal clock frequency (25 MHz, matching CPUID leaf 0x15 ECX).
+const APIC_BUS_HZ: u128 = 25_000_000;
 
 thread_local! {
     static CURRENT_VCPU_ID: Cell<u8> = const { Cell::new(0) };
@@ -21,8 +25,19 @@ pub fn current_vcpu_id() -> u8 {
     CURRENT_VCPU_ID.with(Cell::get)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimerMode {
+    OneShot = 0,
+    Periodic = 1,
+    TscDeadline = 2,
+}
+
+pub type VcpuWaker = Arc<dyn Fn(u8) + Send + Sync>;
+pub type TimerArmer = Arc<dyn Fn(u8, Option<u64>) + Send + Sync>;
+
 /// Per-vCPU Local APIC state (`0xfee0_0000..0xfee0_1000`).
 pub struct Lapic {
+    apic_id: u8,
     id: u32,
     ldr: u32,
     dfr: u32,
@@ -37,7 +52,10 @@ pub struct Lapic {
     icr_lo: u32,
     icr_hi: u32,
     timer_start: Instant,
-    last_fire: Instant,
+    timer_deadline: Option<Instant>,
+    timer_period: Duration,
+    tsc_deadline: u64,
+    tsc_hz: u64,
     pending_ipis: VecDeque<u8>,
     pending_sipi: Option<u8>,
 }
@@ -54,8 +72,8 @@ impl Lapic {
     }
 
     pub fn new_with_id(apic_id: u8) -> Self {
-        let now = Instant::now();
         Self {
+            apic_id,
             id: u32::from(apic_id) << 24,
             ldr: 0,
             dfr: 0xffff_ffff,
@@ -69,8 +87,11 @@ impl Lapic {
             timer_div: 0,
             icr_lo: 0,
             icr_hi: 0,
-            timer_start: now,
-            last_fire: now,
+            timer_start: Instant::now(),
+            timer_deadline: None,
+            timer_period: Duration::ZERO,
+            tsc_deadline: 0,
+            tsc_hz: 2_000_000_000,
             pending_ipis: VecDeque::new(),
             pending_sipi: None,
         }
@@ -90,41 +111,128 @@ impl Lapic {
         }
     }
 
-    /// Non-destructive check whether this LAPIC has a pending IPI or timer IRQ.
+    fn timer_mode(&self) -> TimerMode {
+        match (self.lvt_timer >> 17) & 0x3 {
+            1 => TimerMode::Periodic,
+            2 => TimerMode::TscDeadline,
+            _ => TimerMode::OneShot,
+        }
+    }
+
+    fn timer_masked(&self) -> bool {
+        (self.lvt_timer & (1 << 16)) != 0
+    }
+
+    fn ticks_to_duration(&self, ticks: u32) -> Duration {
+        let ns = (u128::from(ticks) * u128::from(self.divider()) * 1_000_000_000) / APIC_BUS_HZ;
+        Duration::from_nanos(ns.min(u128::from(u64::MAX)) as u64)
+    }
+
+    fn elapsed_ticks(&self) -> u64 {
+        let elapsed_ns = self.timer_start.elapsed().as_nanos();
+        let denom = u128::from(self.divider()) * 1_000_000_000;
+        ((elapsed_ns * APIC_BUS_HZ) / denom) as u64
+    }
+
+    fn arm_lvt_timer(&mut self) -> Option<u64> {
+        let mode = self.timer_mode();
+        if mode == TimerMode::TscDeadline {
+            if self.tsc_deadline == 0 {
+                self.timer_deadline = None;
+                return None;
+            }
+            return self
+                .timer_deadline
+                .map(|d| d.saturating_duration_since(Instant::now()).as_nanos() as u64);
+        }
+        if self.timer_init == 0 {
+            self.timer_deadline = None;
+            self.timer_period = Duration::ZERO;
+            return None;
+        }
+        let period = self.ticks_to_duration(self.timer_init);
+        self.timer_period = period;
+        let now = Instant::now();
+        self.timer_start = now;
+        self.timer_deadline = Some(now + period);
+        Some(period.as_nanos().min(u128::from(u64::MAX)) as u64)
+    }
+
+    /// Arms or disarms TSC-deadline timer (`IA32_TSC_DEADLINE`, MSR `0x6e0`).
+    pub fn write_tsc_deadline(&mut self, deadline: u64, now_tsc: u64) -> Option<u64> {
+        if self.timer_mode() != TimerMode::TscDeadline || deadline == 0 {
+            self.tsc_deadline = 0;
+            self.timer_deadline = None;
+            return None;
+        }
+        self.tsc_deadline = deadline;
+        let delta_tsc = deadline.saturating_sub(now_tsc);
+        let delay_ns = (u128::from(delta_tsc) * 1_000_000_000) / u128::from(self.tsc_hz.max(1));
+        let delay_ns = delay_ns.min(u128::from(u64::MAX)) as u64;
+        self.timer_deadline = Some(Instant::now() + Duration::from_nanos(delay_ns));
+        Some(delay_ns)
+    }
+
+    pub fn read_tsc_deadline(&self) -> u64 {
+        if self.timer_mode() == TimerMode::TscDeadline {
+            self.tsc_deadline
+        } else {
+            0
+        }
+    }
+
+    /// Non-destructive check whether this LAPIC has a pending IPI or expired timer IRQ.
     pub fn has_pending_timer(&self) -> bool {
         if !self.pending_ipis.is_empty() {
             return true;
         }
-        if self.timer_init == 0 || (self.lvt_timer & (1 << 16)) != 0 {
+        if self.timer_masked() {
             return false;
         }
-        let freq_hz = 1_000_000_000u128 / u128::from(self.divider());
-        let period_ns = (u128::from(self.timer_init) * 1_000_000_000) / freq_hz.max(1);
-        self.last_fire.elapsed().as_nanos() >= period_ns.max(1_000_000)
+        self.timer_deadline.is_some_and(|d| Instant::now() >= d)
     }
 
-    /// Returns a pending IPI or timer vector if ready.
-    pub fn poll_timer(&mut self) -> Option<u8> {
+    /// Returns a pending IPI or expired timer vector if ready, plus `Some(next_ns)` to re-arm periodic.
+    pub fn poll_timer(&mut self) -> (Option<u8>, Option<u64>) {
         if let Some(vec) = self.pending_ipis.pop_front() {
-            return Some(vec);
+            return (Some(vec), None);
         }
-        if self.timer_init == 0 || (self.lvt_timer & (1 << 16)) != 0 {
-            return None;
+        if self.timer_masked() {
+            return (None, None);
         }
-        let freq_hz = 1_000_000_000u128 / u128::from(self.divider());
-        let period_ns = (u128::from(self.timer_init) * 1_000_000_000) / freq_hz.max(1);
-        if self.last_fire.elapsed().as_nanos() >= period_ns.max(1_000_000) {
-            self.last_fire = Instant::now();
-            let periodic = (self.lvt_timer & (1 << 17)) != 0;
-            if !periodic {
-                self.timer_init = 0;
+        let Some(deadline) = self.timer_deadline else {
+            return (None, None);
+        };
+        let now = Instant::now();
+        if now < deadline {
+            return (None, None);
+        }
+        let vec = (self.lvt_timer & 0xff) as u8;
+        match self.timer_mode() {
+            TimerMode::Periodic if !self.timer_period.is_zero() => {
+                let mut next = deadline + self.timer_period;
+                if next <= now {
+                    next = now + self.timer_period;
+                }
+                self.timer_deadline = Some(next);
+                self.timer_start = now;
+                let next_ns = next.saturating_duration_since(now).as_nanos() as u64;
+                (Some(vec), Some(next_ns))
             }
-            return Some((self.lvt_timer & 0xff) as u8);
+            TimerMode::TscDeadline => {
+                self.tsc_deadline = 0;
+                self.timer_deadline = None;
+                (Some(vec), None)
+            }
+            _ => {
+                self.timer_init = 0;
+                self.timer_deadline = None;
+                (Some(vec), None)
+            }
         }
-        None
     }
 
-    fn mmio_read_local(&mut self, offset: u64) -> u32 {
+    fn mmio_read_local(&self, offset: u64) -> u32 {
         match offset {
             0x020 => self.id,
             0x030 => 0x0005_0014, // Version: 6 LVT entries, v1.4
@@ -139,21 +247,27 @@ impl Lapic {
             0x360 => self.lvt_lint1,
             0x370 => self.lvt_error,
             0x380 => self.timer_init,
-            0x390 => {
-                if self.timer_init == 0 {
-                    0
-                } else {
-                    let elapsed_ticks =
-                        (self.timer_start.elapsed().as_nanos() / u128::from(self.divider())) as u32;
-                    self.timer_init.saturating_sub(elapsed_ticks)
+            0x390 => match self.timer_mode() {
+                TimerMode::TscDeadline => 0,
+                TimerMode::Periodic => {
+                    if self.timer_init == 0 {
+                        0
+                    } else {
+                        let period = u64::from(self.timer_init);
+                        (period - (self.elapsed_ticks() % period)) as u32
+                    }
                 }
-            }
+                TimerMode::OneShot => self
+                    .timer_init
+                    .saturating_sub(self.elapsed_ticks().min(u64::from(u32::MAX)) as u32),
+            },
             0x3e0 => self.timer_div,
             _ => 0,
         }
     }
 
-    fn mmio_write_local(&mut self, offset: u64, val: u32) {
+    /// Writes a LAPIC register; returns `Some(opt_delay_ns)` if the host timer schedule changed.
+    fn mmio_write_local(&mut self, offset: u64, val: u32) -> Option<Option<u64>> {
         match offset {
             0x020 => self.id = val,
             0x080 => self.tpr = val,
@@ -163,18 +277,28 @@ impl Lapic {
             0x0f0 => self.svr = val,
             0x300 => self.icr_lo = val,
             0x310 => self.icr_hi = val,
-            0x320 => self.lvt_timer = val,
+            0x320 => {
+                let prev_mode = self.timer_mode();
+                self.lvt_timer = val;
+                if self.timer_mode() != prev_mode {
+                    self.tsc_deadline = 0;
+                    self.timer_deadline = None;
+                }
+                if self.timer_mode() != TimerMode::TscDeadline && self.timer_init > 0 {
+                    return Some(self.arm_lvt_timer());
+                }
+            }
             0x350 => self.lvt_lint0 = val,
             0x360 => self.lvt_lint1 = val,
             0x370 => self.lvt_error = val,
             0x380 => {
                 self.timer_init = val;
-                self.timer_start = Instant::now();
-                self.last_fire = Instant::now();
+                return Some(self.arm_lvt_timer());
             }
             0x3e0 => self.timer_div = val,
             _ => {}
         }
+        None
     }
 }
 
@@ -184,15 +308,16 @@ impl Device for Lapic {
     }
 
     fn mmio_write(&mut self, addr: u64, _size: u8, val: u32) {
-        self.mmio_write_local(addr.saturating_sub(LAPIC_BASE), val);
+        let _ = self.mmio_write_local(addr.saturating_sub(LAPIC_BASE), val);
     }
 }
 
-/// Multi-vCPU Local APIC cluster routing MMIO accesses by the calling thread's vCPU ID
-/// and delivering INIT/SIPI/Fixed IPIs across vCPUs.
+/// Multi-vCPU Local APIC cluster routing MMIO/MSR accesses by the calling thread's vCPU ID
+/// and delivering INIT/SIPI/Fixed IPIs and per-vCPU timer deadlines.
 pub struct LapicCluster {
     lapics: Vec<Lapic>,
-    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    waker: Option<VcpuWaker>,
+    timer_armer: Option<TimerArmer>,
 }
 
 impl LapicCluster {
@@ -202,11 +327,22 @@ impl LapicCluster {
         Self {
             lapics,
             waker: None,
+            timer_armer: None,
         }
     }
 
-    pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+    pub fn set_tsc_hz(&mut self, tsc_hz: u64) {
+        for l in &mut self.lapics {
+            l.tsc_hz = tsc_hz.max(1);
+        }
+    }
+
+    pub fn set_vcpu_waker(&mut self, waker: VcpuWaker) {
         self.waker = Some(waker);
+    }
+
+    pub fn set_timer_armer(&mut self, armer: TimerArmer) {
+        self.timer_armer = Some(armer);
     }
 
     pub fn has_pending(&self, vcpu_id: u8) -> bool {
@@ -216,9 +352,32 @@ impl LapicCluster {
     }
 
     pub fn poll_vector(&mut self, vcpu_id: u8) -> Option<u8> {
-        self.lapics
+        let (vec, rearm_ns) = self
+            .lapics
             .get_mut(usize::from(vcpu_id))
-            .and_then(Lapic::poll_timer)
+            .map_or((None, None), Lapic::poll_timer);
+        if let Some(ns) = rearm_ns {
+            if let Some(ref armer) = self.timer_armer {
+                armer(vcpu_id, Some(ns));
+            }
+        }
+        vec
+    }
+
+    pub fn read_tsc_deadline(&self, vcpu_id: u8) -> u64 {
+        self.lapics
+            .get(usize::from(vcpu_id))
+            .map_or(0, Lapic::read_tsc_deadline)
+    }
+
+    pub fn write_tsc_deadline(&mut self, vcpu_id: u8, deadline: u64, now_tsc: u64) {
+        let Some(l) = self.lapics.get_mut(usize::from(vcpu_id)) else {
+            return;
+        };
+        let arm = l.write_tsc_deadline(deadline, now_tsc);
+        if let Some(ref armer) = self.timer_armer {
+            armer(vcpu_id, arm);
+        }
     }
 
     pub fn take_sipi(&mut self, vcpu_id: u8) -> Option<u8> {
@@ -253,32 +412,30 @@ impl LapicCluster {
             _ => Vec::new(),
         };
 
-        let mut woke = false;
         for idx in targets {
             let Some(lapic) = self.lapics.get_mut(idx) else {
                 continue;
             };
-            match delivery_mode {
+            let target_id = lapic.apic_id;
+            let woke = match delivery_mode {
                 5 => {
-                    // INIT
                     lapic.pending_sipi = None;
+                    false
                 }
                 6 => {
-                    // SIPI
                     lapic.pending_sipi = Some(vector);
-                    woke = true;
+                    true
                 }
                 0 | 1 => {
-                    // Fixed / Lowest Priority IPI
                     lapic.pending_ipis.push_back(vector);
-                    woke = true;
+                    true
                 }
-                _ => {}
-            }
-        }
-        if woke {
-            if let Some(ref w) = self.waker {
-                w();
+                _ => false,
+            };
+            if woke {
+                if let Some(ref w) = self.waker {
+                    w(target_id);
+                }
             }
         }
     }
@@ -288,23 +445,66 @@ impl Device for LapicCluster {
     fn mmio_read(&mut self, addr: u64, _size: u8) -> u32 {
         let offset = addr.saturating_sub(LAPIC_BASE);
         let id = usize::from(current_vcpu_id());
-        self.lapics
-            .get_mut(id)
-            .map_or(0, |l| l.mmio_read_local(offset))
+        self.lapics.get(id).map_or(0, |l| l.mmio_read_local(offset))
     }
 
     fn mmio_write(&mut self, addr: u64, _size: u8, val: u32) {
         let offset = addr.saturating_sub(LAPIC_BASE);
         let sender = current_vcpu_id();
         let id = usize::from(sender);
-        let icr_hi = if let Some(l) = self.lapics.get_mut(id) {
-            l.mmio_write_local(offset, val);
-            l.icr_hi
+        let (icr_hi, arm_change) = if let Some(l) = self.lapics.get_mut(id) {
+            let arm = l.mmio_write_local(offset, val);
+            (l.icr_hi, arm)
         } else {
             return;
         };
+        if let Some(arm) = arm_change {
+            if let Some(ref armer) = self.timer_armer {
+                armer(sender, arm);
+            }
+        }
         if offset == 0x300 {
             self.deliver_icr(sender, val, icr_hi);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lapic_timer_oneshot_periodic_and_tsc_deadline() {
+        let mut lapic = Lapic::new_with_id(0);
+        lapic.tsc_hz = 2_000_000_000;
+
+        // 1. One-shot mode (vector 0xef, divide by 1)
+        let _ = lapic.mmio_write_local(0x3e0, 0x0b); // div = 1
+        let _ = lapic.mmio_write_local(0x320, 0xef); // unmasked, oneshot
+        let _ = lapic.mmio_write_local(0x380, 25_000); // 1 ms at 25 MHz
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(lapic.has_pending_timer());
+        assert_eq!(lapic.poll_timer(), (Some(0xef), None));
+        assert!(!lapic.has_pending_timer());
+        assert_eq!(lapic.mmio_read_local(0x390), 0);
+
+        // 2. Periodic mode (bit 17 set, vector 0xec)
+        let _ = lapic.mmio_write_local(0x320, (1 << 17) | 0xec);
+        let _ = lapic.mmio_write_local(0x380, 25_000); // 1 ms
+        std::thread::sleep(Duration::from_millis(5));
+        let (vec1, rearm1) = lapic.poll_timer();
+        assert_eq!(vec1, Some(0xec));
+        assert!(rearm1.is_some());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(lapic.poll_timer().0, Some(0xec));
+
+        // 3. TSC-deadline mode (bits 18:17 = 10b, vector 0xed)
+        let _ = lapic.mmio_write_local(0x320, (2 << 17) | 0xed);
+        let arm = lapic.write_tsc_deadline(1_002_000_000, 1_000_000_000); // +1 ms at 2 GHz
+        assert_eq!(arm, Some(1_000_000));
+        assert_eq!(lapic.read_tsc_deadline(), 1_002_000_000);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(lapic.poll_timer(), (Some(0xed), None));
+        assert_eq!(lapic.read_tsc_deadline(), 0);
     }
 }

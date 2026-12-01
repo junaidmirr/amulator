@@ -125,6 +125,16 @@ impl Pit8254 {
         Self::default()
     }
 
+    /// Returns the configured channel 0 period in nanoseconds.
+    pub fn period_ns(&self) -> u64 {
+        let reload = if self.ch0.reload == 0 {
+            65536u128
+        } else {
+            u128::from(self.ch0.reload)
+        };
+        ((reload * 1_000_000_000) / u128::from(PIT_HZ)) as u64
+    }
+
     /// Returns `true` if a channel 0 timer period has elapsed since the last `tick()`.
     pub fn tick(&mut self) -> bool {
         let period_ns = if self.ch0.reload == 0 {

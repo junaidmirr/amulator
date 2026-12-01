@@ -118,6 +118,17 @@ impl Pic8259 {
         }
     }
 
+    /// Returns `true` if `irq` (`0..15`) is masked in the IMR.
+    pub fn is_masked(&self, irq: u8) -> bool {
+        if irq < 8 {
+            (self.master.imr & (1 << irq)) != 0
+        } else if irq < 16 {
+            (self.slave.imr & (1 << (irq - 8))) != 0
+        } else {
+            true
+        }
+    }
+
     /// Returns `true` if an unmasked interrupt is ready to be delivered.
     pub fn has_pending(&self) -> bool {
         let Some(irq) = self.master.pending_irq() else {

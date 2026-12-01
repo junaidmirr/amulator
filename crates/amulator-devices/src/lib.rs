@@ -10,7 +10,9 @@ pub mod uart;
 
 pub use bus::{Bus, Device};
 pub use cmos::CmosRtc;
-pub use lapic::{set_current_vcpu_id, Lapic, LapicCluster, LAPIC_BASE, LAPIC_SIZE};
+pub use lapic::{
+    set_current_vcpu_id, Lapic, LapicCluster, IA32_TSC_DEADLINE_MSR, LAPIC_BASE, LAPIC_SIZE,
+};
 pub use pci::{PciDevice, PciHostBridge, PCI_CONFIG_ADDR_PORT, PCI_CONFIG_DATA_PORT};
 pub use pic::Pic8259;
 pub use pit::{Pit8254, PIT_IRQ};
