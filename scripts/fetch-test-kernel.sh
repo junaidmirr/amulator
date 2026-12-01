@@ -39,3 +39,4 @@ fetch_and_verify() {
 
 fetch_and_verify "vmlinuz-virt" "${VMLINUZ_SHA256}"
 fetch_and_verify "initramfs-virt" "${INITRAMFS_SHA256}"
+echo "NOTE: initramfs-virt has no ext4.ko. For ext4 root disks, run ./scripts/make-test-disk.sh and boot with target/alpine/initramfs-ext4."

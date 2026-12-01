@@ -116,4 +116,5 @@ if [[ -f "${INITRAMFS_VIRT}" ]] && command -v unsquashfs >/dev/null 2>&1; then
     cp "${MOD_DIR}/modules/6.12.115-0-virt/"modules.* "${INITRD_DIR}/lib/modules/6.12.115-0-virt/"
     (cd "${INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -1) > "${INITRAMFS_EXT4}"
     echo "Created ext4-enabled initramfs: ${INITRAMFS_EXT4}"
+    echo "WARNING: Use --initrd ${INITRAMFS_EXT4} (not initramfs-virt) when booting ext4 root disks."
 fi
