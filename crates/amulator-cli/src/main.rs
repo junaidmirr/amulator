@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use amulator_hv::{HvfHypervisor, Hypervisor};
-use amulator_vmm::{boot_linux, run_hello_guest, GuestMode, StopReason};
+use amulator_vmm::{
+    boot_linux_with_config, run_hello_guest, BootConfig, DiskConfig, GuestMode, StopReason,
+};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
@@ -35,6 +37,15 @@ enum Commands {
         /// Optional path to initrd / initramfs image.
         #[arg(long)]
         initrd: Option<PathBuf>,
+        /// Optional raw disk image for virtio-blk (/dev/vda).
+        #[arg(long)]
+        disk: Option<PathBuf>,
+        /// Attach disk read-only.
+        #[arg(long)]
+        ro: bool,
+        /// Guest RAM size (e.g. 256M, 512M, 1G).
+        #[arg(long, default_value = "256M")]
+        ram: String,
         /// Kernel command line.
         #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
         cmdline: String,
@@ -60,8 +71,11 @@ fn main() -> Result<()> {
         Commands::Boot {
             kernel,
             initrd,
+            disk,
+            ro,
+            ram,
             cmdline,
-        } => run_boot(kernel, initrd, cmdline),
+        } => run_boot(kernel, initrd, disk, ro, &ram, cmdline),
     }
 }
 
@@ -133,12 +147,37 @@ fn run_test(mode: ModeArg) -> Result<()> {
     Ok(())
 }
 
-fn run_boot(kernel_path: PathBuf, initrd_path: Option<PathBuf>, cmdline: String) -> Result<()> {
+fn parse_ram_size(spec: &str) -> Result<usize> {
+    let s = spec.trim();
+    let (num, mult) = if let Some(n) = s.strip_suffix(['G', 'g']) {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix(['M', 'm']) {
+        (n, 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix(['K', 'k']) {
+        (n, 1024)
+    } else {
+        (s, 1)
+    };
+    let val: usize = num
+        .parse()
+        .with_context(|| format!("invalid RAM size '{spec}'"))?;
+    val.checked_mul(mult).context("RAM size overflows usize")
+}
+
+fn run_boot(
+    kernel_path: PathBuf,
+    initrd_path: Option<PathBuf>,
+    disk_path: Option<PathBuf>,
+    read_only: bool,
+    ram_spec: &str,
+    cmdline: String,
+) -> Result<()> {
     let hv = HvfHypervisor::new();
     if !hv.is_supported() {
         bail!("Hypervisor.framework is not supported on this host (kern.hv_support != 1)");
     }
 
+    let ram_size = parse_ram_size(ram_spec)?;
     let kernel = std::fs::read(&kernel_path)
         .with_context(|| format!("failed to read kernel {}", kernel_path.display()))?;
     let initrd = match initrd_path {
@@ -147,6 +186,8 @@ fn run_boot(kernel_path: PathBuf, initrd_path: Option<PathBuf>, cmdline: String)
         ),
         None => None,
     };
+    let disk = disk_path.map(|path| DiskConfig { path, read_only });
+    let config = BootConfig { ram_size, disk };
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -164,11 +205,12 @@ fn run_boot(kernel_path: PathBuf, initrd_path: Option<PathBuf>, cmdline: String)
 
     let _tty_guard = RawTerminalGuard::enter();
 
-    let stats = boot_linux(
+    let stats = boot_linux_with_config(
         &hv,
         &kernel,
         initrd.as_deref(),
         &cmdline,
+        &config,
         Box::new(io::stdout()),
         Some(&rx),
     )?;

@@ -1,4 +1,6 @@
+use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -6,7 +8,7 @@ use amulator_devices::{
     Bus, Lapic, Pic8259, Pit8254, Uart8250, COM1_IRQ, COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PIT_IRQ,
 };
 use amulator_hv::{Hypervisor, MemPerm, Reg, Vcpu, Vm, VmExit};
-use amulator_virtio::{VirtioDevice, VirtioMmio, VirtioRng, VirtioTransport};
+use amulator_virtio::{VirtioBlk, VirtioDevice, VirtioMmio, VirtioNet, VirtioRng, VirtioTransport};
 use tracing::{debug, warn};
 
 use crate::boot::{
@@ -42,6 +44,31 @@ pub struct RunStats {
 const VIRTIO_MMIO_BASE: u64 = 0xd000_0000;
 const VIRTIO_MMIO_SIZE: u64 = 0x1000;
 const VIRTIO_RNG_IRQ: u8 = 5;
+const VIRTIO_BLK_ADDR: u64 = 0xd000_1000;
+const VIRTIO_BLK_IRQ: u8 = 6;
+const VIRTIO_NET_ADDR: u64 = 0xd000_2000;
+const VIRTIO_NET_IRQ: u8 = 7;
+
+#[derive(Debug, Clone)]
+pub struct DiskConfig {
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BootConfig {
+    pub ram_size: usize,
+    pub disk: Option<DiskConfig>,
+}
+
+impl Default for BootConfig {
+    fn default() -> Self {
+        Self {
+            ram_size: DEFAULT_LINUX_RAM_SIZE,
+            disk: None,
+        }
+    }
+}
 
 struct PlatformDevices {
     bus: Bus,
@@ -338,8 +365,28 @@ pub fn boot_linux<H: Hypervisor>(
     serial_out: Box<dyn Write + Send>,
     rx: Option<&mpsc::Receiver<Vec<u8>>>,
 ) -> Result<RunStats> {
+    boot_linux_with_config(
+        hv,
+        kernel,
+        initrd,
+        cmdline,
+        &BootConfig::default(),
+        serial_out,
+        rx,
+    )
+}
+
+pub fn boot_linux_with_config<H: Hypervisor>(
+    hv: &H,
+    kernel: &[u8],
+    initrd: Option<&[u8]>,
+    cmdline: &str,
+    config: &BootConfig,
+    serial_out: Box<dyn Write + Send>,
+    rx: Option<&mpsc::Receiver<Vec<u8>>>,
+) -> Result<RunStats> {
     let mut vm = hv.create_vm()?;
-    let mut mem = GuestMemory::new(DEFAULT_LINUX_RAM_SIZE)?;
+    let mut mem = GuestMemory::new(config.ram_size)?;
 
     let mut vcpu = vm.create_vcpu()?;
     // SAFETY: `mem` outlives `vcpu` and is explicitly unmapped before drop.
@@ -347,11 +394,20 @@ pub fn boot_linux<H: Hypervisor>(
         vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
     }
 
-    let full_cmdline = if cmdline.contains("virtio_mmio.device=") {
-        cmdline.to_string()
-    } else {
-        format!("{cmdline} virtio_mmio.device=4K@0x{VIRTIO_MMIO_BASE:x}:{VIRTIO_RNG_IRQ}")
-    };
+    let mut full_cmdline = cmdline.to_string();
+    if !cmdline.contains("virtio_mmio.device=") {
+        full_cmdline.push_str(&format!(
+            " virtio_mmio.device=4K@0x{VIRTIO_MMIO_BASE:x}:{VIRTIO_RNG_IRQ}"
+        ));
+        if config.disk.is_some() {
+            full_cmdline.push_str(&format!(
+                " virtio_mmio.device=4K@0x{VIRTIO_BLK_ADDR:x}:{VIRTIO_BLK_IRQ}"
+            ));
+        }
+        full_cmdline.push_str(&format!(
+            " virtio_mmio.device=4K@0x{VIRTIO_NET_ADDR:x}:{VIRTIO_NET_IRQ}"
+        ));
+    }
 
     let entry_32 = load_bzimage(&mut mem, kernel, initrd, &full_cmdline)?;
     setup_gdt(&mut mem)?;
@@ -370,6 +426,20 @@ pub fn boot_linux<H: Hypervisor>(
         VIRTIO_MMIO_BASE,
         VIRTIO_RNG_IRQ,
         Box::new(VirtioRng::new(mem.mmap())),
+    );
+    if let Some(ref disk) = config.disk {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(!disk.read_only)
+            .open(&disk.path)
+            .map_err(VmmError::Alloc)?;
+        let blk = VirtioBlk::new(mem.mmap(), file, disk.read_only).map_err(VmmError::Alloc)?;
+        devs.register_virtio(VIRTIO_BLK_ADDR, VIRTIO_BLK_IRQ, Box::new(blk));
+    }
+    devs.register_virtio(
+        VIRTIO_NET_ADDR,
+        VIRTIO_NET_IRQ,
+        Box::new(VirtioNet::new(mem.mmap())),
     );
     let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, rx, true)?;
 

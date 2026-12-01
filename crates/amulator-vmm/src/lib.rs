@@ -10,5 +10,6 @@ pub mod vmm;
 pub use error::{Result, VmmError};
 pub use memory::GuestMemory;
 pub use vmm::{
-    boot_linux, run_hello_guest, GuestMode, RunStats, StopReason, DEFAULT_LINUX_RAM_SIZE,
+    boot_linux, boot_linux_with_config, run_hello_guest, BootConfig, DiskConfig, GuestMode,
+    RunStats, StopReason, DEFAULT_LINUX_RAM_SIZE,
 };
