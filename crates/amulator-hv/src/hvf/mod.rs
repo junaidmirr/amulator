@@ -547,13 +547,13 @@ impl Vcpu for HvfVcpu {
         self.write_reg(Reg::Rflags, 0x2)?;
 
         let code32 = SegmentReg {
-            selector: 0x08,
+            selector: 0x10,
             base: 0,
             limit: 0xffff_ffff,
             access_rights: 0xc09b,
         };
         let data32 = SegmentReg {
-            selector: 0x10,
+            selector: 0x18,
             base: 0,
             limit: 0xffff_ffff,
             access_rights: 0xc093,

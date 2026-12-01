@@ -7,7 +7,7 @@ pub const PML4_ADDR: u64 = 0x2000;
 const PDPT_ADDR: u64 = 0x3000;
 const PD_ADDR: u64 = 0x4000;
 pub const GDT_ADDR: u64 = 0x5000;
-pub const GDT_LIMIT: u16 = 0x1f;
+pub const GDT_LIMIT: u16 = 0x27;
 pub const TRAMPOLINE_ADDR: u64 = 0x6000;
 pub const BOOT_PARAMS_ADDR: u64 = 0x7000;
 pub const CMDLINE_ADDR: u64 = 0x2_0000;
@@ -64,12 +64,15 @@ pub fn build_e820(ram_size: u64) -> Vec<E820Entry> {
     entries
 }
 
-/// Writes a 64-bit GDT at `GDT_ADDR` (null, 64-bit code `0x08`, 64-bit data `0x10`, TSS `0x18`).
+/// Writes a GDT at `GDT_ADDR` matching the Linux 32-bit boot protocol:
+/// null (`0x00`), 64-bit code (`0x08` for test trampoline), `__BOOT_CS` (`0x10`),
+/// `__BOOT_DS` (`0x18`), and TSS (`0x20`).
 pub fn setup_gdt(mem: &mut GuestMemory) -> Result<()> {
     mem.write_u64(GDT_ADDR, 0)?;
-    mem.write_u64(GDT_ADDR + 8, 0x00af_9a00_0000_ffff)?;
-    mem.write_u64(GDT_ADDR + 16, 0x00cf_9200_0000_ffff)?;
-    mem.write_u64(GDT_ADDR + 24, 0x0000_8900_0000_ffff)?;
+    mem.write_u64(GDT_ADDR + 0x08, 0x00af_9a00_0000_ffff)?;
+    mem.write_u64(GDT_ADDR + 0x10, 0x00cf_9a00_0000_ffff)?;
+    mem.write_u64(GDT_ADDR + 0x18, 0x00cf_9200_0000_ffff)?;
+    mem.write_u64(GDT_ADDR + 0x20, 0x0000_8900_0000_ffff)?;
     Ok(())
 }
 
@@ -291,5 +294,20 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(rd_size as usize, initrd.len());
+    }
+
+    #[test]
+    fn gdt_matches_linux_32bit_boot_protocol() {
+        let mut mem = GuestMemory::new(64 * 1024).unwrap();
+        setup_gdt(&mut mem).unwrap();
+        const { assert!(GDT_LIMIT >= 0x1f) };
+        assert_eq!(
+            mem.read_u64(GDT_ADDR + 0x10).unwrap(),
+            0x00cf_9a00_0000_ffff
+        );
+        assert_eq!(
+            mem.read_u64(GDT_ADDR + 0x18).unwrap(),
+            0x00cf_9200_0000_ffff
+        );
     }
 }
