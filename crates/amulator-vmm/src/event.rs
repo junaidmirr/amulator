@@ -2,8 +2,10 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use amulator_hv::VcpuInterruptHandle;
+use tracing::warn;
 
 const TIMER_IDENT: usize = 1;
 const USER_WAKE_IDENT: usize = 2;
@@ -59,6 +61,7 @@ impl VcpuWakeGate {
 pub struct EventLoop {
     kq: RawFd,
     stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -108,6 +111,8 @@ impl EventLoop {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_clone = done.clone();
         let thread = thread::Builder::new()
             .name("amulator-kqueue".to_string())
             .spawn(move || {
@@ -136,11 +141,15 @@ impl EventLoop {
                     }
                     gate.wake();
                 }
+                let (lock, cv) = &*done_clone;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
             })?;
 
         Ok(Self {
             kq,
             stop,
+            done,
             thread: Some(thread),
         })
     }
@@ -166,8 +175,17 @@ impl Drop for EventLoop {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.trigger_user_wake();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let (lock, cv) = &*self.done;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(2), |d| !*d)
+            .unwrap();
+        if *guard {
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        } else {
+            warn!("amulator-kqueue thread did not exit within 2s");
         }
         // SAFETY: `self.kq` is owned by `EventLoop`.
         unsafe {

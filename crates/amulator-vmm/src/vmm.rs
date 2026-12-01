@@ -260,8 +260,12 @@ fn run_vcpu_loop<V: Vcpu>(
                 data,
                 insn_len,
             } => {
-                // Common poweroff / reset ports (i8042/ACPI/QEMU test exit)
-                if (port == 0x604 && data == 0x2000) || (port == 0xcf9 && (data & 0x0e) != 0) {
+                // ACPI PM1a_CNT poweroff (SLP_EN = bit 13, e.g. SLP_TYP=5 -> 0x3400 or 0x2000)
+                // and reset ports (0xCF9 0x06/0x0E, keyboard controller 0x64 0xFE).
+                if (port == 0x604 && (data & 0x2000) != 0)
+                    || (port == 0xcf9 && (data & 0x06) != 0)
+                    || (port == 0x64 && data == 0xfe)
+                {
                     return Ok(RunStats {
                         stop_reason: StopReason::Halted,
                         exits,
@@ -277,7 +281,11 @@ fn run_vcpu_loop<V: Vcpu>(
                 size,
                 insn_len,
             } => {
-                let val = devs.bus.pio_read(port, size).unwrap_or(0xffff_ffff);
+                let val = if (0x600..=0x605).contains(&port) {
+                    0
+                } else {
+                    devs.bus.pio_read(port, size).unwrap_or(0xffff_ffff)
+                };
                 vcpu.write_reg(Reg::Rax, u64::from(val))?;
                 vcpu.advance_rip(insn_len)?;
             }

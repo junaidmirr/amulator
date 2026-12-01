@@ -49,8 +49,17 @@ pub fn write_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<()> {
     write_sdt_header(&mut xsdt, b"XSDT", 1);
     mem.write_bytes(XSDT_ADDR, &xsdt)?;
 
-    // 3. Minimal DSDT (36 bytes) and FACS (64 bytes) referenced by FADT
-    let mut dsdt = [0u8; 36];
+    // 3. Minimal DSDT (36-byte header + AML `_S5_` package for ACPI poweroff) and FACS (64 bytes)
+    const S5_AML: [u8; 14] = [
+        0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
+        0x12, 0x08, 0x04, // PackageOp, PkgLength=8, NumElements=4
+        0x0a, 0x05, // BytePrefix 5 (SLP_TYPa)
+        0x0a, 0x05, // BytePrefix 5 (SLP_TYPb)
+        0x00, // ZeroOp
+        0x00, // ZeroOp
+    ];
+    let mut dsdt = [0u8; 36 + S5_AML.len()];
+    dsdt[36..].copy_from_slice(&S5_AML);
     write_sdt_header(&mut dsdt, b"DSDT", 2);
     mem.write_bytes(DSDT_ADDR, &dsdt)?;
 
@@ -64,7 +73,9 @@ pub fn write_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<()> {
     fadt[36..40].copy_from_slice(&(FACS_ADDR as u32).to_le_bytes());
     fadt[40..44].copy_from_slice(&(DSDT_ADDR as u32).to_le_bytes());
     fadt[46..48].copy_from_slice(&9u16.to_le_bytes()); // SCI_INT = 9
+    fadt[56..60].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a_EVT_BLK
     fadt[64..68].copy_from_slice(&0x604u32.to_le_bytes()); // PM1a_CNT_BLK
+    fadt[88] = 4; // PM1_EVT_LEN
     fadt[89] = 2; // PM1_CNT_LEN
     fadt[109..111].copy_from_slice(&0x0001u16.to_le_bytes()); // IAPC_BOOT_ARCH: legacy devices
     fadt[132..140].copy_from_slice(&FACS_ADDR.to_le_bytes()); // X_FIRMWARE_CTRL

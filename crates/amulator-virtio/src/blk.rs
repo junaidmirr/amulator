@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -34,6 +35,7 @@ pub struct VirtioBlk {
     req_tx: Option<mpsc::Sender<AvailChain>>,
     done_rx: mpsc::Receiver<(u16, u32)>,
     waker: Arc<std::sync::Mutex<Option<BlkWaker>>>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -44,9 +46,11 @@ impl VirtioBlk {
         let (req_tx, req_rx) = mpsc::channel::<AvailChain>();
         let (done_tx, done_rx) = mpsc::channel::<(u16, u32)>();
         let waker: Arc<std::sync::Mutex<Option<BlkWaker>>> = Arc::new(std::sync::Mutex::new(None));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let worker_mem = mem.clone();
         let worker_waker = waker.clone();
+        let worker_done_flag = worker_done.clone();
         let worker = thread::Builder::new()
             .name("virtio-blk".to_string())
             .spawn(move || {
@@ -60,6 +64,9 @@ impl VirtioBlk {
                         w();
                     }
                 }
+                let (lock, cv) = &*worker_done_flag;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
             })?;
 
         Ok(Self {
@@ -69,6 +76,7 @@ impl VirtioBlk {
             req_tx: Some(req_tx),
             done_rx,
             waker,
+            worker_done,
             worker: Some(worker),
         })
     }
@@ -81,8 +89,17 @@ impl VirtioBlk {
 impl Drop for VirtioBlk {
     fn drop(&mut self) {
         self.req_tx.take();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        let (lock, cv) = &*self.worker_done;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(2), |d| !*d)
+            .unwrap();
+        if *guard {
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        } else {
+            eprintln!("warning: virtio-blk worker thread did not exit within 2s");
         }
     }
 }
