@@ -248,9 +248,65 @@ fn bench_disk_and_shell(kernel: Vec<u8>, initrd: Vec<u8>, disk_src: std::path::P
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+
+        // Idle CPU % over 2s at shell prompt
+        let cpu0 = process_cpu_secs();
+        let wall0 = Instant::now();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let cpu_pct = ((process_cpu_secs() - cpu0) / wall0.elapsed().as_secs_f64()) * 100.0;
+        println!("Idle CPU usage (kqueue HLT): {cpu_pct:.2}%");
+
+        // wget throughput (4 MiB from host HTTP server via libslirp 10.0.2.2)
+        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = std::io::Read::read(&mut stream, &mut req);
+                    let hdr = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        4 * 1024 * 1024
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let chunk = vec![b'A'; 64 * 1024];
+                    for _ in 0..64 {
+                        if stream.write_all(&chunk).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let cmd = format!(
+                "\nmodprobe af_packet && ip link set eth0 up && udhcpc -i eth0 -n -q >/dev/null 2>&1 && wget -q -O /dev/null http://10.0.2.2:{port}/ && printf 'NET_' && echo 'DONE'\n"
+            );
+            let net_start = Instant::now();
+            let _ = tx.send(cmd.into_bytes());
+            while net_start.elapsed() < std::time::Duration::from_secs(30) {
+                if String::from_utf8_lossy(&out.lock().unwrap()).contains("NET_DONE") {
+                    let mb_s = 4.0 / net_start.elapsed().as_secs_f64();
+                    println!("virtio-net wget 4 MiB: {mb_s:.2} MB/s");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 
     let _ = tx.send(b"\npoweroff -f\n".to_vec());
     let _ = handle.join();
     let _ = std::fs::remove_file(&tmp_disk);
+}
+
+fn process_cpu_secs() -> f64 {
+    let mut ru = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `ru` is a valid stack buffer for `getrusage(RUSAGE_SELF)`.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } == 0 {
+        // SAFETY: `getrusage` succeeded and initialized `ru`.
+        let ru = unsafe { ru.assume_init() };
+        let u = ru.ru_utime.tv_sec as f64 + (ru.ru_utime.tv_usec as f64) / 1e6;
+        let s = ru.ru_stime.tv_sec as f64 + (ru.ru_stime.tv_usec as f64) / 1e6;
+        u + s
+    } else {
+        0.0
+    }
 }

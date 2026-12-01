@@ -2,9 +2,10 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use amulator_hv::{HvError, HvfHypervisor, Hypervisor};
+use amulator_net::PortForward;
 use amulator_vmm::{
     boot_linux, boot_linux_with_config, run_hello_guest, BootConfig, DiskConfig, GuestMode,
-    StopReason, VmmError,
+    StopReason, TransportKind, VmmError,
 };
 
 // HVF allows only one active VM per process, so integration tests must serialize.
@@ -218,6 +219,7 @@ fn hvf_boots_alpine_linux_to_init() {
         let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
         panic!("did not see 'Alpine Init' in serial output; got:\n{text}");
     }
+    let _ = handle.join();
     assert!(saw_init);
 }
 
@@ -229,6 +231,33 @@ fn boot_disk_and_run(
     marker: &str,
     timeout_secs: u64,
 ) -> Option<String> {
+    boot_disk_with_opts(
+        kernel,
+        initrd,
+        disk_path,
+        TransportKind::Mmio,
+        1,
+        Vec::new(),
+        commands,
+        marker,
+        timeout_secs,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boot_disk_with_opts<F: FnOnce()>(
+    kernel: Vec<u8>,
+    initrd: Vec<u8>,
+    disk_path: std::path::PathBuf,
+    transport: TransportKind,
+    cpus: u8,
+    net_forwards: Vec<PortForward>,
+    commands: &str,
+    marker: &str,
+    timeout_secs: u64,
+    on_marker: F,
+) -> Option<String> {
     let out = Arc::new(Mutex::new(Vec::new()));
     let out_clone = out.clone();
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -238,7 +267,9 @@ fn boot_disk_and_run(
             path: disk_path,
             read_only: false,
         }),
-        ..Default::default()
+        net_forwards,
+        transport,
+        cpus,
     };
 
     let handle = std::thread::spawn(move || {
@@ -265,6 +296,7 @@ fn boot_disk_and_run(
         }
         if sent && text.contains(marker) {
             saw_marker = true;
+            on_marker();
             break;
         }
         if handle.is_finished() {
@@ -397,4 +429,171 @@ fn hvf_virtio_blk_dd_100mb_checksum() {
         "expected 2 sha256sum lines, got: {hashes:?}"
     );
     assert_eq!(hashes[0], hashes[1], "100MB write/read checksum mismatch");
+}
+
+#[test]
+fn hvf_virtio_net_mmio_dhcp_ping_wget_and_forward() {
+    use std::io::Read;
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-ext4");
+    let disk_src = alpine_dir.join("disk.img");
+    if !kernel_path.exists() || !initrd_path.exists() || !disk_src.exists() {
+        eprintln!("SKIP: run scripts/fetch-test-kernel.sh and scripts/make-test-disk.sh first");
+        return;
+    }
+
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let tmp_disk = std::env::temp_dir().join(format!("amulator_net_{}.img", std::process::id()));
+    std::fs::copy(&disk_src, &tmp_disk).unwrap();
+
+    let host_port = 15555u16;
+    let fwd_body = Arc::new(Mutex::new(String::new()));
+    let fwd_clone = fwd_body.clone();
+    let cmd = concat!(
+        "\nmodprobe af_packet && ip link set eth0 up && udhcpc -i eth0 -n -q && ",
+        "ping -c 1 1.1.1.1 && wget -qO- http://example.com | head -n 1 && ",
+        "(printf 'HTTP/1.0 200 OK\\r\\n\\r\\nhello-fwd\\n' | nc -l -p 5555 &) && ",
+        "sleep 1 && printf 'NET_READY_' && echo 'OK'\n"
+    );
+
+    let res = boot_disk_with_opts(
+        kernel,
+        initrd,
+        tmp_disk.clone(),
+        TransportKind::Mmio,
+        1,
+        vec![PortForward {
+            is_udp: false,
+            host_port,
+            guest_port: 5555,
+        }],
+        cmd,
+        "NET_READY_OK",
+        45,
+        move || {
+            if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", host_port)) {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = stream.write_all(b"GET / HTTP/1.0\r\n\r\n");
+                let mut s = String::new();
+                let _ = stream.read_to_string(&mut s);
+                *fwd_clone.lock().unwrap() = s;
+            }
+        },
+    );
+    let _ = std::fs::remove_file(&tmp_disk);
+    let Some(text) = res else {
+        return;
+    };
+    assert!(text.contains("10.0.2.15"), "DHCP failed:\n{text}");
+    assert!(text.contains("1 packets received"), "ping failed:\n{text}");
+    assert!(text.contains("Example Domain"), "wget failed:\n{text}");
+    let body = fwd_body.lock().unwrap();
+    assert!(
+        body.contains("hello-fwd"),
+        "port forward failed, got: {body:?}"
+    );
+}
+
+#[test]
+fn hvf_virtio_net_pci_dhcp_and_ping() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-ext4");
+    let disk_src = alpine_dir.join("disk.img");
+    if !kernel_path.exists() || !initrd_path.exists() || !disk_src.exists() {
+        eprintln!("SKIP: run scripts/fetch-test-kernel.sh and scripts/make-test-disk.sh first");
+        return;
+    }
+
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let tmp_disk = std::env::temp_dir().join(format!("amulator_pci_{}.img", std::process::id()));
+    std::fs::copy(&disk_src, &tmp_disk).unwrap();
+
+    let cmd = "\nmodprobe af_packet && ip link set eth0 up && udhcpc -i eth0 -n -q && ping -c 1 1.1.1.1 && printf 'PCI_NET_' && echo 'OK'\n";
+    let res = boot_disk_with_opts(
+        kernel,
+        initrd,
+        tmp_disk.clone(),
+        TransportKind::Pci,
+        1,
+        Vec::new(),
+        cmd,
+        "PCI_NET_OK",
+        40,
+        || {},
+    );
+    let _ = std::fs::remove_file(&tmp_disk);
+    let Some(text) = res else {
+        return;
+    };
+    assert!(text.contains("10.0.2.15"), "PCI DHCP failed:\n{text}");
+    assert!(
+        text.contains("1 packets received"),
+        "PCI ping failed:\n{text}"
+    );
+}
+
+#[test]
+fn hvf_smp_two_vcpus_stress() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-ext4");
+    let disk_src = alpine_dir.join("disk.img");
+    if !kernel_path.exists() || !initrd_path.exists() || !disk_src.exists() {
+        eprintln!("SKIP: run scripts/fetch-test-kernel.sh and scripts/make-test-disk.sh first");
+        return;
+    }
+
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let tmp_disk = std::env::temp_dir().join(format!("amulator_smp_{}.img", std::process::id()));
+    std::fs::copy(&disk_src, &tmp_disk).unwrap();
+
+    let cmd = concat!(
+        "\necho NPROC=$(nproc) && ",
+        "(dd if=/dev/zero bs=1M count=20 2>/dev/null | sha256sum >/dev/null &) && ",
+        "(dd if=/dev/zero bs=1M count=20 2>/dev/null | sha256sum >/dev/null &) && ",
+        "wait && printf 'STRESS_' && echo 'OK'\n"
+    );
+    let res = boot_disk_with_opts(
+        kernel,
+        initrd,
+        tmp_disk.clone(),
+        TransportKind::Mmio,
+        2,
+        Vec::new(),
+        cmd,
+        "STRESS_OK",
+        40,
+        || {},
+    );
+    let _ = std::fs::remove_file(&tmp_disk);
+    let Some(text) = res else {
+        return;
+    };
+    assert!(text.contains("NPROC=2"), "expected NPROC=2 in:\n{text}");
 }

@@ -1,31 +1,31 @@
-# Amulator Architecture (Phase 3)
+# Amulator Architecture (Phase 3b)
 
 ## Crate Boundaries
 
 1. **`amulator-hv` (Hypervisor Abstraction Layer)**
-   - Backend-agnostic traits: `Hypervisor`, `Vm`, `Vcpu`, `Reg`, `Segment`, `SegmentReg`, `MemPerm`, `VmExit`, `HvError`.
-   - `HvfVcpu` mirrors QEMU's `macvm_set_cr0` / `enter_long_mode` / `sync_mode_after_exit` so 32-bit -> 64-bit mode transitions and `VMENTRY_GUEST_IA32E` stay consistent across exits.
-   - `HvfVcpu::run` decodes `HLT`, `IO`, `CPUID`, `RDMSR`, `WRMSR`, `MOV CRn`, `EPT_VIOLATION`, `IRQ_WINDOW`, and `TRIPLE_FAULT`.
+   - Backend-agnostic traits: `Hypervisor`, `Vm`, `Vcpu`, `VcpuInterruptHandle`, `Reg`, `Segment`, `SegmentReg`, `MemPerm`, `VmExit`, `HvError`.
+   - `HvfVcpu` mirrors QEMU's `macvm_set_cr0` / `enter_long_mode` / `sync_mode_after_exit` and exposes `hv_vcpu_interrupt` via `VcpuInterruptHandle` so I/O threads can kick a running vCPU immediately.
+   - **HVF Multi-vCPU Limits:** HVF binds each `hv_vcpuid_t` to the OS thread that called `hv_vcpu_create` (`hv_vcpu_run` and `hv_vcpu_destroy` must run on that exact thread), allows only 1 VM per process, and supports up to `hv_vmx_get_max_vcpu_count` vCPUs per VM.
 
 2. **`amulator-devices` (Platform Devices & Bus)**
    - `Device` trait and `Bus` routing PIO and MMIO ranges.
-   - `Uart8250`: COM1 (`0x3f8..=0x3ff`, IRQ 4) TX/RX FIFO + IER/IIR.
-   - `Pic8259`: Dual 8259A PIC (`0x20..=0x21`, `0xa0..=0xa1`) for ISA IRQ delivery and EOI.
-   - `Pit8254`: Channel 0 (`0x40`, IRQ 0), Channel 2 (`0x42`), and Port `0x61` speaker/gate2 for TSC calibration.
-   - `Lapic`: Minimal Local APIC MMIO (`0xfee0_0000..0xfee0_1000`) with version, TPR, SVR, EOI, and timer.
+   - `Uart8250` (`0x3f8..=0x3ff`, IRQ 4), `Pic8259` (`0x20..=0x21`, `0xa0..=0xa1`), `Pit8254` (`0x40..=0x43` + port `0x61`), `PciHostBridge` (`0x0cf8..=0x0cff`).
+   - `LapicCluster`: per-vCPU Local APIC state routed via thread-local `set_current_vcpu_id(id)` with `INIT` / `SIPI` / `Fixed` IPI delivery across vCPUs.
 
-3. **`amulator-virtio` (VirtIO Core & Devices)**
-   - `VirtQueue`: Split virtqueue (descriptor table, avail ring, used ring) on `vm_memory::GuestMemory` with guest bounds checks, descriptor loop detection, and chain-length limits.
-   - `VirtioDevice` trait decoupled from `VirtioTransport` (`VirtioMmio` v2 modern).
-   - `VirtioRng` (`0xd000_0000`, IRQ 5): `/dev/urandom` entropy source.
-   - `VirtioBlk` (`0xd000_1000`, IRQ 6): raw disk image with `pread`/`pwrite` (`FileExt::read_exact_at`/`write_all_at`) on a dedicated worker thread, supporting read, write, flush, get_id, and `--ro`.
-   - `VirtioNet` (`0xd000_2000`, IRQ 7): TX/RX virtqueues with a loopback backend (real host networking planned for Phase 3b).
+3. **`amulator-net` (Network Backend)**
+   - `NetBackend` trait (`send_frame`, `recv_frame`, `set_rx_waker`) decoupled from VirtIO so a pure-Rust backend (e.g. `smoltcp`) can replace `libslirp` later.
+   - `SlirpBackend`: safe FFI wrapper around `libslirp` providing DHCP (`10.0.2.15`), DNS (`10.0.2.3`), NAT, and host-to-guest port forwarding (`--forward tcp:5555-:5555`).
+   - **Release Linking Note:** Current builds link dynamically against Homebrew's `libslirp` (`pkg-config --libs slirp`, which pulls in `glib-2.0`/`intl`). For standalone release binaries, build `libslirp` as a static archive (`libslirp.a` via Meson `-Ddefault_library=static`) or swap in a pure-Rust `NetBackend`.
 
-4. **`amulator-vmm` (VMM Core)**
-   - `GuestMemory`: `vm_memory::GuestMemoryMmap` backed RAM with bounds-checked helpers.
-   - `boot`: Linux `x86_64` 32-bit boot protocol (`bzImage` parser, `boot_params`, E820, GDT, initrd, cmdline with `virtio_mmio.device=...`).
-   - `cpu_emul`: Filtered `CPUID`, MSR table (`MsrState`), `CR` access, and MMIO decoder (`MOV`, `MOVZX`, `STOS`, `XCHG`, `TEST`, `OR`, `AND`).
-   - `vmm`: `run_vcpu_loop` with memory-region EPT lookup, virtio IRQ polling, and external IRQ injection.
+4. **`amulator-virtio` (VirtIO Core & Transports)**
+   - `VirtQueue` on `vm_memory::GuestMemory` with bounds checks, loop detection, and chain-length limits.
+   - `VirtioDevice` trait shared across `VirtioMmio` (v2 modern) and `VirtioPci` (modern PCI capabilities + BAR0 MMIO + legacy INTx).
+   - `VirtioRng`, `VirtioBlk` (worker-thread `pread`/`pwrite` + wake callback), and `VirtioNet` (`NetBackend` + RX wake callback).
 
-5. **`amulator-cli` (CLI)**
-   - `amulator doctor`, `amulator run-test`, and `amulator boot --kernel <bzImage> [--initrd <file>] [--disk <img.raw>] [--ro] [--ram 512M] [--cmdline "..."]` with raw terminal mode restored on exit and `SIGINT`.
+5. **`amulator-vmm` (VMM Core)**
+   - `event`: `kqueue` (`EVFILT_TIMER` + `EVFILT_USER`) + `VcpuWakeGate` (`Condvar` + `hv_vcpu_interrupt`) replacing 1 ms `HLT` polling.
+   - `acpi`: `RSDP`, `XSDT`, `FADT`, `DSDT`, `FACS`, and `MADT` (per-vCPU LAPIC entries) at `0xE0000..0xE5000`.
+   - `vmm`: one OS thread per vCPU (`--cpus N`), BSP + AP `SIPI` startup, `CPUID` topology, and `cpu_emul` MMIO/MSR/CR emulation.
+
+6. **`amulator-cli` (CLI)**
+   - `amulator doctor`, `amulator run-test`, and `amulator boot --kernel ... [--initrd ...] [--disk ...] [--ro] [--ram 512M] [--forward tcp:5555-:5555] [--transport mmio|pci] [--cpus 2] [--cmdline "..."]`.

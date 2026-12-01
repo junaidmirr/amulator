@@ -25,12 +25,15 @@ cargo build --workspace
 # Build an ext4 Alpine root disk image + ext4-enabled initramfs (requires brew install e2fsprogs squashfs)
 ./scripts/make-test-disk.sh
 
-# Boot Alpine Linux with a real ext4 root disk
+# Boot Alpine Linux with a real ext4 root disk, networking, port-forward, and 2 vCPUs
 ./target/debug/amulator boot \
   --kernel target/alpine/vmlinuz-virt \
   --initrd target/alpine/initramfs-ext4 \
   --disk target/alpine/disk.img \
   --ram 512M \
+  --cpus 2 \
+  --transport pci \
+  --forward tcp:5555-:5555 \
   --cmdline "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr root=/dev/vda rootfstype=ext4 rw modules=ext4"
 ```
 
@@ -74,5 +77,5 @@ amulator/
 - **Phase 1 (done):** Workspace setup, `amulator-hv` HVF backend, `mmap` guest memory, real-mode `"hello from guest"`, CLI `doctor`/`run-test`, unit/integration tests, and microbenchmark.
 - **Phase 2 (done):** 64-bit long-mode trampoline, `CPUID`/`MSR`/`CR`/EPT-lookup exit handling, `amulator-devices` (8250 UART, 8259 PIC, 8254 PIT, LAPIC, Bus), Linux `x86_64` `bzImage` loader (`boot_params`, E820, initrd, cmdline), and `amulator boot`.
 - **Phase 3 (done):** `amulator-virtio` (split virtqueue, `virtio-mmio` v2, `virtio-rng`, `virtio-blk` with worker-thread `pread`/`pwrite`, `virtio-net` loopback), PIT ch2 / port `0x61` TSC calibration, raw TTY mode, `scripts/make-test-disk.sh`, and Alpine ext4 root disk boot (`root=/dev/vda`).
-- **Phase 3b:** Real host networking for `virtio-net` (vmnet / user-mode SLIRP) and Android goldfish/ramdisk boot.
-- **Phase 4:** Linux (`KVM`) and Windows (`WHPX`) backends in `amulator-hv`, plus Android graphics/ADB integration.
+- **Phase 3b (done):** `amulator-net` (`NetBackend` + `libslirp` NAT/DHCP/DNS + `--forward`), `kqueue` event loop + `hv_vcpu_interrupt` wakeup, `PciHostBridge` + `VirtioPci` (`--transport pci|mmio`), ACPI tables (`RSDP`/`XSDT`/`FADT`/`MADT`), per-vCPU `LapicCluster`, and SMP (`--cpus N`).
+- **Phase 4:** Android goldfish/ramdisk boot, ADB over `--forward tcp:5555-:5555`, graphics/display (`virtio-gpu`), and Linux (`KVM`) / Windows (`WHPX`) backends in `amulator-hv`.
