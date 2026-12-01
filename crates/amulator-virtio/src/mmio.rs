@@ -81,6 +81,7 @@ impl VirtioTransport for VirtioMmio {
 
 impl Device for VirtioMmio {
     fn mmio_read(&mut self, addr: u64, size: u8) -> u32 {
+        let addr = addr & 0xfff;
         if addr >= 0x100 {
             let mut buf = [0u8; 4];
             let len = usize::from(size).min(4);
@@ -116,6 +117,7 @@ impl Device for VirtioMmio {
     }
 
     fn mmio_write(&mut self, addr: u64, size: u8, val: u32) {
+        let addr = addr & 0xfff;
         if addr >= 0x100 {
             let bytes = val.to_le_bytes();
             let len = usize::from(size).min(4);

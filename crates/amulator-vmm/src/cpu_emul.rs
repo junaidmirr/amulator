@@ -41,8 +41,8 @@ pub fn handle_cpuid<V: Vcpu>(vcpu: &mut V, leaf: u32, _subleaf: u32) -> Result<(
         }
         0x8000_0000 => (0x8000_0008, 0, 0, 0),
         0x8000_0001 => {
-            // EDX: SYSCALL(11) | NX(20) | RDTSCP(27) | LM(29)
-            let edx = (1 << 11) | (1 << 20) | (1 << 27) | (1 << 29);
+            // EDX: SYSCALL(11) | NX(20) | LM(29)
+            let edx = (1 << 11) | (1 << 20) | (1 << 29);
             (0, 0, 0, edx)
         }
         0x8000_0002 => (0x6c75_6d41, 0x726f_7461, 0x3638_7820, 0x3436_5f20), // "Amulator x86_64 "

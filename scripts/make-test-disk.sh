@@ -53,6 +53,7 @@ devtmpfs	/dev	devtmpfs	defaults	0 0
 EOF
 
 cat > "${WORK_DIR}/etc/inittab" <<'EOF'
+::sysinit:/bin/mount -o remount,rw /
 ::sysinit:/bin/mount -a
 ::sysinit:/bin/hostname amulator
 ttyS0::respawn:/sbin/getty -n -l /bin/sh 115200 ttyS0 vt100
@@ -66,3 +67,35 @@ dd if=/dev/zero of="${OUT_IMG}" bs=1048576 count=0 seek="${SIZE_MB}" status=none
 "${MKE2FS}" -t ext4 -d "${WORK_DIR}" -F -q "${OUT_IMG}"
 
 echo "Created ext4 root disk: ${OUT_IMG} (${SIZE_MB} MiB)"
+
+# Also build target/alpine/initramfs-ext4 with ext4.ko if initramfs-virt & unsquashfs exist.
+INITRAMFS_VIRT="${CACHE_DIR}/initramfs-virt"
+INITRAMFS_EXT4="${CACHE_DIR}/initramfs-ext4"
+MODLOOP="${CACHE_DIR}/modloop-virt"
+if [[ -f "${INITRAMFS_VIRT}" ]] && command -v unsquashfs >/dev/null 2>&1; then
+    if [[ ! -f "${MODLOOP}" ]]; then
+        echo "Downloading modloop-virt..."
+        curl -fsSL -o "${MODLOOP}" "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/netboot/modloop-virt"
+    fi
+    INITRD_DIR="$(mktemp -d)"
+    MOD_DIR="$(mktemp -d)"
+    trap 'rm -rf "${WORK_DIR}" "${INITRD_DIR}" "${MOD_DIR}"' EXIT
+    (cd "${INITRD_DIR}" && gzip -dc "$(cd - >/dev/null && pwd)/${INITRAMFS_VIRT#./}" | cpio -idmu --quiet 2>/dev/null || true)
+    # Handle both relative and absolute INITRAMFS_VIRT
+    rm -rf "${INITRD_DIR}" && mkdir -p "${INITRD_DIR}"
+    gzip -dc "${INITRAMFS_VIRT}" | (cd "${INITRD_DIR}" && cpio -idmu --quiet 2>/dev/null)
+    unsquashfs -d "${MOD_DIR}" -no-xattrs -q "${MODLOOP}" \
+        "modules/6.12.115-0-virt/modules.*" \
+        "modules/6.12.115-0-virt/kernel/fs/ext4" \
+        "modules/6.12.115-0-virt/kernel/fs/jbd2" \
+        "modules/6.12.115-0-virt/kernel/fs/mbcache.ko" \
+        "modules/6.12.115-0-virt/kernel/lib/crc16.ko"
+    cp -R "${MOD_DIR}/modules/6.12.115-0-virt/kernel/fs/ext4" "${INITRD_DIR}/lib/modules/6.12.115-0-virt/kernel/fs/"
+    cp -R "${MOD_DIR}/modules/6.12.115-0-virt/kernel/fs/jbd2" "${INITRD_DIR}/lib/modules/6.12.115-0-virt/kernel/fs/"
+    cp "${MOD_DIR}/modules/6.12.115-0-virt/kernel/fs/mbcache.ko" "${INITRD_DIR}/lib/modules/6.12.115-0-virt/kernel/fs/"
+    mkdir -p "${INITRD_DIR}/lib/modules/6.12.115-0-virt/kernel/lib"
+    cp "${MOD_DIR}/modules/6.12.115-0-virt/kernel/lib/crc16.ko" "${INITRD_DIR}/lib/modules/6.12.115-0-virt/kernel/lib/"
+    cp "${MOD_DIR}/modules/6.12.115-0-virt/"modules.* "${INITRD_DIR}/lib/modules/6.12.115-0-virt/"
+    (cd "${INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -1) > "${INITRAMFS_EXT4}"
+    echo "Created ext4-enabled initramfs: ${INITRAMFS_EXT4}"
+fi
