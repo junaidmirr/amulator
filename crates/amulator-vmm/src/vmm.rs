@@ -439,7 +439,7 @@ pub fn boot_linux_with_config<H: Hypervisor>(
     devs.register_virtio(
         VIRTIO_NET_ADDR,
         VIRTIO_NET_IRQ,
-        Box::new(VirtioNet::new(mem.mmap())),
+        Box::new(VirtioNet::new_loopback(mem.mmap())),
     );
     let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, rx, true)?;
 

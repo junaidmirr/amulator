@@ -75,6 +75,17 @@ impl VirtQueue {
         self.next_used = 0;
     }
 
+    /// Returns `true` if `avail.idx != next_avail` and the queue is ready.
+    pub fn has_avail<M: GuestMemory>(&self, mem: &M) -> bool {
+        if !self.ready || self.size == 0 || self.size > self.max_size {
+            return false;
+        }
+        let Some(addr) = self.avail_addr.checked_add(2) else {
+            return false;
+        };
+        read_u16(mem, addr).is_ok_and(|avail_idx| avail_idx != self.next_avail)
+    }
+
     /// Pops the next available descriptor chain if `avail.idx != next_avail`.
     /// Validates every guest pointer, rejects descriptor loops, and rejects over-long chains.
     pub fn pop_avail<M: GuestMemory>(&mut self, mem: &M) -> Result<Option<AvailChain>, QueueError> {

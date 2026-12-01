@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
 use std::sync::Arc;
 
+use amulator_net::{LoopbackBackend, NetBackend};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::device::VirtioDevice;
@@ -10,47 +10,78 @@ const VIRTIO_ID_NET: u32 = 1;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
 const VIRTIO_NET_S_LINK_UP: u16 = 1;
+const VIRTIO_NET_HDR_SIZE: usize = 12;
 
 const QUEUE_MAX_SIZES: &[u16] = &[128, 128]; // 0 = RX, 1 = TX
-const MAX_LOOPBACK_PACKETS: usize = 64;
 
-/// VirtIO network device (`virtio-net`, device ID 1) with a loopback backend.
-/// Real host networking comes in Phase 3b.
+/// VirtIO network device (`virtio-net`, device ID 1) backed by a pluggable `NetBackend`.
 pub struct VirtioNet {
     mem: Arc<GuestMemoryMmap>,
     mac: [u8; 6],
-    loopback: VecDeque<Vec<u8>>,
+    backend: Box<dyn NetBackend>,
 }
 
 impl VirtioNet {
-    pub fn new(mem: Arc<GuestMemoryMmap>) -> Self {
+    pub fn new(mem: Arc<GuestMemoryMmap>, backend: Box<dyn NetBackend>) -> Self {
         Self {
             mem,
             mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
-            loopback: VecDeque::new(),
+            backend,
         }
     }
 
+    pub fn new_loopback(mem: Arc<GuestMemoryMmap>) -> Self {
+        Self::new(mem, Box::new(LoopbackBackend::new()))
+    }
+
     fn drain_rx(&mut self, rx_queue: &mut VirtQueue) -> bool {
+        if !rx_queue.ready {
+            return false;
+        }
         let mut raised = false;
-        while let Some(pkt) = self.loopback.front() {
+        while rx_queue.has_avail(self.mem.as_ref()) {
+            let Some(frame) = self.backend.recv_frame() else {
+                break;
+            };
             let Ok(Some(chain)) = rx_queue.pop_avail(self.mem.as_ref()) else {
                 break;
             };
+            let hdr = [0u8; VIRTIO_NET_HDR_SIZE];
+            let total_len = hdr.len() + frame.len();
             let mut offset = 0usize;
             for d in chain.descs {
-                if !d.is_write || offset >= pkt.len() {
+                if !d.is_write || offset >= total_len {
                     continue;
                 }
-                let take = (d.len as usize).min(pkt.len() - offset);
-                if self
-                    .mem
-                    .write_slice(&pkt[offset..offset + take], GuestAddress(d.addr))
-                    .is_err()
-                {
-                    break;
+                let cap = d.len as usize;
+                let mut written_desc = 0usize;
+                if offset < hdr.len() {
+                    let take = (hdr.len() - offset).min(cap);
+                    if self
+                        .mem
+                        .write_slice(&hdr[offset..offset + take], GuestAddress(d.addr))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    offset += take;
+                    written_desc += take;
                 }
-                offset += take;
+                if offset >= hdr.len() && written_desc < cap && offset < total_len {
+                    let f_off = offset - hdr.len();
+                    let take = (frame.len() - f_off).min(cap - written_desc);
+                    if self
+                        .mem
+                        .write_slice(
+                            &frame[f_off..f_off + take],
+                            GuestAddress(d.addr + written_desc as u64),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    offset += take;
+                }
             }
             if rx_queue
                 .push_used(self.mem.as_ref(), chain.head_idx, offset as u32)
@@ -58,7 +89,6 @@ impl VirtioNet {
             {
                 raised = true;
             }
-            self.loopback.pop_front();
         }
         raised
     }
@@ -108,8 +138,8 @@ impl VirtioDevice for VirtioNet {
                                 pkt.extend_from_slice(&buf);
                             }
                         }
-                        if !pkt.is_empty() && self.loopback.len() < MAX_LOOPBACK_PACKETS {
-                            self.loopback.push_back(pkt);
+                        if pkt.len() > VIRTIO_NET_HDR_SIZE {
+                            let _ = self.backend.send_frame(&pkt[VIRTIO_NET_HDR_SIZE..]);
                         }
                         if tx.push_used(self.mem.as_ref(), chain.head_idx, 0).is_ok() {
                             raised = true;
@@ -125,8 +155,12 @@ impl VirtioDevice for VirtioNet {
         raised
     }
 
-    fn reset(&mut self) {
-        self.loopback.clear();
+    fn poll(&mut self, queues: &mut [VirtQueue]) -> bool {
+        if let Some(rx) = queues.get_mut(0) {
+            self.drain_rx(rx)
+        } else {
+            false
+        }
     }
 }
 
@@ -147,7 +181,7 @@ mod tests {
     #[test]
     fn net_loopback_tx_to_rx() {
         let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap());
-        let mut net = VirtioNet::new(mem.clone());
+        let mut net = VirtioNet::new_loopback(mem.clone());
 
         let mut rx = VirtQueue::new(128);
         rx.size = 8;

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 amulator-devices.workspace = true
+amulator-net.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 vm-memory.workspace = true

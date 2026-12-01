@@ -1,0 +1,10 @@
+[package]
+name = "amulator-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
