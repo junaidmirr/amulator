@@ -6,8 +6,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use amulator_devices::{
-    set_current_vcpu_id, Bus, LapicCluster, PciHostBridge, Pic8259, Pit8254, Uart8250, COM1_IRQ,
-    COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
+    set_current_vcpu_id, Bus, CmosRtc, LapicCluster, PciHostBridge, Pic8259, Pit8254, Uart8250,
+    COM1_IRQ, COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
 };
 use amulator_display::{DisplayInputEvent, DisplaySink};
 use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
@@ -122,6 +122,7 @@ impl PlatformDevices {
         bus.register_pio(0xa0, 2, pic.clone());
         bus.register_pio(0x40, 4, pit.clone());
         bus.register_pio(0x61, 1, pit.clone());
+        bus.register_pio(0x70, 2, Arc::new(Mutex::new(CmosRtc::new())));
         bus.register_pio(PCI_CONFIG_ADDR_PORT, 8, pci.clone());
         bus.register_mmio(LAPIC_BASE, LAPIC_SIZE, lapic.clone());
 
