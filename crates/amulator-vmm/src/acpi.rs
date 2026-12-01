@@ -49,17 +49,16 @@ pub fn write_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<()> {
     write_sdt_header(&mut xsdt, b"XSDT", 1);
     mem.write_bytes(XSDT_ADDR, &xsdt)?;
 
-    // 3. Minimal DSDT (36-byte header + AML `_S5_` package for ACPI poweroff) and FACS (64 bytes)
-    const S5_AML: [u8; 14] = [
-        0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
-        0x12, 0x08, 0x04, // PackageOp, PkgLength=8, NumElements=4
-        0x0a, 0x05, // BytePrefix 5 (SLP_TYPa)
-        0x0a, 0x05, // BytePrefix 5 (SLP_TYPb)
-        0x00, // ZeroOp
-        0x00, // ZeroOp
+    // 3. Minimal DSDT (36-byte header + AML `_S5_` + `_SB_.PCI0` for ACPI poweroff & PCI root)
+    const AML: &[u8] = &[
+        // Name (_S5_, Package (0x04) { 0x05, 0x05, 0x00, 0x00 })
+        0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0a, 0x05, 0x0a, 0x05, 0x00, 0x00,
+        // Scope (_SB_) { Device (PCI0) { Name (_HID, EisaId ("PNP0A03")) Name (_BBN, Zero) } }
+        0x10, 0x1c, b'_', b'S', b'B', b'_', 0x5b, 0x82, 0x15, b'P', b'C', b'I', b'0', 0x08, b'_',
+        b'H', b'I', b'D', 0x0c, 0x41, 0xd0, 0x0a, 0x03, 0x08, b'_', b'B', b'B', b'N', 0x00,
     ];
-    let mut dsdt = [0u8; 36 + S5_AML.len()];
-    dsdt[36..].copy_from_slice(&S5_AML);
+    let mut dsdt = vec![0u8; 36 + AML.len()];
+    dsdt[36..].copy_from_slice(AML);
     write_sdt_header(&mut dsdt, b"DSDT", 2);
     mem.write_bytes(DSDT_ADDR, &dsdt)?;
 
