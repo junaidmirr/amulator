@@ -46,6 +46,8 @@ pub const HV_X86_IDT_BASE: u32 = 24;
 pub const HV_X86_IDT_LIMIT: u32 = 25;
 pub const HV_X86_GDT_BASE: u32 = 26;
 pub const HV_X86_GDT_LIMIT: u32 = 27;
+pub const HV_X86_LDTR: u32 = 28;
+pub const HV_X86_TR: u32 = 32;
 pub const HV_X86_CR0: u32 = 36;
 pub const HV_X86_CR2: u32 = 38;
 pub const HV_X86_CR3: u32 = 39;
@@ -59,6 +61,7 @@ pub const HV_VMX_CAP_ENTRY: u32 = 3;
 pub const HV_VMX_CAP_EXIT: u32 = 4;
 
 // VMCS field IDs from <Hypervisor/hv_arch_vmx.h>
+pub const VMCS_GUEST_PHYSICAL_ADDRESS: u32 = 0x0000_2400;
 pub const VMCS_GUEST_IA32_EFER: u32 = 0x0000_2806;
 pub const VMCS_CTRL_PIN_BASED: u32 = 0x0000_4000;
 pub const VMCS_CTRL_CPU_BASED: u32 = 0x0000_4002;
@@ -83,6 +86,11 @@ pub const VMCS_GUEST_SS_AR: u32 = 0x0000_4818;
 pub const VMCS_GUEST_DS_AR: u32 = 0x0000_481a;
 pub const VMCS_GUEST_FS_AR: u32 = 0x0000_481c;
 pub const VMCS_GUEST_GS_AR: u32 = 0x0000_481e;
+pub const VMCS_GUEST_LDTR_AR: u32 = 0x0000_4820;
+pub const VMCS_GUEST_TR_AR: u32 = 0x0000_4822;
+
+pub const VMCS_GUEST_LDTR_LIMIT: u32 = 0x0000_480c;
+pub const VMCS_GUEST_TR_LIMIT: u32 = 0x0000_480e;
 
 pub const VMCS_GUEST_ES_BASE: u32 = 0x0000_6806;
 pub const VMCS_GUEST_CS_BASE: u32 = 0x0000_6808;
@@ -90,6 +98,8 @@ pub const VMCS_GUEST_SS_BASE: u32 = 0x0000_680a;
 pub const VMCS_GUEST_DS_BASE: u32 = 0x0000_680c;
 pub const VMCS_GUEST_FS_BASE: u32 = 0x0000_680e;
 pub const VMCS_GUEST_GS_BASE: u32 = 0x0000_6810;
+pub const VMCS_GUEST_LDTR_BASE: u32 = 0x0000_6812;
+pub const VMCS_GUEST_TR_BASE: u32 = 0x0000_6814;
 
 pub const VMCS_CTRL_CR0_MASK: u32 = 0x0000_6000;
 pub const VMCS_CTRL_CR4_MASK: u32 = 0x0000_6002;
@@ -102,8 +112,10 @@ pub const CPU_BASED_SECONDARY_CTLS: u64 = 1 << 31;
 pub const CPU_BASED2_UNRESTRICTED: u64 = 1 << 7;
 pub const VMENTRY_GUEST_IA32E: u64 = 1 << 9;
 
+pub const VMX_REASON_IRQ: u64 = 1;
 pub const VMX_REASON_HLT: u64 = 12;
 pub const VMX_REASON_IO: u64 = 30;
+pub const VMX_REASON_EPT_VIOLATION: u64 = 48;
 
 #[link(name = "Hypervisor", kind = "framework")]
 extern "C" {

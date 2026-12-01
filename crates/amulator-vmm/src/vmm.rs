@@ -95,12 +95,6 @@ pub fn run_hello_guest<H: Hypervisor, W: Write>(
     let mut vm = hv.create_vm()?;
     let mut mem = GuestMemory::new(2 * 1024 * 1024)?;
 
-    // SAFETY: `mem` outlives `vm` in this scope (declared after `vm`, dropped before `vm`?
-    // Wait: Rust drops locals in reverse declaration order! Unmap explicitly or drop `vm` first).
-    unsafe {
-        vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
-    }
-
     let code = match mode {
         GuestMode::RealMode => build_real_mode_hello(),
         GuestMode::LongMode => {
@@ -111,6 +105,10 @@ pub fn run_hello_guest<H: Hypervisor, W: Write>(
     mem.write_bytes(GUEST_CODE_ADDR, &code)?;
 
     let mut vcpu = vm.create_vcpu()?;
+    // SAFETY: `mem` outlives `vcpu` and is explicitly unmapped before `mem` is dropped.
+    unsafe {
+        vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
+    }
     match mode {
         GuestMode::RealMode => vcpu.configure_real_mode()?,
         GuestMode::LongMode => vcpu.configure_long_mode(PML4_ADDR)?,
