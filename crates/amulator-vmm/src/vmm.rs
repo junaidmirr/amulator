@@ -82,6 +82,7 @@ pub struct BootConfig {
     pub cpus: u8,
     pub display_width: u32,
     pub display_height: u32,
+    pub print_stats: bool,
 }
 
 impl Default for BootConfig {
@@ -94,6 +95,7 @@ impl Default for BootConfig {
             cpus: 1,
             display_width: 1080,
             display_height: 1920,
+            print_stats: false,
         }
     }
 }
@@ -189,6 +191,57 @@ impl PlatformDevices {
     }
 }
 
+#[derive(Default)]
+struct ExitStats {
+    total: u64,
+    hlt: u64,
+    irq_win: u64,
+    ept: u64,
+    io: u64,
+    msr: u64,
+    cpuid: u64,
+    cr: u64,
+    other: u64,
+}
+
+impl ExitStats {
+    fn record(&mut self, exit: &VmExit) {
+        self.total += 1;
+        match exit {
+            VmExit::Hlt { .. } => self.hlt += 1,
+            VmExit::IrqWindow => self.irq_win += 1,
+            VmExit::EptViolation { .. } => self.ept += 1,
+            VmExit::IoIn { .. } | VmExit::IoOut { .. } => self.io += 1,
+            VmExit::Rdmsr { .. } | VmExit::Wrmsr { .. } => self.msr += 1,
+            VmExit::Cpuid { .. } => self.cpuid += 1,
+            VmExit::CrAccess { .. } => self.cr += 1,
+            _ => self.other += 1,
+        }
+    }
+
+    fn flush_if_due(&mut self, vcpu_id: u8, last: &mut std::time::Instant) {
+        let elapsed = last.elapsed();
+        if elapsed < Duration::from_secs(5) {
+            return;
+        }
+        let s = elapsed.as_secs_f64();
+        eprintln!(
+            "[stats vcpu={vcpu_id}] total={:.0}/s hlt={:.0}/s irq_win={:.0}/s ept={:.0}/s io={:.0}/s msr={:.0}/s cpuid={:.0}/s cr={:.0}/s other={:.0}/s",
+            self.total as f64 / s,
+            self.hlt as f64 / s,
+            self.irq_win as f64 / s,
+            self.ept as f64 / s,
+            self.io as f64 / s,
+            self.msr as f64 / s,
+            self.cpuid as f64 / s,
+            self.cr as f64 / s,
+            self.other as f64 / s,
+        );
+        *self = Self::default();
+        *last = std::time::Instant::now();
+    }
+}
+
 /// Runs a vCPU loop with full Phase 2/3/3b exit handling (PIO, MMIO/EPT, CPUID, MSR, CR, IRQs).
 #[allow(clippy::too_many_arguments)]
 fn run_vcpu_loop<V: Vcpu>(
@@ -201,12 +254,15 @@ fn run_vcpu_loop<V: Vcpu>(
     vcpu_id: u8,
     num_cpus: u8,
     shutdown: &AtomicBool,
+    print_stats: bool,
 ) -> Result<RunStats> {
     set_current_vcpu_id(vcpu_id);
     let mut exits = 0u64;
     let mut msrs = MsrState::new();
     let mut last_ept_gpa: Option<u64> = None;
     let mut ept_streak = 0u32;
+    let mut exit_stats = ExitStats::default();
+    let mut last_stats = std::time::Instant::now();
 
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -228,6 +284,10 @@ fn run_vcpu_loop<V: Vcpu>(
 
         let exit = vcpu.run()?;
         exits += 1;
+        if print_stats {
+            exit_stats.record(&exit);
+            exit_stats.flush_if_due(vcpu_id, &mut last_stats);
+        }
         debug!(vcpu_id, exits, ?exit, "vm exit");
         if !matches!(exit, VmExit::EptViolation { .. }) {
             last_ept_gpa = None;
@@ -420,7 +480,9 @@ pub fn run_hello_guest<H: Hypervisor, W: Write>(
     let buf = Arc::new(Mutex::new(Vec::new()));
     let devs = PlatformDevices::new(Box::new(SharedWriter(buf.clone())), 1);
     let shutdown = AtomicBool::new(false);
-    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, None, None, false, 0, 1, &shutdown)?;
+    let stats = run_vcpu_loop(
+        &mut vcpu, &mem, &devs, None, None, false, 0, 1, &shutdown, false,
+    )?;
 
     serial_out.write_all(&buf.lock().unwrap())?;
     serial_out.flush()?;
@@ -633,6 +695,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         );
     }
 
+    let print_stats = config.print_stats;
     let vm = Mutex::new(vm);
     let shutdown = AtomicBool::new(false);
     let stats = std::thread::scope(|scope| {
@@ -680,6 +743,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                         ap_id,
                         num_cpus,
                         shut_ref,
+                        print_stats,
                     );
                 });
         }
@@ -694,6 +758,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             0,
             num_cpus,
             &shutdown,
+            print_stats,
         );
         shutdown.store(true, Ordering::Release);
         wake_gate.wake();

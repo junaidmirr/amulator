@@ -56,6 +56,9 @@ struct BootArgs {
     /// Run without opening a GUI window (HeadlessDisplay sink).
     #[arg(long)]
     headless: bool,
+    /// Print per-vCPU VM exit rates every 5 seconds.
+    #[arg(long)]
+    stats: bool,
     /// Wait for the guest shell prompt, run commands, power off, and exit.
     #[arg(long)]
     exec: Option<String>,
@@ -256,6 +259,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
         cpus: args.cpus.max(1),
         display_width,
         display_height,
+        print_stats: args.stats,
     };
 
     let exec_script = if let Some(ref p) = args.script {
