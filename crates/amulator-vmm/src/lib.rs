@@ -3,6 +3,7 @@
 pub mod boot;
 pub mod cpu_emul;
 pub mod error;
+pub mod event;
 pub mod guest;
 pub mod memory;
 pub mod vmm;

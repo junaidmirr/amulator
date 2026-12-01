@@ -238,6 +238,7 @@ fn boot_disk_and_run(
             path: disk_path,
             read_only: false,
         }),
+        ..Default::default()
     };
 
     let handle = std::thread::spawn(move || {

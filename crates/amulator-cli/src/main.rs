@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use amulator_hv::{HvfHypervisor, Hypervisor};
+use amulator_net::PortForward;
 use amulator_vmm::{
     boot_linux_with_config, run_hello_guest, BootConfig, DiskConfig, GuestMode, StopReason,
 };
@@ -46,6 +47,9 @@ enum Commands {
         /// Guest RAM size (e.g. 256M, 512M, 1G).
         #[arg(long, default_value = "256M")]
         ram: String,
+        /// Host-to-guest port forward (e.g. tcp:5555-:5555).
+        #[arg(long = "forward")]
+        forwards: Vec<String>,
         /// Kernel command line.
         #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
         cmdline: String,
@@ -74,8 +78,9 @@ fn main() -> Result<()> {
             disk,
             ro,
             ram,
+            forwards,
             cmdline,
-        } => run_boot(kernel, initrd, disk, ro, &ram, cmdline),
+        } => run_boot(kernel, initrd, disk, ro, &ram, &forwards, cmdline),
     }
 }
 
@@ -170,6 +175,7 @@ fn run_boot(
     disk_path: Option<PathBuf>,
     read_only: bool,
     ram_spec: &str,
+    forward_specs: &[String],
     cmdline: String,
 ) -> Result<()> {
     let hv = HvfHypervisor::new();
@@ -178,6 +184,10 @@ fn run_boot(
     }
 
     let ram_size = parse_ram_size(ram_spec)?;
+    let net_forwards = forward_specs
+        .iter()
+        .map(|s| PortForward::parse(s).map_err(anyhow::Error::from))
+        .collect::<Result<Vec<_>>>()?;
     let kernel = std::fs::read(&kernel_path)
         .with_context(|| format!("failed to read kernel {}", kernel_path.display()))?;
     let initrd = match initrd_path {
@@ -187,7 +197,11 @@ fn run_boot(
         None => None,
     };
     let disk = disk_path.map(|path| DiskConfig { path, read_only });
-    let config = BootConfig { ram_size, disk };
+    let config = BootConfig {
+        ram_size,
+        disk,
+        net_forwards,
+    };
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {

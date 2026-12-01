@@ -152,6 +152,12 @@ pub trait Vm {
     fn create_vcpu(&mut self) -> Result<Self::Vcpu>;
 }
 
+/// Thread-safe handle to force a VM exit on a running vCPU.
+pub trait VcpuInterruptHandle: Send + Sync {
+    /// Forces an immediate VM exit on the target vCPU.
+    fn interrupt(&self);
+}
+
 /// A single virtual CPU.
 pub trait Vcpu {
     /// Runs the vCPU until the next VM exit.
@@ -186,6 +192,9 @@ pub trait Vcpu {
 
     /// Returns `true` if the guest can currently accept a maskable external interrupt.
     fn is_interrupt_window_open(&self) -> Result<bool>;
+
+    /// Returns a thread-safe handle to kick this vCPU out of guest execution.
+    fn interrupt_handle(&self) -> std::sync::Arc<dyn VcpuInterruptHandle>;
 
     /// Advances `RIP` past the current instruction.
     fn advance_rip(&mut self, insn_len: u64) -> Result<()> {

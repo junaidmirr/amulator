@@ -603,6 +603,13 @@ mod tests {
         fn set_irq_window_exit(&mut self, _: bool) -> amulator_hv::Result<()> {
             Ok(())
         }
+        fn interrupt_handle(&self) -> std::sync::Arc<dyn amulator_hv::VcpuInterruptHandle> {
+            struct Noop;
+            impl amulator_hv::VcpuInterruptHandle for Noop {
+                fn interrupt(&self) {}
+            }
+            std::sync::Arc::new(Noop)
+        }
         fn is_interrupt_window_open(&self) -> amulator_hv::Result<bool> {
             Ok(false)
         }

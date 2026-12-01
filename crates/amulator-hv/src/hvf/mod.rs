@@ -5,7 +5,9 @@ use std::ffi::CStr;
 use tracing::warn;
 
 use crate::error::Result;
-use crate::traits::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
+use crate::traits::{
+    Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, VcpuInterruptHandle, Vm, VmExit,
+};
 
 /// macOS Intel Hypervisor.framework backend.
 #[derive(Debug, Default, Clone, Copy)]
@@ -610,6 +612,20 @@ impl Vcpu for HvfVcpu {
         }
         let irq_state = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_INTERRUPTIBILITY)?;
         Ok((irq_state & 0x3) == 0)
+    }
+
+    fn interrupt_handle(&self) -> std::sync::Arc<dyn VcpuInterruptHandle> {
+        std::sync::Arc::new(HvfVcpuHandle { id: self.id })
+    }
+}
+
+struct HvfVcpuHandle {
+    id: ffi::HvVcpuId,
+}
+
+impl VcpuInterruptHandle for HvfVcpuHandle {
+    fn interrupt(&self) {
+        let _ = ffi::vcpu_interrupt(self.id);
     }
 }
 

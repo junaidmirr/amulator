@@ -24,6 +24,8 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 const SECTOR_SIZE: u64 = 512;
 const QUEUE_MAX_SIZES: &[u16] = &[128];
 
+type BlkWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// VirtIO block device (`virtio-blk`, device ID 2) with worker-thread `pread`/`pwrite`.
 pub struct VirtioBlk {
     mem: Arc<GuestMemoryMmap>,
@@ -31,6 +33,7 @@ pub struct VirtioBlk {
     read_only: bool,
     req_tx: Option<mpsc::Sender<AvailChain>>,
     done_rx: mpsc::Receiver<(u16, u32)>,
+    waker: Arc<std::sync::Mutex<Option<BlkWaker>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -40,8 +43,10 @@ impl VirtioBlk {
         let capacity_sectors = len / SECTOR_SIZE;
         let (req_tx, req_rx) = mpsc::channel::<AvailChain>();
         let (done_tx, done_rx) = mpsc::channel::<(u16, u32)>();
+        let waker: Arc<std::sync::Mutex<Option<BlkWaker>>> = Arc::new(std::sync::Mutex::new(None));
 
         let worker_mem = mem.clone();
+        let worker_waker = waker.clone();
         let worker = thread::Builder::new()
             .name("virtio-blk".to_string())
             .spawn(move || {
@@ -50,6 +55,9 @@ impl VirtioBlk {
                         process_chain(&worker_mem, &file, len, read_only, chain);
                     if done_tx.send((head_idx, written)).is_err() {
                         break;
+                    }
+                    if let Some(ref w) = *worker_waker.lock().unwrap() {
+                        w();
                     }
                 }
             })?;
@@ -60,8 +68,13 @@ impl VirtioBlk {
             read_only,
             req_tx: Some(req_tx),
             done_rx,
+            waker,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        *self.waker.lock().unwrap() = Some(waker);
     }
 }
 

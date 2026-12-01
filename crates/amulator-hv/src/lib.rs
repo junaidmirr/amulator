@@ -8,4 +8,6 @@ pub mod traits;
 pub use error::{HvError, Result};
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub use hvf::HvfHypervisor;
-pub use traits::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
+pub use traits::{
+    Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, VcpuInterruptHandle, Vm, VmExit,
+};

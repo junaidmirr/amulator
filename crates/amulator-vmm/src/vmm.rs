@@ -8,6 +8,7 @@ use amulator_devices::{
     Bus, Lapic, Pic8259, Pit8254, Uart8250, COM1_IRQ, COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PIT_IRQ,
 };
 use amulator_hv::{Hypervisor, MemPerm, Reg, Vcpu, Vm, VmExit};
+use amulator_net::{NetBackend, PortForward, SlirpBackend};
 use amulator_virtio::{VirtioBlk, VirtioDevice, VirtioMmio, VirtioNet, VirtioRng, VirtioTransport};
 use tracing::{debug, warn};
 
@@ -17,6 +18,7 @@ use crate::boot::{
 };
 use crate::cpu_emul::{emulate_mmio, handle_cpuid, handle_cr_access, MsrState};
 use crate::error::{Result, VmmError};
+use crate::event::{EventLoop, VcpuWakeGate};
 use crate::guest::{build_long_mode_hello, build_real_mode_hello, GUEST_CODE_ADDR};
 use crate::memory::GuestMemory;
 
@@ -59,6 +61,7 @@ pub struct DiskConfig {
 pub struct BootConfig {
     pub ram_size: usize,
     pub disk: Option<DiskConfig>,
+    pub net_forwards: Vec<PortForward>,
 }
 
 impl Default for BootConfig {
@@ -66,6 +69,7 @@ impl Default for BootConfig {
         Self {
             ram_size: DEFAULT_LINUX_RAM_SIZE,
             disk: None,
+            net_forwards: Vec::new(),
         }
     }
 }
@@ -140,12 +144,13 @@ impl PlatformDevices {
     }
 }
 
-/// Runs a vCPU loop with full Phase 2 exit handling (PIO, MMIO/EPT, CPUID, MSR, CR, IRQs).
+/// Runs a vCPU loop with full Phase 2/3/3b exit handling (PIO, MMIO/EPT, CPUID, MSR, CR, IRQs).
 fn run_vcpu_loop<V: Vcpu>(
     vcpu: &mut V,
     mem: &GuestMemory,
     devs: &PlatformDevices,
     rx: Option<&mpsc::Receiver<Vec<u8>>>,
+    wake_gate: Option<&VcpuWakeGate>,
     halt_on_if_zero_only: bool,
 ) -> Result<RunStats> {
     let mut exits = 0u64;
@@ -178,9 +183,14 @@ fn run_vcpu_loop<V: Vcpu>(
                 let rflags = vcpu.read_reg(Reg::Rflags)?;
                 let if_set = (rflags & (1 << 9)) != 0;
                 if halt_on_if_zero_only && if_set {
-                    // Guest is idling with interrupts enabled; wait briefly for timer/UART IRQ.
                     vcpu.advance_rip(insn_len)?;
-                    std::thread::sleep(Duration::from_millis(1));
+                    if !devs.has_pending_irq(rx) {
+                        if let Some(gate) = wake_gate {
+                            gate.wait();
+                        } else {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                     continue;
                 }
                 debug!(exits, "guest executed HLT");
@@ -345,7 +355,7 @@ pub fn run_hello_guest<H: Hypervisor, W: Write>(
 
     let buf = Arc::new(Mutex::new(Vec::new()));
     let devs = PlatformDevices::new(Box::new(SharedWriter(buf.clone())));
-    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, None, false)?;
+    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, None, None, false)?;
 
     serial_out.write_all(&buf.lock().unwrap())?;
     serial_out.flush()?;
@@ -421,6 +431,14 @@ pub fn boot_linux_with_config<H: Hypervisor>(
     vcpu.write_reg(Reg::Rbx, 0)?;
     vcpu.write_reg(Reg::Rsp, 0x8000)?;
 
+    let wake_gate = Arc::new(VcpuWakeGate::new());
+    wake_gate.register_vcpu(vcpu.interrupt_handle());
+    let _event_loop = EventLoop::start(wake_gate.clone(), 10).map_err(VmmError::Alloc)?;
+    let waker_fn: Arc<dyn Fn() + Send + Sync> = {
+        let gate = wake_gate.clone();
+        Arc::new(move || gate.wake())
+    };
+
     let mut devs = PlatformDevices::new(serial_out);
     devs.register_virtio(
         VIRTIO_MMIO_BASE,
@@ -434,14 +452,25 @@ pub fn boot_linux_with_config<H: Hypervisor>(
             .open(&disk.path)
             .map_err(VmmError::Alloc)?;
         let blk = VirtioBlk::new(mem.mmap(), file, disk.read_only).map_err(VmmError::Alloc)?;
+        blk.set_waker(waker_fn.clone());
         devs.register_virtio(VIRTIO_BLK_ADDR, VIRTIO_BLK_IRQ, Box::new(blk));
     }
+    let net_backend: Box<dyn NetBackend> = match SlirpBackend::new(&config.net_forwards) {
+        Ok(mut slirp) => {
+            slirp.set_rx_waker(waker_fn);
+            Box::new(slirp)
+        }
+        Err(err) => {
+            warn!(?err, "libslirp init failed, falling back to loopback");
+            Box::new(amulator_net::LoopbackBackend::new())
+        }
+    };
     devs.register_virtio(
         VIRTIO_NET_ADDR,
         VIRTIO_NET_IRQ,
-        Box::new(VirtioNet::new_loopback(mem.mmap())),
+        Box::new(VirtioNet::new(mem.mmap(), net_backend)),
     );
-    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, rx, true)?;
+    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, rx, Some(&wake_gate), true)?;
 
     drop(vcpu);
     vm.unmap_memory(mem.base_addr(), mem.size())?;

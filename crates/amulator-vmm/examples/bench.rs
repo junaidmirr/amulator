@@ -175,6 +175,7 @@ fn bench_disk_and_shell(kernel: Vec<u8>, initrd: Vec<u8>, disk_src: std::path::P
             path: tmp_disk.clone(),
             read_only: false,
         }),
+        ..Default::default()
     };
 
     let boot_start = Instant::now();

@@ -138,6 +138,7 @@ extern "C" {
     fn hv_vcpu_create(vcpu: *mut HvVcpuId, flags: HvVcpuOptions) -> HvReturn;
     fn hv_vcpu_destroy(vcpu: HvVcpuId) -> HvReturn;
     fn hv_vcpu_run(vcpu: HvVcpuId) -> HvReturn;
+    fn hv_vcpu_interrupt(vcpus: *const HvVcpuId, vcpu_count: u32) -> HvReturn;
     fn hv_vcpu_read_register(vcpu: HvVcpuId, reg: u32, value: *mut u64) -> HvReturn;
     fn hv_vcpu_write_register(vcpu: HvVcpuId, reg: u32, value: u64) -> HvReturn;
     fn hv_vcpu_invalidate_tlb(vcpu: HvVcpuId) -> HvReturn;
@@ -190,6 +191,12 @@ pub fn vcpu_destroy(vcpu: HvVcpuId) -> Result<()> {
 pub fn vcpu_run(vcpu: HvVcpuId) -> Result<()> {
     // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
     let rc = unsafe { hv_vcpu_run(vcpu) };
+    HvError::check_hvf(rc)
+}
+
+pub fn vcpu_interrupt(vcpu: HvVcpuId) -> Result<()> {
+    // SAFETY: `vcpu` points to a valid 1-element `HvVcpuId` array on the stack.
+    let rc = unsafe { hv_vcpu_interrupt(&vcpu, 1) };
     HvError::check_hvf(rc)
 }
 
