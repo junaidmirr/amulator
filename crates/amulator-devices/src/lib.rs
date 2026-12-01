@@ -1,0 +1,13 @@
+//! Minimal x86 platform devices for Amulator (8250 UART, 8259 PIC, 8254 PIT, LAPIC, Bus).
+
+pub mod bus;
+pub mod lapic;
+pub mod pic;
+pub mod pit;
+pub mod uart;
+
+pub use bus::{Bus, Device};
+pub use lapic::{Lapic, LAPIC_BASE, LAPIC_SIZE};
+pub use pic::Pic8259;
+pub use pit::{Pit8254, PIT_IRQ};
+pub use uart::{Uart8250, COM1_IRQ, COM1_PORT};

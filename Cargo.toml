@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/amulator-hv",
+    "crates/amulator-devices",
     "crates/amulator-vmm",
     "crates/amulator-cli",
 ]
@@ -20,4 +21,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vm-memory = { version = "0.16", features = ["backend-mmap"] }
 amulator-hv = { path = "crates/amulator-hv" }
+amulator-devices = { path = "crates/amulator-devices" }
 amulator-vmm = { path = "crates/amulator-vmm" }
