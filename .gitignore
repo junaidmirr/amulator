@@ -1,3 +1,7 @@
 /target
 .DS_Store
 *.swp
+.cursor/
+.cursorrules
+AGENTS.md
+CLAUDE.md

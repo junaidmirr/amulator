@@ -58,6 +58,7 @@ impl PlatformDevices {
         bus.register_pio(0x20, 2, pic.clone());
         bus.register_pio(0xa0, 2, pic.clone());
         bus.register_pio(0x40, 4, pit.clone());
+        bus.register_pio(0x61, 1, pit.clone());
         bus.register_mmio(LAPIC_BASE, LAPIC_SIZE, lapic.clone());
 
         Self {

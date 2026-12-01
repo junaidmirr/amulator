@@ -1,6 +1,7 @@
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use amulator_hv::{HvfHypervisor, Hypervisor};
@@ -161,6 +162,8 @@ fn run_boot(kernel_path: PathBuf, initrd_path: Option<PathBuf>, cmdline: String)
         }
     });
 
+    let _tty_guard = RawTerminalGuard::enter();
+
     let stats = boot_linux(
         &hv,
         &kernel,
@@ -195,4 +198,76 @@ fn check_hypervisor_entitlement() -> bool {
     let stderr = String::from_utf8_lossy(&output.stderr);
     stdout.contains("com.apple.security.hypervisor")
         || stderr.contains("com.apple.security.hypervisor")
+}
+
+static HAS_ORIG_TERMIOS: AtomicBool = AtomicBool::new(false);
+static mut ORIG_TERMIOS: std::mem::MaybeUninit<libc::termios> = std::mem::MaybeUninit::uninit();
+
+extern "C" fn restore_tty_on_signal(_sig: libc::c_int) {
+    if HAS_ORIG_TERMIOS.load(Ordering::Acquire) {
+        // SAFETY: `ORIG_TERMIOS` was initialized before `HAS_ORIG_TERMIOS` was set to `true`,
+        // and `tcsetattr` is async-signal-safe per POSIX.
+        unsafe {
+            libc::tcsetattr(
+                libc::STDIN_FILENO,
+                libc::TCSANOW,
+                (*std::ptr::addr_of!(ORIG_TERMIOS)).as_ptr(),
+            );
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::raise(libc::SIGINT);
+        }
+    }
+}
+
+struct RawTerminalGuard {
+    active: bool,
+}
+
+impl RawTerminalGuard {
+    fn enter() -> Self {
+        // SAFETY: `isatty` and `tcgetattr`/`tcsetattr` operate on standard input fd 0.
+        unsafe {
+            if libc::isatty(libc::STDIN_FILENO) != 1 {
+                return Self { active: false };
+            }
+            let mut orig = std::mem::MaybeUninit::<libc::termios>::uninit();
+            if libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) != 0 {
+                return Self { active: false };
+            }
+            let orig_val = orig.assume_init();
+            std::ptr::addr_of_mut!(ORIG_TERMIOS).write(std::mem::MaybeUninit::new(orig_val));
+            HAS_ORIG_TERMIOS.store(true, Ordering::Release);
+
+            let mut raw = orig_val;
+            libc::cfmakeraw(&mut raw);
+            // Keep OPOST so `\n` still translates cleanly on output if needed, or leave raw?
+            // Actually cfmakeraw disables OPOST; re-enable OPOST so host println! stays aligned.
+            raw.c_oflag |= libc::OPOST;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
+                HAS_ORIG_TERMIOS.store(false, Ordering::Release);
+                return Self { active: false };
+            }
+            libc::signal(
+                libc::SIGINT,
+                restore_tty_on_signal as *const () as libc::sighandler_t,
+            );
+            Self { active: true }
+        }
+    }
+}
+
+impl Drop for RawTerminalGuard {
+    fn drop(&mut self) {
+        if self.active && HAS_ORIG_TERMIOS.swap(false, Ordering::AcqRel) {
+            // SAFETY: `ORIG_TERMIOS` was initialized in `enter()`.
+            unsafe {
+                libc::tcsetattr(
+                    libc::STDIN_FILENO,
+                    libc::TCSANOW,
+                    (*std::ptr::addr_of!(ORIG_TERMIOS)).as_ptr(),
+                );
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+        }
+    }
 }
