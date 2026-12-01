@@ -1,6 +1,16 @@
-//! Spike FFI wrapper for `virglrenderer` on macOS (CGL / ANGLE-ready callbacks).
+//! Safe `virglrenderer` FFI wrapper and dedicated render-thread service for macOS CGL.
 
-use std::ffi::{c_int, c_void};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
+
+pub const MAX_RESOURCES: usize = 4096;
+pub const MAX_CONTEXTS: usize = 256;
+pub const MAX_RESOURCE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_SUBMIT_BYTES: usize = 1024 * 1024;
+pub const MAX_DIM: u32 = 16_384;
 
 #[repr(C)]
 struct VirglRendererCallbacks {
@@ -11,6 +21,54 @@ struct VirglRendererCallbacks {
     make_current: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int>,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceCreateArgs {
+    pub handle: u32,
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub nr_samples: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VirglBox {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Transfer3dArgs {
+    pub res_id: u32,
+    pub ctx_id: u32,
+    pub level: u32,
+    pub stride: u32,
+    pub layer_stride: u32,
+    pub box_: VirglBox,
+    pub offset: u64,
+}
+
+/// Wrapper for `Vec<libc::iovec>` sent to the dedicated render thread.
+/// # Safety
+/// The backing guest memory pointers inside `iovec` must remain valid until
+/// `resource_detach_iov` or `resource_unref` completes.
+#[derive(Debug)]
+pub struct SendIovecs(pub Vec<libc::iovec>);
+
+// SAFETY: `libc::iovec` points into VM `GuestMemoryMmap` which is thread-safe and outlives resources.
+unsafe impl Send for SendIovecs {}
+
 #[link(name = "virglrenderer")]
 extern "C" {
     fn virgl_renderer_init(
@@ -19,8 +77,53 @@ extern "C" {
         cb: *mut VirglRendererCallbacks,
     ) -> c_int;
     fn virgl_renderer_cleanup(cookie: *mut c_void);
+    fn virgl_renderer_poll();
     fn virgl_renderer_get_cap_set(set: u32, max_ver: *mut u32, max_size: *mut u32);
     fn virgl_renderer_fill_caps(set: u32, version: u32, caps: *mut c_void);
+    fn virgl_renderer_context_create(handle: u32, nlen: u32, name: *const c_char) -> c_int;
+    fn virgl_renderer_context_destroy(handle: u32);
+    fn virgl_renderer_ctx_attach_resource(ctx_id: c_int, res_handle: c_int);
+    fn virgl_renderer_ctx_detach_resource(ctx_id: c_int, res_handle: c_int);
+    fn virgl_renderer_resource_create(
+        args: *mut ResourceCreateArgs,
+        iov: *mut libc::iovec,
+        num_iovs: u32,
+    ) -> c_int;
+    fn virgl_renderer_resource_unref(res_handle: u32);
+    fn virgl_renderer_resource_attach_iov(
+        res_handle: c_int,
+        iov: *mut libc::iovec,
+        num_iovs: c_int,
+    ) -> c_int;
+    fn virgl_renderer_resource_detach_iov(
+        res_handle: c_int,
+        iov: *mut *mut libc::iovec,
+        num_iovs: *mut c_int,
+    );
+    fn virgl_renderer_submit_cmd(buffer: *mut c_void, ctx_id: c_int, ndw: c_int) -> c_int;
+    fn virgl_renderer_transfer_read_iov(
+        handle: u32,
+        ctx_id: u32,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+        box_: *mut VirglBox,
+        offset: u64,
+        iov: *mut libc::iovec,
+        iovec_cnt: c_int,
+    ) -> c_int;
+    fn virgl_renderer_transfer_write_iov(
+        handle: u32,
+        ctx_id: u32,
+        level: c_int,
+        stride: u32,
+        layer_stride: u32,
+        box_: *mut VirglBox,
+        offset: u64,
+        iov: *mut libc::iovec,
+        iovec_cnt: u32,
+    ) -> c_int;
+    fn virgl_renderer_create_fence(client_fence_id: c_int, ctx_id: u32) -> c_int;
 }
 
 #[cfg(target_os = "macos")]
@@ -101,12 +204,41 @@ mod cgl {
     }
 }
 
-unsafe extern "C" fn write_fence(_cookie: *mut c_void, _fence: u32) {}
+struct CookieState {
+    fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
+    pending_fences: std::sync::atomic::AtomicUsize,
+}
 
-#[derive(Debug, thiserror::Error)]
+unsafe extern "C" fn write_fence(cookie: *mut c_void, fence: u32) {
+    if cookie.is_null() {
+        return;
+    }
+    // SAFETY: `cookie` is a `Box<CookieState>` owned by `VirglRenderer` until `cleanup`.
+    let state = unsafe { &*(cookie as *const CookieState) };
+    let _ = state.pending_fences.fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |n| Some(n.saturating_sub(1)),
+    );
+    (state.fence_cb)(fence);
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Gpu3dError {
     #[error("virgl_renderer_init failed with code {0}")]
     Init(i32),
+    #[error("virglrenderer call failed with code {0}")]
+    Virgl(i32),
+    #[error("invalid context id {0}")]
+    InvalidContext(u32),
+    #[error("invalid resource id {0}")]
+    InvalidResource(u32),
+    #[error("resource limit exceeded")]
+    ResourceLimit,
+    #[error("invalid command buffer")]
+    InvalidCommandBuffer,
+    #[error("render thread disconnected")]
+    Disconnected,
 }
 
 /// Capabilities reported by `virglrenderer` for a capset ID (`1` = VIRGL, `2` = VIRGL2).
@@ -118,14 +250,14 @@ pub struct VirglCaps {
     pub raw: Vec<u8>,
 }
 
-/// Safe RAII handle to an initialized `virglrenderer` instance.
+/// Safe RAII handle to `virglrenderer` (must be used only on the thread that created it).
 pub struct VirglRenderer {
-    cookie: *mut u8,
+    cookie: *mut CookieState,
     callbacks: *mut VirglRendererCallbacks,
 }
 
 impl VirglRenderer {
-    pub fn init() -> Result<Self, Gpu3dError> {
+    pub fn init_with_fence(fence_cb: Arc<dyn Fn(u32) + Send + Sync>) -> Result<Self, Gpu3dError> {
         #[cfg(target_os = "macos")]
         let cb = VirglRendererCallbacks {
             version: 1,
@@ -143,7 +275,10 @@ impl VirglRenderer {
             make_current: None,
         };
 
-        let cookie = Box::into_raw(Box::new(0u8));
+        let cookie = Box::into_raw(Box::new(CookieState {
+            fence_cb,
+            pending_fences: std::sync::atomic::AtomicUsize::new(0),
+        }));
         let callbacks = Box::into_raw(Box::new(cb));
         // SAFETY: `cookie` and `callbacks` remain valid on the heap until `Drop` after `cleanup`.
         let rc = unsafe { virgl_renderer_init(cookie.cast(), 0, callbacks) };
@@ -156,6 +291,10 @@ impl VirglRenderer {
             return Err(Gpu3dError::Init(rc));
         }
         Ok(Self { cookie, callbacks })
+    }
+
+    pub fn init() -> Result<Self, Gpu3dError> {
+        Self::init_with_fence(Arc::new(|_| {}))
     }
 
     pub fn caps(&self, capset_id: u32) -> VirglCaps {
@@ -175,11 +314,21 @@ impl VirglRenderer {
             raw,
         }
     }
+
+    fn has_pending_fences(&self) -> bool {
+        // SAFETY: `self.cookie` is valid until `Drop`.
+        unsafe {
+            (*self.cookie)
+                .pending_fences
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+        }
+    }
 }
 
 impl Drop for VirglRenderer {
     fn drop(&mut self) {
-        // SAFETY: `virgl_renderer_init` succeeded; `callbacks` is freed only after `cleanup`.
+        // SAFETY: `virgl_renderer_init` succeeded; `callbacks` and `cookie` are freed after `cleanup`.
         unsafe {
             virgl_renderer_cleanup(self.cookie.cast());
             drop(Box::from_raw(self.cookie));
@@ -188,20 +337,606 @@ impl Drop for VirglRenderer {
     }
 }
 
+struct ResourceState {
+    bytes: u64,
+    format: u32,
+    width: u32,
+    height: u32,
+    iovecs: Option<Box<[libc::iovec]>>,
+}
+
+struct RenderState {
+    renderer: VirglRenderer,
+    contexts: HashSet<u32>,
+    resources: HashMap<u32, ResourceState>,
+    total_resource_bytes: u64,
+}
+
+impl RenderState {
+    fn new(renderer: VirglRenderer) -> Self {
+        Self {
+            renderer,
+            contexts: HashSet::new(),
+            resources: HashMap::new(),
+            total_resource_bytes: 0,
+        }
+    }
+
+    fn ctx_create(&mut self, ctx_id: u32, name: &[u8]) -> Result<(), Gpu3dError> {
+        if ctx_id == 0 || self.contexts.contains(&ctx_id) || self.contexts.len() >= MAX_CONTEXTS {
+            return Err(Gpu3dError::InvalidContext(ctx_id));
+        }
+        let nlen = name.len().min(64) as u32;
+        let ptr = if nlen == 0 {
+            c"amulator".as_ptr()
+        } else {
+            name.as_ptr().cast()
+        };
+        // SAFETY: `ptr` points to valid bytes of at least `nlen` length.
+        let rc = unsafe { virgl_renderer_context_create(ctx_id, nlen, ptr) };
+        if rc != 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        self.contexts.insert(ctx_id);
+        Ok(())
+    }
+
+    fn ctx_destroy(&mut self, ctx_id: u32) -> Result<(), Gpu3dError> {
+        if !self.contexts.remove(&ctx_id) {
+            return Err(Gpu3dError::InvalidContext(ctx_id));
+        }
+        // SAFETY: `ctx_id` was validated in `self.contexts`.
+        unsafe { virgl_renderer_context_destroy(ctx_id) };
+        Ok(())
+    }
+
+    fn ctx_attach(&self, ctx_id: u32, res_id: u32) -> Result<(), Gpu3dError> {
+        if !self.contexts.contains(&ctx_id) {
+            return Err(Gpu3dError::InvalidContext(ctx_id));
+        }
+        if !self.resources.contains_key(&res_id) {
+            return Err(Gpu3dError::InvalidResource(res_id));
+        }
+        // SAFETY: both `ctx_id` and `res_id` exist in `RenderState`.
+        unsafe { virgl_renderer_ctx_attach_resource(ctx_id as c_int, res_id as c_int) };
+        Ok(())
+    }
+
+    fn ctx_detach(&self, ctx_id: u32, res_id: u32) -> Result<(), Gpu3dError> {
+        if !self.contexts.contains(&ctx_id) {
+            return Err(Gpu3dError::InvalidContext(ctx_id));
+        }
+        if !self.resources.contains_key(&res_id) {
+            return Err(Gpu3dError::InvalidResource(res_id));
+        }
+        // SAFETY: both `ctx_id` and `res_id` exist in `RenderState`.
+        unsafe { virgl_renderer_ctx_detach_resource(ctx_id as c_int, res_id as c_int) };
+        Ok(())
+    }
+
+    fn resource_create(&mut self, mut args: ResourceCreateArgs) -> Result<(), Gpu3dError> {
+        if args.handle == 0 || self.resources.contains_key(&args.handle) {
+            return Err(Gpu3dError::InvalidResource(args.handle));
+        }
+        if self.resources.len() >= MAX_RESOURCES
+            || args.width == 0
+            || args.height == 0
+            || args.width > MAX_DIM
+            || args.height > MAX_DIM
+            || args.depth > 2048
+            || args.array_size > 2048
+        {
+            return Err(Gpu3dError::ResourceLimit);
+        }
+        let est_bytes = u64::from(args.width)
+            .saturating_mul(u64::from(args.height))
+            .saturating_mul(u64::from(args.depth.max(1)))
+            .saturating_mul(u64::from(args.array_size.max(1)))
+            .saturating_mul(4);
+        if self.total_resource_bytes.saturating_add(est_bytes) > MAX_RESOURCE_BYTES {
+            return Err(Gpu3dError::ResourceLimit);
+        }
+        // SAFETY: `args` is a valid stack `ResourceCreateArgs`.
+        let rc = unsafe { virgl_renderer_resource_create(&raw mut args, std::ptr::null_mut(), 0) };
+        if rc != 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        self.total_resource_bytes += est_bytes;
+        self.resources.insert(
+            args.handle,
+            ResourceState {
+                bytes: est_bytes,
+                format: args.format,
+                width: args.width,
+                height: args.height,
+                iovecs: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn resource_unref(&mut self, res_id: u32) -> Result<(), Gpu3dError> {
+        let Some(res) = self.resources.remove(&res_id) else {
+            return Err(Gpu3dError::InvalidResource(res_id));
+        };
+        self.total_resource_bytes = self.total_resource_bytes.saturating_sub(res.bytes);
+        // SAFETY: `res_id` existed in `self.resources`; `res.iovecs` stays alive until after unref.
+        unsafe { virgl_renderer_resource_unref(res_id) };
+        Ok(())
+    }
+
+    fn attach_iov(&mut self, res_id: u32, iovs: Vec<libc::iovec>) -> Result<(), Gpu3dError> {
+        let Some(res) = self.resources.get_mut(&res_id) else {
+            return Err(Gpu3dError::InvalidResource(res_id));
+        };
+        let mut boxed = iovs.into_boxed_slice();
+        // SAFETY: `boxed` stays pinned inside `res.iovecs` until detach/unref.
+        let rc = unsafe {
+            virgl_renderer_resource_attach_iov(
+                res_id as c_int,
+                boxed.as_mut_ptr(),
+                boxed.len() as c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        res.iovecs = Some(boxed);
+        Ok(())
+    }
+
+    fn detach_iov(&mut self, res_id: u32) -> Result<(), Gpu3dError> {
+        let Some(res) = self.resources.get_mut(&res_id) else {
+            return Err(Gpu3dError::InvalidResource(res_id));
+        };
+        let mut ptr = std::ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: `res_id` is valid; detaches any previously attached iovecs.
+        unsafe {
+            virgl_renderer_resource_detach_iov(res_id as c_int, &raw mut ptr, &raw mut count);
+        }
+        res.iovecs = None;
+        Ok(())
+    }
+
+    fn transfer_write(&self, mut args: Transfer3dArgs) -> Result<(), Gpu3dError> {
+        if !self.resources.contains_key(&args.res_id) {
+            return Err(Gpu3dError::InvalidResource(args.res_id));
+        }
+        // SAFETY: `res_id` is valid and `args.box_` is a stack struct.
+        let rc = unsafe {
+            virgl_renderer_transfer_write_iov(
+                args.res_id,
+                args.ctx_id,
+                args.level as c_int,
+                args.stride,
+                args.layer_stride,
+                &raw mut args.box_,
+                args.offset,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        Ok(())
+    }
+
+    fn transfer_read(&self, mut args: Transfer3dArgs) -> Result<(), Gpu3dError> {
+        if !self.resources.contains_key(&args.res_id) {
+            return Err(Gpu3dError::InvalidResource(args.res_id));
+        }
+        // SAFETY: `res_id` is valid and `args.box_` is a stack struct.
+        let rc = unsafe {
+            virgl_renderer_transfer_read_iov(
+                args.res_id,
+                args.ctx_id,
+                args.level,
+                args.stride,
+                args.layer_stride,
+                &raw mut args.box_,
+                args.offset,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        Ok(())
+    }
+
+    fn submit_3d(&self, ctx_id: u32, bytes: &[u8]) -> Result<(), Gpu3dError> {
+        if !self.contexts.contains(&ctx_id) {
+            return Err(Gpu3dError::InvalidContext(ctx_id));
+        }
+        if bytes.is_empty() || bytes.len() > MAX_SUBMIT_BYTES || !bytes.len().is_multiple_of(4) {
+            return Err(Gpu3dError::InvalidCommandBuffer);
+        }
+        // Copy into `Vec<u32>` so buffer is guaranteed 4-byte aligned.
+        let mut dwords: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // SAFETY: `dwords` is 4-byte aligned and `ctx_id` exists in `self.contexts`.
+        let rc = unsafe {
+            virgl_renderer_submit_cmd(
+                dwords.as_mut_ptr().cast(),
+                ctx_id as c_int,
+                dwords.len() as c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        Ok(())
+    }
+
+    fn create_fence(&self, fence_id: u32, ctx_id: u32) -> Result<(), Gpu3dError> {
+        // SAFETY: `self.renderer.cookie` is valid on the render thread.
+        unsafe {
+            (*self.renderer.cookie)
+                .pending_fences
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        // SAFETY: `virgl_renderer_init` succeeded; `fence_id` is passed as `client_fence_id`.
+        let rc = unsafe { virgl_renderer_create_fence(fence_id as c_int, ctx_id) };
+        if rc != 0 {
+            unsafe {
+                let _ = (*self.renderer.cookie).pending_fences.fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |n| Some(n.saturating_sub(1)),
+                );
+            }
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        // SAFETY: poll immediately in case fence already completed synchronously.
+        unsafe { virgl_renderer_poll() };
+        Ok(())
+    }
+
+    /// Slow-path scanout readback to CPU `0x00RRGGBB` buffer for `softbuffer` display.
+    fn readback_scanout_xrgb(
+        &self,
+        res_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, Vec<u32>), Gpu3dError> {
+        let Some(res) = self.resources.get(&res_id) else {
+            return Err(Gpu3dError::InvalidResource(res_id));
+        };
+        let w = width.min(res.width).max(1);
+        let h = height.min(res.height).max(1);
+        let byte_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(Gpu3dError::ResourceLimit)?;
+        let mut buf = vec![0u8; byte_len];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: byte_len,
+        };
+        let mut bx = VirglBox {
+            x: 0,
+            y: 0,
+            z: 0,
+            w,
+            h,
+            d: 1,
+        };
+        // SAFETY: `iov` points to `buf` of `byte_len` bytes and `res_id` exists.
+        let rc = unsafe {
+            virgl_renderer_transfer_read_iov(
+                res_id,
+                0,
+                0,
+                w * 4,
+                0,
+                &raw mut bx,
+                0,
+                &raw mut iov,
+                1,
+            )
+        };
+        if rc != 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        let is_bgra = res.format <= 4;
+        let pixels = buf
+            .chunks_exact(4)
+            .map(|px| {
+                if is_bgra {
+                    (u32::from(px[2]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[0])
+                } else {
+                    (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2])
+                }
+            })
+            .collect();
+        Ok((w, h, pixels))
+    }
+}
+
+type ScanoutReply = mpsc::SyncSender<Result<(u32, u32, Vec<u32>), Gpu3dError>>;
+
+enum RenderMsg {
+    Caps(u32, mpsc::SyncSender<VirglCaps>),
+    CtxCreate(u32, Vec<u8>, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    CtxDestroy(u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    CtxAttach(u32, u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    CtxDetach(u32, u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    ResourceCreate(ResourceCreateArgs, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    ResourceUnref(u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    AttachIov(u32, SendIovecs, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    DetachIov(u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    TransferWrite(Transfer3dArgs, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    TransferRead(Transfer3dArgs, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    Submit3d(u32, Vec<u8>, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    CreateFence(u32, u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
+    ReadbackScanout(u32, u32, u32, ScanoutReply),
+    Poll,
+    Shutdown,
+}
+
+/// Owns the dedicated CGL/virglrenderer OS thread and forwards all 3D operations over a channel.
+pub struct VirglService {
+    tx: mpsc::Sender<RenderMsg>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl VirglService {
+    pub fn start(fence_cb: Arc<dyn Fn(u32) + Send + Sync>) -> Result<Self, Gpu3dError> {
+        let (tx, rx) = mpsc::channel::<RenderMsg>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), Gpu3dError>>(1);
+        let thread = thread::Builder::new()
+            .name("amulator-virgl".to_string())
+            .spawn(move || {
+                let renderer = match VirglRenderer::init_with_fence(fence_cb) {
+                    Ok(r) => {
+                        let _ = init_tx.send(Ok(()));
+                        r
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let mut state = RenderState::new(renderer);
+                loop {
+                    let msg = if state.renderer.has_pending_fences() {
+                        match rx.recv_timeout(Duration::from_millis(4)) {
+                            Ok(m) => m,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // SAFETY: on dedicated render thread.
+                                unsafe { virgl_renderer_poll() };
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        }
+                    };
+                    match msg {
+                        RenderMsg::Caps(set, reply) => {
+                            let _ = reply.send(state.renderer.caps(set));
+                        }
+                        RenderMsg::CtxCreate(id, name, reply) => {
+                            let _ = reply.send(state.ctx_create(id, &name));
+                        }
+                        RenderMsg::CtxDestroy(id, reply) => {
+                            let _ = reply.send(state.ctx_destroy(id));
+                        }
+                        RenderMsg::CtxAttach(ctx, res, reply) => {
+                            let _ = reply.send(state.ctx_attach(ctx, res));
+                        }
+                        RenderMsg::CtxDetach(ctx, res, reply) => {
+                            let _ = reply.send(state.ctx_detach(ctx, res));
+                        }
+                        RenderMsg::ResourceCreate(args, reply) => {
+                            let _ = reply.send(state.resource_create(args));
+                        }
+                        RenderMsg::ResourceUnref(id, reply) => {
+                            let _ = reply.send(state.resource_unref(id));
+                        }
+                        RenderMsg::AttachIov(id, iovs, reply) => {
+                            let _ = reply.send(state.attach_iov(id, iovs.0));
+                        }
+                        RenderMsg::DetachIov(id, reply) => {
+                            let _ = reply.send(state.detach_iov(id));
+                        }
+                        RenderMsg::TransferWrite(args, reply) => {
+                            let _ = reply.send(state.transfer_write(args));
+                        }
+                        RenderMsg::TransferRead(args, reply) => {
+                            let _ = reply.send(state.transfer_read(args));
+                        }
+                        RenderMsg::Submit3d(ctx, bytes, reply) => {
+                            let _ = reply.send(state.submit_3d(ctx, &bytes));
+                        }
+                        RenderMsg::CreateFence(fence_id, ctx_id, reply) => {
+                            let _ = reply.send(state.create_fence(fence_id, ctx_id));
+                        }
+                        RenderMsg::ReadbackScanout(res_id, w, h, reply) => {
+                            let _ = reply.send(state.readback_scanout_xrgb(res_id, w, h));
+                        }
+                        RenderMsg::Poll => {
+                            // SAFETY: on dedicated render thread.
+                            unsafe { virgl_renderer_poll() };
+                        }
+                        RenderMsg::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(|_| Gpu3dError::Init(-1))?;
+
+        init_rx.recv().map_err(|_| Gpu3dError::Disconnected)??;
+        Ok(Self {
+            tx,
+            thread: Some(thread),
+        })
+    }
+
+    fn call<T>(&self, f: impl FnOnce(mpsc::SyncSender<T>) -> RenderMsg) -> Result<T, Gpu3dError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(f(reply_tx))
+            .map_err(|_| Gpu3dError::Disconnected)?;
+        reply_rx.recv().map_err(|_| Gpu3dError::Disconnected)
+    }
+
+    pub fn caps(&self, capset_id: u32) -> Result<VirglCaps, Gpu3dError> {
+        self.call(|r| RenderMsg::Caps(capset_id, r))
+    }
+
+    pub fn ctx_create(&self, ctx_id: u32, name: &[u8]) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::CtxCreate(ctx_id, name.to_vec(), r))?
+    }
+
+    pub fn ctx_destroy(&self, ctx_id: u32) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::CtxDestroy(ctx_id, r))?
+    }
+
+    pub fn ctx_attach_resource(&self, ctx_id: u32, res_id: u32) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::CtxAttach(ctx_id, res_id, r))?
+    }
+
+    pub fn ctx_detach_resource(&self, ctx_id: u32, res_id: u32) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::CtxDetach(ctx_id, res_id, r))?
+    }
+
+    pub fn resource_create(&self, args: ResourceCreateArgs) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::ResourceCreate(args, r))?
+    }
+
+    pub fn resource_unref(&self, res_id: u32) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::ResourceUnref(res_id, r))?
+    }
+
+    pub fn attach_iov(&self, res_id: u32, iovs: SendIovecs) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::AttachIov(res_id, iovs, r))?
+    }
+
+    pub fn detach_iov(&self, res_id: u32) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::DetachIov(res_id, r))?
+    }
+
+    pub fn transfer_to_host_3d(&self, args: Transfer3dArgs) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::TransferWrite(args, r))?
+    }
+
+    pub fn transfer_from_host_3d(&self, args: Transfer3dArgs) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::TransferRead(args, r))?
+    }
+
+    pub fn submit_3d(&self, ctx_id: u32, cmd_bytes: Vec<u8>) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::Submit3d(ctx_id, cmd_bytes, r))?
+    }
+
+    pub fn create_fence(&self, fence_id: u32, ctx_id: u32) -> Result<(), Gpu3dError> {
+        self.call(|r| RenderMsg::CreateFence(fence_id, ctx_id, r))?
+    }
+
+    pub fn poll(&self) {
+        let _ = self.tx.send(RenderMsg::Poll);
+    }
+
+    pub fn readback_scanout_xrgb(
+        &self,
+        res_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, Vec<u32>), Gpu3dError> {
+        self.call(|r| RenderMsg::ReadbackScanout(res_id, width, height, r))?
+    }
+}
+
+impl Drop for VirglService {
+    fn drop(&mut self) {
+        let _ = self.tx.send(RenderMsg::Shutdown);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    static VIRGL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn virgl_renderer_initializes_and_reports_caps() {
+        let _guard = VIRGL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let renderer = VirglRenderer::init().expect("virgl_renderer_init");
         let caps1 = renderer.caps(1);
         let caps2 = renderer.caps(2);
-        eprintln!(
-            "virgl capset 1: max_ver={}, max_size={}; capset 2: max_ver={}, max_size={}",
-            caps1.max_ver, caps1.max_size, caps2.max_ver, caps2.max_size
-        );
         assert!(caps1.max_size > 0);
         assert!(caps2.max_size > 0);
+    }
+
+    #[test]
+    fn virgl_service_rejects_bad_guest_inputs_and_double_destroy() {
+        let _guard = VIRGL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let svc = VirglService::start(Arc::new(|_| {})).expect("start VirglService");
+        assert!(svc.caps(1).unwrap().max_size > 0);
+
+        // Missing context
+        assert_eq!(
+            svc.submit_3d(99, vec![0; 16]),
+            Err(Gpu3dError::InvalidContext(99))
+        );
+        assert_eq!(svc.ctx_destroy(99), Err(Gpu3dError::InvalidContext(99)));
+
+        // Create context, then double-destroy
+        svc.ctx_create(1, b"test-ctx").unwrap();
+        assert_eq!(
+            svc.ctx_create(1, b"dup"),
+            Err(Gpu3dError::InvalidContext(1))
+        );
+
+        // Bad submit_3d sizes (empty, unaligned, oversized)
+        assert_eq!(
+            svc.submit_3d(1, vec![]),
+            Err(Gpu3dError::InvalidCommandBuffer)
+        );
+        assert_eq!(
+            svc.submit_3d(1, vec![0; 5]),
+            Err(Gpu3dError::InvalidCommandBuffer)
+        );
+        assert_eq!(
+            svc.submit_3d(1, vec![0; MAX_SUBMIT_BYTES + 4]),
+            Err(Gpu3dError::InvalidCommandBuffer)
+        );
+
+        // Huge resource dimensions
+        let huge = ResourceCreateArgs {
+            handle: 1,
+            target: 2, // PIPE_TEXTURE_2D
+            format: 1,
+            bind: 0x0a, // RENDER_TARGET | SAMPLER_VIEW
+            width: MAX_DIM + 1,
+            height: 64,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            nr_samples: 0,
+            flags: 0,
+        };
+        assert_eq!(svc.resource_create(huge), Err(Gpu3dError::ResourceLimit));
+
+        // Bad resource id & double destroy
+        assert_eq!(svc.resource_unref(42), Err(Gpu3dError::InvalidResource(42)));
+        let valid = ResourceCreateArgs { width: 64, ..huge };
+        svc.resource_create(valid).unwrap();
+        svc.resource_unref(1).unwrap();
+        assert_eq!(svc.resource_unref(1), Err(Gpu3dError::InvalidResource(1)));
+
+        svc.ctx_destroy(1).unwrap();
+        assert_eq!(svc.ctx_destroy(1), Err(Gpu3dError::InvalidContext(1)));
     }
 }
