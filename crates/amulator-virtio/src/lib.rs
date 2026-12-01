@@ -1,8 +1,10 @@
+pub mod blk;
 pub mod device;
 pub mod mmio;
 pub mod queue;
 pub mod rng;
 
+pub use blk::VirtioBlk;
 pub use device::VirtioDevice;
 pub use mmio::{VirtioMmio, VirtioTransport};
 pub use queue::{AvailChain, ChainDesc, QueueError, VirtQueue};
