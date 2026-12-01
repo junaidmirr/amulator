@@ -598,3 +598,64 @@ fn hvf_smp_two_vcpus_stress() {
     };
     assert!(text.contains("NPROC=2"), "expected NPROC=2 in:\n{text}");
 }
+
+#[test]
+fn hvf_alpine_ext4_exec_and_acpi_poweroff() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-ext4");
+    let disk_src = alpine_dir.join("disk.img");
+    if !kernel_path.exists() || !initrd_path.exists() || !disk_src.exists() {
+        eprintln!("SKIP: run scripts/fetch-test-kernel.sh and scripts/make-test-disk.sh first");
+        return;
+    }
+
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let tmp_disk = std::env::temp_dir().join(format!("amulator_ext4_{}.img", std::process::id()));
+    std::fs::copy(&disk_src, &tmp_disk).unwrap();
+
+    let poweroff_start = std::cell::Cell::new(None);
+    let res = boot_disk_with_opts(
+        kernel,
+        initrd,
+        tmp_disk.clone(),
+        TransportKind::Mmio,
+        1,
+        Vec::new(),
+        "\nls /; mount | grep vda; echo EXEC_DONE\n",
+        "EXEC_DONE",
+        25,
+        || {
+            poweroff_start.set(Some(std::time::Instant::now()));
+        },
+    );
+    let _ = std::fs::remove_file(&tmp_disk);
+    let Some(text) = res else {
+        return;
+    };
+    if let Some(t0) = poweroff_start.get() {
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "poweroff -f took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+    assert!(text.contains("bin"), "expected 'bin' in ls /:\n{text}");
+    assert!(text.contains("etc"), "expected 'etc' in ls /:\n{text}");
+    assert!(
+        text.contains("/dev/vda on / type ext4"),
+        "expected /dev/vda ext4 mount in:\n{text}"
+    );
+    assert!(
+        text.contains("ACPI: PM: Preparing to enter system sleep state S5"),
+        "expected ACPI S5 poweroff in:\n{text}"
+    );
+}
