@@ -24,7 +24,7 @@ impl Write for SharedBuf {
 
 #[test]
 fn hvf_runs_hello_guest_real_and_long_mode() {
-    let _guard = VM_LOCK.lock().unwrap();
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hv = HvfHypervisor::new();
     if !hv.is_supported() {
         eprintln!("SKIP: Hypervisor.framework not supported on this host (kern.hv_support != 1)");
@@ -112,7 +112,7 @@ fn build_synthetic_bzimage() -> Vec<u8> {
 
 #[test]
 fn hvf_boots_bzimage_and_prints_ok() {
-    let _guard = VM_LOCK.lock().unwrap();
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hv = HvfHypervisor::new();
     if !hv.is_supported() {
         eprintln!("SKIP: Hypervisor.framework not supported");
@@ -160,7 +160,7 @@ fn hvf_boots_bzimage_and_prints_ok() {
 
 #[test]
 fn hvf_boots_alpine_linux_to_init() {
-    let _guard = VM_LOCK.lock().unwrap();
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hv = HvfHypervisor::new();
     if !hv.is_supported() {
         eprintln!("SKIP: Hypervisor.framework not supported");
@@ -779,13 +779,17 @@ fn hvf_android_x86_boots_to_adb_boot_completed() {
     }
 
     let boot_elapsed = start.elapsed();
-    let frames_at_boot = sink.frame_count();
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let frames_after_3s = sink.frame_count();
-    let fps = (frames_after_3s.saturating_sub(frames_at_boot)) as f64 / 3.0;
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    let frames_at_idle = sink.frame_count();
+    let cpu_before = process_cpu_secs();
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    let cpu_delta = process_cpu_secs() - cpu_before;
+    let frames_after = sink.frame_count();
+    let fps = (frames_after.saturating_sub(frames_at_idle)) as f64 / 20.0;
     let (w, h) = sink.last_size();
     eprintln!(
-        "Android boot_completed={booted} in {boot_elapsed:.2?}, display={w}x{h}, frames={frames_after_3s}, fps={fps:.1}"
+        "Android boot_completed={booted} in {boot_elapsed:.2?}, idle_20s_cpu={cpu_delta:.2}s ({:.1}% of 1 core), display={w}x{h}, frames={frames_after}, fps={fps:.1}",
+        (cpu_delta / 20.0) * 100.0
     );
 
     let _ = tx.send(b"\npoweroff -f\n".to_vec());
@@ -814,5 +818,21 @@ fn hvf_android_x86_boots_to_adb_boot_completed() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    assert!(frames_after_3s > 0, "expected virtio-gpu frames > 0");
+    assert!(frames_after > 0, "expected virtio-gpu frames > 0");
+    assert!(
+        cpu_delta < 4.0,
+        "idle CPU time grew by {cpu_delta:.2}s in 20s (>= 20% of one core)"
+    );
+}
+
+fn process_cpu_secs() -> f64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `usage` is a valid out-pointer for `getrusage(RUSAGE_SELF, ...)`.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(rc, 0, "getrusage failed");
+    // SAFETY: `getrusage` succeeded and initialized `usage`.
+    let u = unsafe { usage.assume_init() };
+    let user = u.ru_utime.tv_sec as f64 + f64::from(u.ru_utime.tv_usec) / 1_000_000.0;
+    let sys = u.ru_stime.tv_sec as f64 + f64::from(u.ru_stime.tv_usec) / 1_000_000.0;
+    user + sys
 }
