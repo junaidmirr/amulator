@@ -1,0 +1,386 @@
+mod ffi;
+
+use std::ffi::CStr;
+
+use tracing::warn;
+
+use crate::error::Result;
+use crate::traits::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
+
+/// macOS Intel Hypervisor.framework backend.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HvfHypervisor;
+
+impl HvfHypervisor {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Hypervisor for HvfHypervisor {
+    type Vm = HvfVm;
+
+    fn is_supported(&self) -> bool {
+        let mut val: i32 = 0;
+        let mut size = std::mem::size_of::<i32>();
+        let name = c"kern.hv_support";
+        // SAFETY: `name` is a static NUL-terminated C string, `val` and `size` are valid pointers.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut val as *mut i32).cast::<libc::c_void>(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        rc == 0 && val == 1
+    }
+
+    fn create_vm(&self) -> Result<Self::Vm> {
+        ffi::vm_create(ffi::HV_VM_DEFAULT)?;
+        Ok(HvfVm { _private: () })
+    }
+}
+
+/// An HVF virtual machine. Only one active VM per process is supported by HVF.
+pub struct HvfVm {
+    _private: (),
+}
+
+impl Vm for HvfVm {
+    type Vcpu = HvfVcpu;
+
+    unsafe fn map_memory(
+        &mut self,
+        host_addr: *const u8,
+        guest_addr: u64,
+        size: usize,
+        perm: MemPerm,
+    ) -> Result<()> {
+        let mut flags = 0u64;
+        if perm.contains(MemPerm::READ) {
+            flags |= ffi::HV_MEMORY_READ;
+        }
+        if perm.contains(MemPerm::WRITE) {
+            flags |= ffi::HV_MEMORY_WRITE;
+        }
+        if perm.contains(MemPerm::EXEC) {
+            flags |= ffi::HV_MEMORY_EXEC;
+        }
+        // SAFETY: Caller upholds the `Vm::map_memory` invariants for `host_addr` and `size`.
+        unsafe { ffi::vm_map(host_addr, guest_addr, size, flags) }
+    }
+
+    fn unmap_memory(&mut self, guest_addr: u64, size: usize) -> Result<()> {
+        ffi::vm_unmap(guest_addr, size)
+    }
+
+    fn create_vcpu(&mut self) -> Result<Self::Vcpu> {
+        let id = ffi::vcpu_create(ffi::HV_VCPU_DEFAULT)?;
+        let mut vcpu = HvfVcpu { id };
+        vcpu.init_vmcs()?;
+        Ok(vcpu)
+    }
+}
+
+impl Drop for HvfVm {
+    fn drop(&mut self) {
+        if let Err(e) = ffi::vm_destroy() {
+            warn!("hv_vm_destroy failed: {e}");
+        }
+    }
+}
+
+/// An HVF virtual CPU bound to the thread that created it.
+pub struct HvfVcpu {
+    id: ffi::HvVcpuId,
+}
+
+impl HvfVcpu {
+    fn init_vmcs(&mut self) -> Result<()> {
+        let cap_pin = ffi::vmx_read_capability(ffi::HV_VMX_CAP_PINBASED)?;
+        let cap_proc = ffi::vmx_read_capability(ffi::HV_VMX_CAP_PROCBASED)?;
+        let cap_proc2 = ffi::vmx_read_capability(ffi::HV_VMX_CAP_PROCBASED2)?;
+        let cap_entry = ffi::vmx_read_capability(ffi::HV_VMX_CAP_ENTRY)?;
+        let cap_exit = ffi::vmx_read_capability(ffi::HV_VMX_CAP_EXIT)?;
+
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_PIN_BASED, cap2ctrl(cap_pin, 0))?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_CPU_BASED,
+            cap2ctrl(cap_proc, ffi::CPU_BASED_HLT | ffi::CPU_BASED_SECONDARY_CTLS),
+        )?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_CPU_BASED2,
+            cap2ctrl(cap_proc2, ffi::CPU_BASED2_UNRESTRICTED),
+        )?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS, cap2ctrl(cap_entry, 0))?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_VMEXIT_CONTROLS, cap2ctrl(cap_exit, 0))?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_EXC_BITMAP, 0)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_MASK, 0)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR0_SHADOW, 0)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR4_MASK, 0)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_CR4_SHADOW, 0)?;
+        Ok(())
+    }
+}
+
+impl Vcpu for HvfVcpu {
+    fn run(&mut self) -> Result<VmExit> {
+        ffi::vcpu_run(self.id)?;
+        let reason = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_REASON)? & 0xffff;
+        let qualification = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_QUALIFIC)?;
+        let insn_len = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_VMEXIT_INSTR_LEN)?;
+
+        match reason {
+            ffi::VMX_REASON_HLT => Ok(VmExit::Hlt { insn_len }),
+            ffi::VMX_REASON_IO => {
+                let size = ((qualification & 0x7) as u8) + 1;
+                let is_in = (qualification & (1 << 3)) != 0;
+                let port = ((qualification >> 16) & 0xffff) as u16;
+                if is_in {
+                    Ok(VmExit::IoIn {
+                        port,
+                        size,
+                        insn_len,
+                    })
+                } else {
+                    let rax = ffi::vcpu_read_register(self.id, ffi::HV_X86_RAX)?;
+                    Ok(VmExit::IoOut {
+                        port,
+                        size,
+                        data: rax as u32,
+                        insn_len,
+                    })
+                }
+            }
+            _ => Ok(VmExit::Unknown {
+                reason,
+                qualification,
+            }),
+        }
+    }
+
+    fn read_reg(&self, reg: Reg) -> Result<u64> {
+        ffi::vcpu_read_register(self.id, map_reg(reg))
+    }
+
+    fn write_reg(&mut self, reg: Reg, val: u64) -> Result<()> {
+        ffi::vcpu_write_register(self.id, map_reg(reg), val)
+    }
+
+    fn set_segment(&mut self, seg: Segment, val: SegmentReg) -> Result<()> {
+        let (sel_reg, base_field, limit_field, ar_field) = match seg {
+            Segment::Cs => (
+                ffi::HV_X86_CS,
+                ffi::VMCS_GUEST_CS_BASE,
+                ffi::VMCS_GUEST_CS_LIMIT,
+                ffi::VMCS_GUEST_CS_AR,
+            ),
+            Segment::Ss => (
+                ffi::HV_X86_SS,
+                ffi::VMCS_GUEST_SS_BASE,
+                ffi::VMCS_GUEST_SS_LIMIT,
+                ffi::VMCS_GUEST_SS_AR,
+            ),
+            Segment::Ds => (
+                ffi::HV_X86_DS,
+                ffi::VMCS_GUEST_DS_BASE,
+                ffi::VMCS_GUEST_DS_LIMIT,
+                ffi::VMCS_GUEST_DS_AR,
+            ),
+            Segment::Es => (
+                ffi::HV_X86_ES,
+                ffi::VMCS_GUEST_ES_BASE,
+                ffi::VMCS_GUEST_ES_LIMIT,
+                ffi::VMCS_GUEST_ES_AR,
+            ),
+            Segment::Fs => (
+                ffi::HV_X86_FS,
+                ffi::VMCS_GUEST_FS_BASE,
+                ffi::VMCS_GUEST_FS_LIMIT,
+                ffi::VMCS_GUEST_FS_AR,
+            ),
+            Segment::Gs => (
+                ffi::HV_X86_GS,
+                ffi::VMCS_GUEST_GS_BASE,
+                ffi::VMCS_GUEST_GS_LIMIT,
+                ffi::VMCS_GUEST_GS_AR,
+            ),
+        };
+        ffi::vcpu_write_register(self.id, sel_reg, u64::from(val.selector))?;
+        ffi::vmx_write_vmcs(self.id, base_field, val.base)?;
+        ffi::vmx_write_vmcs(self.id, limit_field, u64::from(val.limit))?;
+        ffi::vmx_write_vmcs(self.id, ar_field, u64::from(val.access_rights))?;
+        Ok(())
+    }
+
+    fn configure_real_mode(&mut self) -> Result<()> {
+        let cap_entry = ffi::vmx_read_capability(ffi::HV_VMX_CAP_ENTRY)?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS, cap2ctrl(cap_entry, 0))?;
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, 0)?;
+
+        // Real-mode CR0: NE (0x20) + ET (0x10), PE=0, PG=0 (allowed by unrestricted guest)
+        self.write_reg(Reg::Cr0, 0x30)?;
+        self.write_reg(Reg::Cr4, 0x2000)?; // VMXE bit required in VMX non-root on some hosts
+        self.write_reg(Reg::Rflags, 0x2)?;
+
+        let code = SegmentReg {
+            selector: 0,
+            base: 0,
+            limit: 0xffff,
+            access_rights: 0x9b,
+        };
+        let data = SegmentReg {
+            selector: 0,
+            base: 0,
+            limit: 0xffff,
+            access_rights: 0x93,
+        };
+        self.set_segment(Segment::Cs, code)?;
+        for seg in [Segment::Ss, Segment::Ds, Segment::Es, Segment::Fs, Segment::Gs] {
+            self.set_segment(seg, data)?;
+        }
+        Ok(())
+    }
+
+    fn configure_long_mode(&mut self, cr3: u64) -> Result<()> {
+        let cap_entry = ffi::vmx_read_capability(ffi::HV_VMX_CAP_ENTRY)?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+            cap2ctrl(cap_entry, ffi::VMENTRY_GUEST_IA32E),
+        )?;
+        // EFER: LME (bit 8) | LMA (bit 10)
+        ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, (1 << 8) | (1 << 10))?;
+
+        self.write_reg(Reg::Cr3, cr3)?;
+        // CR4: PAE (bit 5) | VMXE (bit 13)
+        self.write_reg(Reg::Cr4, (1 << 5) | (1 << 13))?;
+        // CR0: PE (bit 0) | ET (bit 4) | NE (bit 5) | PG (bit 31)
+        self.write_reg(Reg::Cr0, (1 << 31) | (1 << 5) | (1 << 4) | 1)?;
+        self.write_reg(Reg::Rflags, 0x2)?;
+
+        // 64-bit code segment (L=1, D=0, G=1, P=1, S=1, Type=0xb) -> AR = 0xa09b
+        let code64 = SegmentReg {
+            selector: 0x08,
+            base: 0,
+            limit: 0xffff_ffff,
+            access_rights: 0xa09b,
+        };
+        // 64-bit data segment (G=1, B=1, P=1, S=1, Type=0x3) -> AR = 0xc093
+        let data64 = SegmentReg {
+            selector: 0x10,
+            base: 0,
+            limit: 0xffff_ffff,
+            access_rights: 0xc093,
+        };
+        self.set_segment(Segment::Cs, code64)?;
+        for seg in [Segment::Ss, Segment::Ds, Segment::Es, Segment::Fs, Segment::Gs] {
+            self.set_segment(seg, data64)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HvfVcpu {
+    fn drop(&mut self) {
+        if let Err(e) = ffi::vcpu_destroy(self.id) {
+            warn!("hv_vcpu_destroy({}) failed: {e}", self.id);
+        }
+    }
+}
+
+/// Applies VMX capability allowed-0 / allowed-1 masks to a desired control value.
+const fn cap2ctrl(cap: u64, ctrl: u64) -> u64 {
+    (ctrl | (cap & 0xffff_ffff)) & (cap >> 32)
+}
+
+const fn map_reg(reg: Reg) -> u32 {
+    match reg {
+        Reg::Rip => ffi::HV_X86_RIP,
+        Reg::Rflags => ffi::HV_X86_RFLAGS,
+        Reg::Rax => ffi::HV_X86_RAX,
+        Reg::Rcx => ffi::HV_X86_RCX,
+        Reg::Rdx => ffi::HV_X86_RDX,
+        Reg::Rbx => ffi::HV_X86_RBX,
+        Reg::Rsi => ffi::HV_X86_RSI,
+        Reg::Rdi => ffi::HV_X86_RDI,
+        Reg::Rsp => ffi::HV_X86_RSP,
+        Reg::Rbp => ffi::HV_X86_RBP,
+        Reg::R8 => ffi::HV_X86_R8,
+        Reg::R9 => ffi::HV_X86_R9,
+        Reg::R10 => ffi::HV_X86_R10,
+        Reg::R11 => ffi::HV_X86_R11,
+        Reg::R12 => ffi::HV_X86_R12,
+        Reg::R13 => ffi::HV_X86_R13,
+        Reg::R14 => ffi::HV_X86_R14,
+        Reg::R15 => ffi::HV_X86_R15,
+        Reg::Cr0 => ffi::HV_X86_CR0,
+        Reg::Cr2 => ffi::HV_X86_CR2,
+        Reg::Cr3 => ffi::HV_X86_CR3,
+        Reg::Cr4 => ffi::HV_X86_CR4,
+        Reg::IdtBase => ffi::HV_X86_IDT_BASE,
+        Reg::IdtLimit => ffi::HV_X86_IDT_LIMIT,
+        Reg::GdtBase => ffi::HV_X86_GDT_BASE,
+        Reg::GdtLimit => ffi::HV_X86_GDT_LIMIT,
+    }
+}
+
+/// Helper to query a sysctl string on macOS (used by diagnostics).
+pub fn sysctl_string(name: &CStr) -> Option<String> {
+    let mut size: usize = 0;
+    // SAFETY: `name` is a valid C string and `size` is a valid stack pointer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has `size` bytes allocated and `size` is a valid pointer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    CStr::from_bytes_until_nul(&buf)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap2ctrl_respects_allowed_masks() {
+        // Low 32 bits = must-be-1 (0x01), High 32 bits = allowed-1 (0x0f)
+        let cap = (0x0f_u64 << 32) | 0x01_u64;
+        assert_eq!(cap2ctrl(cap, 0x02), 0x03);
+        assert_eq!(cap2ctrl(cap, 0xff), 0x0f);
+    }
+
+    #[test]
+    fn register_mapping_matches_hvf_ids() {
+        assert_eq!(map_reg(Reg::Rip), ffi::HV_X86_RIP);
+        assert_eq!(map_reg(Reg::Rax), ffi::HV_X86_RAX);
+        assert_eq!(map_reg(Reg::Cr0), ffi::HV_X86_CR0);
+        assert_eq!(map_reg(Reg::Cr3), ffi::HV_X86_CR3);
+    }
+}
