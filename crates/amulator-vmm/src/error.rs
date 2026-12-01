@@ -10,7 +10,9 @@ pub enum VmmError {
     #[error("memory allocation failed: {0}")]
     Alloc(#[from] std::io::Error),
 
-    #[error("guest memory access out of bounds: addr={addr:#x}, len={len}, ram_size={ram_size:#x}")]
+    #[error(
+        "guest memory access out of bounds: addr={addr:#x}, len={len}, ram_size={ram_size:#x}"
+    )]
     OutOfBounds {
         addr: u64,
         len: usize,

@@ -88,11 +88,7 @@ pub enum VmExit {
         insn_len: u64,
     },
     /// Guest executed an `IN` port I/O instruction.
-    IoIn {
-        port: u16,
-        size: u8,
-        insn_len: u64,
-    },
+    IoIn { port: u16, size: u8, insn_len: u64 },
     /// Unhandled or platform-specific exit.
     Unknown { reason: u64, qualification: u64 },
 }

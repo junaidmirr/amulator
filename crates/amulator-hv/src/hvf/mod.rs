@@ -118,7 +118,11 @@ impl HvfVcpu {
         let cur_entry = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS)?;
         let cur_exit = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMEXIT_CONTROLS)?;
 
-        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_PIN_BASED, cap2ctrl(cap_pin, cur_pin))?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_PIN_BASED,
+            cap2ctrl(cap_pin, cur_pin),
+        )?;
         ffi::vmx_write_vmcs(
             self.id,
             ffi::VMCS_CTRL_CPU_BASED,
@@ -290,7 +294,11 @@ impl Vcpu for HvfVcpu {
 
     fn configure_real_mode(&mut self) -> Result<()> {
         let cap_entry = ffi::vmx_read_capability(ffi::HV_VMX_CAP_ENTRY)?;
-        ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS, cap2ctrl(cap_entry, 0))?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+            cap2ctrl(cap_entry, 0),
+        )?;
         ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_IA32_EFER, 0)?;
 
         // Real-mode CR0: NE (0x20) + ET (0x10), PE=0, PG=0 (allowed by unrestricted guest)
@@ -311,13 +319,22 @@ impl Vcpu for HvfVcpu {
             access_rights: 0x93,
         };
         self.set_segment(Segment::Cs, code)?;
-        for seg in [Segment::Ss, Segment::Ds, Segment::Es, Segment::Fs, Segment::Gs] {
+        for seg in [
+            Segment::Ss,
+            Segment::Ds,
+            Segment::Es,
+            Segment::Fs,
+            Segment::Gs,
+        ] {
             self.set_segment(seg, data)?;
         }
         tracing::trace!(
             cr0 = format_args!("{:#x}", self.read_reg(Reg::Cr0)?),
             cr4 = format_args!("{:#x}", self.read_reg(Reg::Cr4)?),
-            proc2 = format_args!("{:#x}", ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_CPU_BASED2)?),
+            proc2 = format_args!(
+                "{:#x}",
+                ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_CPU_BASED2)?
+            ),
             "configure_real_mode done"
         );
         Ok(())
@@ -356,7 +373,13 @@ impl Vcpu for HvfVcpu {
             access_rights: 0xc093,
         };
         self.set_segment(Segment::Cs, code64)?;
-        for seg in [Segment::Ss, Segment::Ds, Segment::Es, Segment::Fs, Segment::Gs] {
+        for seg in [
+            Segment::Ss,
+            Segment::Ds,
+            Segment::Es,
+            Segment::Fs,
+            Segment::Gs,
+        ] {
             self.set_segment(seg, data64)?;
         }
         Ok(())

@@ -8,7 +8,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "amulator", about = "Lightweight Android emulator (Phase 1 HVF bring-up)")]
+#[command(
+    name = "amulator",
+    about = "Lightweight Android emulator (Phase 1 HVF bring-up)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -63,7 +66,11 @@ fn run_doctor() -> Result<()> {
     println!(
         "[{}] kern.hv_support: {}",
         if hv_supported { "PASS" } else { "FAIL" },
-        if hv_supported { "1 (supported)" } else { "0 or unavailable" }
+        if hv_supported {
+            "1 (supported)"
+        } else {
+            "0 or unavailable"
+        }
     );
     println!(
         "[{}] entitlement   : com.apple.security.hypervisor {}",

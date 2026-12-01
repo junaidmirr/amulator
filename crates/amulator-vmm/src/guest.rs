@@ -17,7 +17,7 @@ pub fn build_real_mode_hello() -> Vec<u8> {
     let [lo, hi] = msg_addr.to_le_bytes();
     let mut code = vec![
         0xba, 0xf8, 0x03, // mov dx, 0x3f8
-        0xbe, lo, hi, // mov si, msg_addr
+        0xbe, lo, hi,   // mov si, msg_addr
         0xac, // lodsb
         0x84, 0xc0, // test al, al
         0x74, 0x03, // jz +3 (hlt)
@@ -35,7 +35,7 @@ pub fn build_long_mode_hello() -> Vec<u8> {
     let [b0, b1, b2, b3] = msg_addr.to_le_bytes();
     let mut code = vec![
         0x66, 0xba, 0xf8, 0x03, // mov dx, 0x3f8
-        0xbe, b0, b1, b2, b3, // mov esi, msg_addr
+        0xbe, b0, b1, b2, b3,   // mov esi, msg_addr
         0xac, // lodsb
         0x84, 0xc0, // test al, al
         0x74, 0x03, // jz +3 (hlt)

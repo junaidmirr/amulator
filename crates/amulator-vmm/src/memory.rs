@@ -63,7 +63,11 @@ impl GuestMemory {
         let offset = self.checked_offset(guest_addr, buf.len())?;
         // SAFETY: `checked_offset` verified `offset + buf.len() <= self.size` within the mmap region.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(offset), buf.as_mut_ptr(), buf.len());
+            std::ptr::copy_nonoverlapping(
+                self.ptr.as_ptr().add(offset),
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
         }
         Ok(())
     }
