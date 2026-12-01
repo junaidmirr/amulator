@@ -13,6 +13,15 @@ pub const MAX_SUBMIT_BYTES: usize = 1024 * 1024;
 pub const MAX_DIM: u32 = 16_384;
 
 #[repr(C)]
+struct VirglGlCtxParam {
+    version: c_int,
+    shared: bool,
+    major_ver: c_int,
+    minor_ver: c_int,
+    compat_ctx: c_int,
+}
+
+#[repr(C)]
 struct VirglRendererCallbacks {
     version: c_int,
     write_fence: Option<unsafe extern "C" fn(*mut c_void, u32)>,
@@ -135,6 +144,7 @@ mod cgl {
 
     const KCGLPFA_OPENGL_PROFILE: u32 = 99;
     const KCGLOGLP_VERSION_3_2_CORE: u32 = 0x3200;
+    const KCGLOGLP_VERSION_4_1_CORE: u32 = 0x4100;
     const KCGLPFA_ACCELERATED: u32 = 73;
 
     #[link(name = "OpenGL", kind = "framework")]
@@ -155,16 +165,23 @@ mod cgl {
     }
 
     pub unsafe extern "C" fn create_gl_context(
-        _cookie: *mut c_void,
+        cookie: *mut c_void,
         _scanout_idx: c_int,
-        _param: *mut c_void,
+        param: *mut c_void,
     ) -> *mut c_void {
-        let attribs = [
-            KCGLPFA_OPENGL_PROFILE,
-            KCGLOGLP_VERSION_3_2_CORE,
-            KCGLPFA_ACCELERATED,
-            0,
-        ];
+        // SAFETY: `param` is either null or points to a valid `VirglGlCtxParam` from virglrenderer.
+        let (shared, major_ver) = if param.is_null() {
+            (false, 3)
+        } else {
+            let p = unsafe { &*(param as *const super::VirglGlCtxParam) };
+            (p.shared, p.major_ver)
+        };
+        let profile = if major_ver >= 4 {
+            KCGLOGLP_VERSION_4_1_CORE
+        } else {
+            KCGLOGLP_VERSION_3_2_CORE
+        };
+        let attribs = [KCGLPFA_OPENGL_PROFILE, profile, KCGLPFA_ACCELERATED, 0];
         let mut pix: CGLPixelFormatObj = std::ptr::null_mut();
         let mut npix: c_int = 0;
         // SAFETY: `attribs` is 0-terminated and `pix`/`npix` point to stack storage.
@@ -172,19 +189,49 @@ mod cgl {
         if rc != 0 || pix.is_null() {
             return std::ptr::null_mut();
         }
+        let share = if shared && !cookie.is_null() {
+            // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
+            unsafe {
+                (*(cookie as *const super::CookieState))
+                    .root_gl_ctx
+                    .load(std::sync::atomic::Ordering::Acquire)
+            }
+        } else {
+            std::ptr::null_mut()
+        };
         let mut ctx: CGLContextObj = std::ptr::null_mut();
-        // SAFETY: `pix` is a valid pixel format object; destroyed immediately after context creation.
-        let rc = unsafe { CGLCreateContext(pix, std::ptr::null_mut(), &raw mut ctx) };
+        // SAFETY: `pix` is a valid pixel format object; `share` is null or the root CGL context.
+        let rc = unsafe { CGLCreateContext(pix, share, &raw mut ctx) };
         // SAFETY: `pix` is owned locally and no longer needed.
         unsafe { CGLDestroyPixelFormat(pix) };
         if rc != 0 {
             return std::ptr::null_mut();
         }
+        if !shared && !cookie.is_null() {
+            // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
+            let state = unsafe { &*(cookie as *const super::CookieState) };
+            let _ = state.root_gl_ctx.compare_exchange(
+                std::ptr::null_mut(),
+                ctx,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         ctx
     }
 
-    pub unsafe extern "C" fn destroy_gl_context(_cookie: *mut c_void, ctx: *mut c_void) {
+    pub unsafe extern "C" fn destroy_gl_context(cookie: *mut c_void, ctx: *mut c_void) {
         if !ctx.is_null() {
+            if !cookie.is_null() {
+                // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
+                let state = unsafe { &*(cookie as *const super::CookieState) };
+                let _ = state.root_gl_ctx.compare_exchange(
+                    ctx,
+                    std::ptr::null_mut(),
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             // SAFETY: `ctx` was created by `create_gl_context`.
             unsafe { CGLDestroyContext(ctx) };
         }
@@ -207,6 +254,7 @@ mod cgl {
 struct CookieState {
     fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
     pending_fences: std::sync::atomic::AtomicUsize,
+    root_gl_ctx: std::sync::atomic::AtomicPtr<c_void>,
 }
 
 unsafe extern "C" fn write_fence(cookie: *mut c_void, fence: u32) {
@@ -278,6 +326,7 @@ impl VirglRenderer {
         let cookie = Box::into_raw(Box::new(CookieState {
             fence_cb,
             pending_fences: std::sync::atomic::AtomicUsize::new(0),
+            root_gl_ctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         }));
         let callbacks = Box::into_raw(Box::new(cb));
         // SAFETY: `cookie` and `callbacks` remain valid on the heap until `Drop` after `cleanup`.
@@ -418,21 +467,25 @@ impl RenderState {
         if args.handle == 0 || self.resources.contains_key(&args.handle) {
             return Err(Gpu3dError::InvalidResource(args.handle));
         }
+        let is_buffer = args.target == 0;
         if self.resources.len() >= MAX_RESOURCES
             || args.width == 0
             || args.height == 0
-            || args.width > MAX_DIM
-            || args.height > MAX_DIM
+            || (!is_buffer && (args.width > MAX_DIM || args.height > MAX_DIM))
             || args.depth > 2048
             || args.array_size > 2048
         {
             return Err(Gpu3dError::ResourceLimit);
         }
-        let est_bytes = u64::from(args.width)
-            .saturating_mul(u64::from(args.height))
-            .saturating_mul(u64::from(args.depth.max(1)))
-            .saturating_mul(u64::from(args.array_size.max(1)))
-            .saturating_mul(4);
+        let est_bytes = if is_buffer {
+            u64::from(args.width)
+        } else {
+            u64::from(args.width)
+                .saturating_mul(u64::from(args.height))
+                .saturating_mul(u64::from(args.depth.max(1)))
+                .saturating_mul(u64::from(args.array_size.max(1)))
+                .saturating_mul(4)
+        };
         if self.total_resource_bytes.saturating_add(est_bytes) > MAX_RESOURCE_BYTES {
             return Err(Gpu3dError::ResourceLimit);
         }

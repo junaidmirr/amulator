@@ -178,6 +178,14 @@ impl VirtioGpu {
         } else {
             self.handle_2d_cmd(cmd_type, &req)
         };
+        if resp_type >= 0x1200 {
+            tracing::warn!(
+                cmd = format_args!("0x{cmd_type:x}"),
+                ctx_id,
+                resp = format_args!("0x{resp_type:x}"),
+                "virtio-gpu command error"
+            );
+        }
 
         let written = write_resp(
             self.mem.as_ref(),
