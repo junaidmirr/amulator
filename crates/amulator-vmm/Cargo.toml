@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 amulator-devices.workspace = true
 amulator-hv.workspace = true
+amulator-virtio.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

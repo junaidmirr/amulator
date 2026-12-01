@@ -6,6 +6,7 @@ use amulator_devices::{
     Bus, Lapic, Pic8259, Pit8254, Uart8250, COM1_IRQ, COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PIT_IRQ,
 };
 use amulator_hv::{Hypervisor, MemPerm, Reg, Vcpu, Vm, VmExit};
+use amulator_virtio::{VirtioDevice, VirtioMmio, VirtioRng, VirtioTransport};
 use tracing::{debug, warn};
 
 use crate::boot::{
@@ -38,12 +39,17 @@ pub struct RunStats {
     pub exits: u64,
 }
 
+const VIRTIO_MMIO_BASE: u64 = 0xd000_0000;
+const VIRTIO_MMIO_SIZE: u64 = 0x1000;
+const VIRTIO_RNG_IRQ: u8 = 5;
+
 struct PlatformDevices {
     bus: Bus,
     uart: Arc<Mutex<Uart8250>>,
     pic: Arc<Mutex<Pic8259>>,
     pit: Arc<Mutex<Pit8254>>,
     lapic: Arc<Mutex<Lapic>>,
+    virtio_devs: Vec<(u8, Arc<Mutex<VirtioMmio>>)>,
 }
 
 impl PlatformDevices {
@@ -67,7 +73,14 @@ impl PlatformDevices {
             pic,
             pit,
             lapic,
+            virtio_devs: Vec::new(),
         }
+    }
+
+    fn register_virtio(&mut self, addr: u64, irq: u8, dev: Box<dyn VirtioDevice>) {
+        let mmio = Arc::new(Mutex::new(VirtioMmio::new(dev)));
+        self.bus.register_mmio(addr, VIRTIO_MMIO_SIZE, mmio.clone());
+        self.virtio_devs.push((irq, mmio));
     }
 
     fn has_pending_irq(&self, rx: Option<&mpsc::Receiver<Vec<u8>>>) -> bool {
@@ -82,6 +95,11 @@ impl PlatformDevices {
         }
         if self.uart.lock().unwrap().irq_pending() {
             self.pic.lock().unwrap().raise_irq(COM1_IRQ);
+        }
+        for (irq, dev) in &self.virtio_devs {
+            if dev.lock().unwrap().poll_irq() {
+                self.pic.lock().unwrap().raise_irq(*irq);
+            }
         }
 
         self.lapic.lock().unwrap().has_pending_timer() || self.pic.lock().unwrap().has_pending()
@@ -329,7 +347,13 @@ pub fn boot_linux<H: Hypervisor>(
         vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
     }
 
-    let entry_32 = load_bzimage(&mut mem, kernel, initrd, cmdline)?;
+    let full_cmdline = if cmdline.contains("virtio_mmio.device=") {
+        cmdline.to_string()
+    } else {
+        format!("{cmdline} virtio_mmio.device=4K@0x{VIRTIO_MMIO_BASE:x}:{VIRTIO_RNG_IRQ}")
+    };
+
+    let entry_32 = load_bzimage(&mut mem, kernel, initrd, &full_cmdline)?;
     setup_gdt(&mut mem)?;
 
     // Linux 32-bit boot protocol: flat 32-bit segments, paging off, ESI = boot_params.
@@ -341,7 +365,12 @@ pub fn boot_linux<H: Hypervisor>(
     vcpu.write_reg(Reg::Rbx, 0)?;
     vcpu.write_reg(Reg::Rsp, 0x8000)?;
 
-    let devs = PlatformDevices::new(serial_out);
+    let mut devs = PlatformDevices::new(serial_out);
+    devs.register_virtio(
+        VIRTIO_MMIO_BASE,
+        VIRTIO_RNG_IRQ,
+        Box::new(VirtioRng::new(mem.mmap())),
+    );
     let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, rx, true)?;
 
     drop(vcpu);

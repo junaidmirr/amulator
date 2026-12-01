@@ -1,14 +1,14 @@
-use std::ptr::NonNull;
+use std::sync::Arc;
 
-use vm_memory::GuestAddress;
+use vm_memory::{Bytes, GuestAddress, GuestMemory as _, GuestMemoryMmap};
 
 use crate::error::{Result, VmmError};
 
 const PAGE_SIZE: usize = 4096;
 
-/// Page-aligned guest RAM backed by an anonymous `mmap` allocation.
+/// Page-aligned guest RAM backed by `vm_memory::GuestMemoryMmap`.
 pub struct GuestMemory {
-    ptr: NonNull<u8>,
+    inner: Arc<GuestMemoryMmap>,
     size: usize,
     base: GuestAddress,
 }
@@ -21,33 +21,24 @@ impl GuestMemory {
             return Err(VmmError::InvalidSize(size));
         }
 
-        // SAFETY: Anonymous private mmap with null hint lets the OS pick a page-aligned region.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(VmmError::Alloc(std::io::Error::last_os_error()));
-        }
-
-        let ptr = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| VmmError::Alloc(std::io::Error::other("mmap returned null")))?;
+        let inner = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)])
+            .map_err(|e| VmmError::Alloc(std::io::Error::other(e.to_string())))?;
 
         Ok(Self {
-            ptr,
+            inner: Arc::new(inner),
             size,
             base: GuestAddress(0),
         })
     }
 
+    pub fn mmap(&self) -> Arc<GuestMemoryMmap> {
+        self.inner.clone()
+    }
+
     pub fn host_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
+        self.inner
+            .get_host_address(self.base)
+            .expect("base address is mapped")
     }
 
     pub fn base_addr(&self) -> u64 {
@@ -60,26 +51,26 @@ impl GuestMemory {
 
     /// Reads `buf.len()` bytes starting at guest physical address `guest_addr`.
     pub fn read_bytes(&self, guest_addr: u64, buf: &mut [u8]) -> Result<()> {
-        let offset = self.checked_offset(guest_addr, buf.len())?;
-        // SAFETY: `checked_offset` verified `offset + buf.len() <= self.size` within the mmap region.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.ptr.as_ptr().add(offset),
-                buf.as_mut_ptr(),
-                buf.len(),
-            );
-        }
-        Ok(())
+        self.check_range(guest_addr, buf.len())?;
+        self.inner
+            .read_slice(buf, GuestAddress(guest_addr))
+            .map_err(|_| VmmError::OutOfBounds {
+                addr: guest_addr,
+                len: buf.len(),
+                ram_size: self.size,
+            })
     }
 
     /// Writes `data` starting at guest physical address `guest_addr`.
     pub fn write_bytes(&mut self, guest_addr: u64, data: &[u8]) -> Result<()> {
-        let offset = self.checked_offset(guest_addr, data.len())?;
-        // SAFETY: `checked_offset` verified `offset + data.len() <= self.size` within the mmap region.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(offset), data.len());
-        }
-        Ok(())
+        self.check_range(guest_addr, data.len())?;
+        self.inner
+            .write_slice(data, GuestAddress(guest_addr))
+            .map_err(|_| VmmError::OutOfBounds {
+                addr: guest_addr,
+                len: data.len(),
+                ram_size: self.size,
+            })
     }
 
     pub fn write_u64(&mut self, guest_addr: u64, val: u64) -> Result<()> {
@@ -92,7 +83,7 @@ impl GuestMemory {
         Ok(u64::from_le_bytes(buf))
     }
 
-    fn checked_offset(&self, guest_addr: u64, len: usize) -> Result<usize> {
+    fn check_range(&self, guest_addr: u64, len: usize) -> Result<()> {
         let offset = guest_addr
             .checked_sub(self.base.0)
             .and_then(|o| usize::try_from(o).ok())
@@ -113,16 +104,7 @@ impl GuestMemory {
                 ram_size: self.size,
             });
         }
-        Ok(offset)
-    }
-}
-
-impl Drop for GuestMemory {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.size` were returned by a successful `libc::mmap`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.size);
-        }
+        Ok(())
     }
 }
 
