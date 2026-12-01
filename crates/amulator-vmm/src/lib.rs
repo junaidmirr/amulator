@@ -1,5 +1,6 @@
 //! Virtual Machine Monitor (VMM) core for Amulator.
 
+pub mod acpi;
 pub mod boot;
 pub mod cpu_emul;
 pub mod error;

@@ -119,7 +119,7 @@ pub enum VmExit {
 
 /// Top-level hypervisor backend entry point.
 pub trait Hypervisor {
-    type Vm: Vm;
+    type Vm: Vm + Send + Sync;
 
     /// Returns `true` if this hypervisor backend is supported on the current host.
     fn is_supported(&self) -> bool;

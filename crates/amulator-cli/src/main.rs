@@ -44,6 +44,9 @@ struct BootArgs {
     /// VirtIO transport (mmio or pci).
     #[arg(long, value_enum, default_value_t = TransportArg::Mmio)]
     transport: TransportArg,
+    /// Number of vCPUs.
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
     /// Kernel command line.
     #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
     cmdline: String,
@@ -207,6 +210,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
         disk,
         net_forwards,
         transport,
+        cpus: args.cpus.max(1),
     };
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();

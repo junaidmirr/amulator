@@ -10,19 +10,26 @@ use crate::error::{Result, VmmError};
 use crate::memory::GuestMemory;
 
 /// Emulates `CPUID` with a safe, filtered x86_64 feature set (hypervisor bit cleared).
-pub fn handle_cpuid<V: Vcpu>(vcpu: &mut V, leaf: u32, _subleaf: u32) -> Result<()> {
+pub fn handle_cpuid<V: Vcpu>(
+    vcpu: &mut V,
+    leaf: u32,
+    _subleaf: u32,
+    vcpu_id: u8,
+    num_cpus: u8,
+) -> Result<()> {
     let (eax, ebx, ecx, edx): (u32, u32, u32, u32) = match leaf {
         0x0000_0000 => (0x0000_000d, 0x756e_6547, 0x6c65_746e, 0x4965_6e69), // GenuineIntel
         0x0000_0001 => {
-            // Family 6, Model 85, Stepping 4; 1 logical CPU, APIC ID 0
+            // Family 6, Model 85, Stepping 4; logical CPUs & initial APIC ID
             let eax = 0x0005_0654;
-            let ebx = 0x0001_0800;
+            let cpus = u32::from(num_cpus.max(1));
+            let ebx = (u32::from(vcpu_id) << 24) | (cpus << 16) | 0x0800;
             // ECX: SSE3(0) | SSSE3(9) | SSE4.1(19) | SSE4.2(20) | POPCNT(23) | AES(25)
             // Explicitly omit VMX(5), X2APIC(21), HYPERVISOR(31).
             let ecx = (1 << 0) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
             // EDX: FPU(0) | TSC(4) | MSR(5) | PAE(6) | CX8(8) | APIC(9) | SEP(11) |
             //      PGE(13) | CMOV(15) | PAT(16) | CLFSH(19) | MMX(23) | FXSR(24) | SSE(25) | SSE2(26)
-            let edx = (1 << 0)
+            let mut edx = (1 << 0)
                 | (1 << 4)
                 | (1 << 5)
                 | (1 << 6)
@@ -37,6 +44,9 @@ pub fn handle_cpuid<V: Vcpu>(vcpu: &mut V, leaf: u32, _subleaf: u32) -> Result<(
                 | (1 << 24)
                 | (1 << 25)
                 | (1 << 26);
+            if cpus > 1 {
+                edx |= 1 << 28; // HTT
+            }
             (eax, ebx, ecx, edx)
         }
         0x8000_0000 => (0x8000_0008, 0, 0, 0),
@@ -281,7 +291,7 @@ pub fn emulate_mmio<V: Vcpu>(
         idx += 1;
         let modrm = insn[idx];
         idx += 1;
-        idx = skip_modrm_addr(idx, modrm, rex_b, read_len)?;
+        idx = skip_modrm_addr(&insn[..read_len], idx, modrm, rex_b)?;
         let reg_field = ((modrm >> 3) & 7) | (rex_r << 3);
         let src_size = match op2 {
             0xb6 => 1,
@@ -307,7 +317,7 @@ pub fn emulate_mmio<V: Vcpu>(
     let modrm = insn[idx];
     idx += 1;
     let reg_field = ((modrm >> 3) & 7) | (rex_r << 3);
-    idx = skip_modrm_addr(idx, modrm, rex_b, read_len)?;
+    idx = skip_modrm_addr(&insn[..read_len], idx, modrm, rex_b)?;
 
     match opcode {
         // MOV r/m8, r8 (0x88) | MOV r/m32, r32 (0x89)
@@ -455,19 +465,27 @@ pub fn emulate_mmio<V: Vcpu>(
     Ok(())
 }
 
-fn skip_modrm_addr(mut idx: usize, modrm: u8, rex_b: u8, read_len: usize) -> Result<usize> {
+fn skip_modrm_addr(insn: &[u8], mut idx: usize, modrm: u8, rex_b: u8) -> Result<usize> {
     let mod_bits = (modrm >> 6) & 3;
     let rm_field = (modrm & 7) | (rex_b << 3);
+    let mut sib_base_disp32 = false;
     if mod_bits != 3 && (rm_field & 7) == 4 {
-        idx += 1; // SIB byte
+        if idx >= insn.len() {
+            return Err(VmmError::InvalidKernel("truncated MMIO SIB byte"));
+        }
+        let sib = insn[idx];
+        idx += 1;
+        if mod_bits == 0 && (sib & 7) == 5 {
+            sib_base_disp32 = true;
+        }
     }
     match mod_bits {
-        0 if (rm_field & 7) == 5 => idx += 4,
+        0 if (rm_field & 7) == 5 || sib_base_disp32 => idx += 4,
         1 => idx += 1,
         2 => idx += 4,
         _ => {}
     }
-    if idx > read_len {
+    if idx > insn.len() {
         return Err(VmmError::InvalidKernel("truncated MMIO instruction"));
     }
     Ok(idx)

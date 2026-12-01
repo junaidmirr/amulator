@@ -1,20 +1,22 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use amulator_devices::{
-    Bus, Lapic, PciHostBridge, Pic8259, Pit8254, Uart8250, COM1_IRQ, COM1_PORT, LAPIC_BASE,
-    LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
+    set_current_vcpu_id, Bus, LapicCluster, PciHostBridge, Pic8259, Pit8254, Uart8250, COM1_IRQ,
+    COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
 };
-use amulator_hv::{Hypervisor, MemPerm, Reg, Vcpu, Vm, VmExit};
+use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
 use amulator_net::{NetBackend, PortForward, SlirpBackend};
 use amulator_virtio::{
     VirtioBlk, VirtioDevice, VirtioMmio, VirtioNet, VirtioPci, VirtioRng, VirtioTransport,
 };
 use tracing::{debug, warn};
 
+use crate::acpi::write_acpi_tables;
 use crate::boot::{
     load_bzimage, setup_gdt, setup_long_mode_page_tables, write_long_mode_trampoline,
     BOOT_PARAMS_ADDR, GDT_ADDR, GDT_LIMIT, TRAMPOLINE_ADDR,
@@ -75,6 +77,7 @@ pub struct BootConfig {
     pub disk: Option<DiskConfig>,
     pub net_forwards: Vec<PortForward>,
     pub transport: TransportKind,
+    pub cpus: u8,
 }
 
 impl Default for BootConfig {
@@ -84,6 +87,7 @@ impl Default for BootConfig {
             disk: None,
             net_forwards: Vec::new(),
             transport: TransportKind::Mmio,
+            cpus: 1,
         }
     }
 }
@@ -93,18 +97,18 @@ struct PlatformDevices {
     uart: Arc<Mutex<Uart8250>>,
     pic: Arc<Mutex<Pic8259>>,
     pit: Arc<Mutex<Pit8254>>,
-    lapic: Arc<Mutex<Lapic>>,
+    lapic: Arc<Mutex<LapicCluster>>,
     pci: Arc<Mutex<PciHostBridge>>,
     virtio_devs: Vec<(u8, Arc<Mutex<dyn VirtioTransport>>)>,
 }
 
 impl PlatformDevices {
-    fn new(serial_out: Box<dyn Write + Send>) -> Self {
+    fn new(serial_out: Box<dyn Write + Send>, num_cpus: u8) -> Self {
         let mut bus = Bus::new();
         let uart = Arc::new(Mutex::new(Uart8250::new(serial_out)));
         let pic = Arc::new(Mutex::new(Pic8259::new()));
         let pit = Arc::new(Mutex::new(Pit8254::new()));
-        let lapic = Arc::new(Mutex::new(Lapic::new()));
+        let lapic = Arc::new(Mutex::new(LapicCluster::new(num_cpus)));
         let pci = Arc::new(Mutex::new(PciHostBridge::new()));
 
         bus.register_pio(COM1_PORT, 8, uart.clone());
@@ -140,37 +144,46 @@ impl PlatformDevices {
         self.virtio_devs.push((irq, pci_dev));
     }
 
-    fn has_pending_irq(&self, rx: Option<&mpsc::Receiver<Vec<u8>>>) -> bool {
-        if let Some(rx_chan) = rx {
-            while let Ok(bytes) = rx_chan.try_recv() {
-                self.uart.lock().unwrap().push_rx(&bytes);
+    fn has_pending_irq(&self, vcpu_id: u8, rx: Option<&mpsc::Receiver<Vec<u8>>>) -> bool {
+        if vcpu_id == 0 {
+            if let Some(rx_chan) = rx {
+                while let Ok(bytes) = rx_chan.try_recv() {
+                    self.uart.lock().unwrap().push_rx(&bytes);
+                }
             }
-        }
 
-        if self.pit.lock().unwrap().tick() {
-            self.pic.lock().unwrap().raise_irq(PIT_IRQ);
-        }
-        if self.uart.lock().unwrap().irq_pending() {
-            self.pic.lock().unwrap().raise_irq(COM1_IRQ);
-        }
-        for (irq, dev) in &self.virtio_devs {
-            if dev.lock().unwrap().poll_irq() {
-                self.pic.lock().unwrap().raise_irq(*irq);
+            if self.pit.lock().unwrap().tick() {
+                self.pic.lock().unwrap().raise_irq(PIT_IRQ);
             }
-        }
+            if self.uart.lock().unwrap().irq_pending() {
+                self.pic.lock().unwrap().raise_irq(COM1_IRQ);
+            }
+            for (irq, dev) in &self.virtio_devs {
+                if dev.lock().unwrap().poll_irq() {
+                    self.pic.lock().unwrap().raise_irq(*irq);
+                }
+            }
 
-        self.lapic.lock().unwrap().has_pending_timer() || self.pic.lock().unwrap().has_pending()
+            self.lapic.lock().unwrap().has_pending(0) || self.pic.lock().unwrap().has_pending()
+        } else {
+            self.lapic.lock().unwrap().has_pending(vcpu_id)
+        }
     }
 
-    fn take_pending_vector(&self) -> Option<u8> {
-        if let Some(vec) = self.lapic.lock().unwrap().poll_timer() {
+    fn take_pending_vector(&self, vcpu_id: u8) -> Option<u8> {
+        if let Some(vec) = self.lapic.lock().unwrap().poll_vector(vcpu_id) {
             return Some(vec);
         }
-        self.pic.lock().unwrap().next_vector()
+        if vcpu_id == 0 {
+            self.pic.lock().unwrap().next_vector()
+        } else {
+            None
+        }
     }
 }
 
 /// Runs a vCPU loop with full Phase 2/3/3b exit handling (PIO, MMIO/EPT, CPUID, MSR, CR, IRQs).
+#[allow(clippy::too_many_arguments)]
 fn run_vcpu_loop<V: Vcpu>(
     vcpu: &mut V,
     mem: &GuestMemory,
@@ -178,16 +191,26 @@ fn run_vcpu_loop<V: Vcpu>(
     rx: Option<&mpsc::Receiver<Vec<u8>>>,
     wake_gate: Option<&VcpuWakeGate>,
     halt_on_if_zero_only: bool,
+    vcpu_id: u8,
+    num_cpus: u8,
+    shutdown: &AtomicBool,
 ) -> Result<RunStats> {
+    set_current_vcpu_id(vcpu_id);
     let mut exits = 0u64;
     let mut msrs = MsrState::new();
     let mut last_ept_gpa: Option<u64> = None;
     let mut ept_streak = 0u32;
 
     loop {
-        if devs.has_pending_irq(rx) {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(RunStats {
+                stop_reason: StopReason::Halted,
+                exits,
+            });
+        }
+        if devs.has_pending_irq(vcpu_id, rx) {
             if vcpu.is_interrupt_window_open()? {
-                if let Some(vec) = devs.take_pending_vector() {
+                if let Some(vec) = devs.take_pending_vector(vcpu_id) {
                     vcpu.inject_irq(vec)?;
                 }
                 vcpu.set_irq_window_exit(false)?;
@@ -198,7 +221,7 @@ fn run_vcpu_loop<V: Vcpu>(
 
         let exit = vcpu.run()?;
         exits += 1;
-        debug!(exits, ?exit, "vm exit");
+        debug!(vcpu_id, exits, ?exit, "vm exit");
         if !matches!(exit, VmExit::EptViolation { .. }) {
             last_ept_gpa = None;
             ept_streak = 0;
@@ -210,7 +233,7 @@ fn run_vcpu_loop<V: Vcpu>(
                 let if_set = (rflags & (1 << 9)) != 0;
                 if halt_on_if_zero_only && if_set {
                     vcpu.advance_rip(insn_len)?;
-                    if !devs.has_pending_irq(rx) {
+                    if !devs.has_pending_irq(vcpu_id, rx) && !shutdown.load(Ordering::Acquire) {
                         if let Some(gate) = wake_gate {
                             gate.wait();
                         } else {
@@ -253,7 +276,7 @@ fn run_vcpu_loop<V: Vcpu>(
                 vcpu.advance_rip(insn_len)?;
             }
             VmExit::Cpuid { rax, rcx, insn_len } => {
-                handle_cpuid(vcpu, rax, rcx)?;
+                handle_cpuid(vcpu, rax, rcx, vcpu_id, num_cpus)?;
                 vcpu.advance_rip(insn_len)?;
             }
             VmExit::Rdmsr { msr, insn_len } => {
@@ -380,8 +403,9 @@ pub fn run_hello_guest<H: Hypervisor, W: Write>(
     }
 
     let buf = Arc::new(Mutex::new(Vec::new()));
-    let devs = PlatformDevices::new(Box::new(SharedWriter(buf.clone())));
-    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, None, None, false)?;
+    let devs = PlatformDevices::new(Box::new(SharedWriter(buf.clone())), 1);
+    let shutdown = AtomicBool::new(false);
+    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, None, None, false, 0, 1, &shutdown)?;
 
     serial_out.write_all(&buf.lock().unwrap())?;
     serial_out.flush()?;
@@ -445,8 +469,10 @@ pub fn boot_linux_with_config<H: Hypervisor>(
         ));
     }
 
+    let num_cpus = config.cpus.max(1);
     let entry_32 = load_bzimage(&mut mem, kernel, initrd, &full_cmdline)?;
     setup_gdt(&mut mem)?;
+    write_acpi_tables(&mut mem, num_cpus)?;
 
     // Linux 32-bit boot protocol: flat 32-bit segments, paging off, ESI = boot_params.
     vcpu.configure_protected_mode(GDT_ADDR, GDT_LIMIT)?;
@@ -465,7 +491,8 @@ pub fn boot_linux_with_config<H: Hypervisor>(
         Arc::new(move || gate.wake())
     };
 
-    let mut devs = PlatformDevices::new(serial_out);
+    let mut devs = PlatformDevices::new(serial_out, num_cpus);
+    devs.lapic.lock().unwrap().set_waker(waker_fn.clone());
     let mut register_virtio =
         |slot: u8, mmio_addr: u64, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>| match config
             .transport
@@ -514,10 +541,77 @@ pub fn boot_linux_with_config<H: Hypervisor>(
         VIRTIO_NET_IRQ,
         Box::new(VirtioNet::new(mem.mmap(), net_backend)),
     );
-    let stats = run_vcpu_loop(&mut vcpu, &mem, &devs, rx, Some(&wake_gate), true)?;
+
+    let vm = Mutex::new(vm);
+    let shutdown = AtomicBool::new(false);
+    let stats = std::thread::scope(|scope| {
+        for ap_id in 1..num_cpus {
+            let vm_ref = &vm;
+            let mem_ref = &mem;
+            let devs_ref = &devs;
+            let gate_ref = &wake_gate;
+            let shut_ref = &shutdown;
+            let _ = std::thread::Builder::new()
+                .name(format!("vcpu-{ap_id}"))
+                .spawn_scoped(scope, move || {
+                    set_current_vcpu_id(ap_id);
+                    let sipi_vec = loop {
+                        if shut_ref.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some(vec) = devs_ref.lapic.lock().unwrap().take_sipi(ap_id) {
+                            break vec;
+                        }
+                        gate_ref.wait();
+                    };
+                    let Ok(mut ap_vcpu) = vm_ref.lock().unwrap().create_vcpu() else {
+                        return;
+                    };
+                    if ap_vcpu.configure_real_mode().is_err() {
+                        return;
+                    }
+                    let cs = SegmentReg {
+                        selector: u16::from(sipi_vec) << 8,
+                        base: u64::from(sipi_vec) << 12,
+                        limit: 0xffff,
+                        access_rights: 0x9b,
+                    };
+                    let _ = ap_vcpu.set_segment(Segment::Cs, cs);
+                    let _ = ap_vcpu.write_reg(Reg::Rip, 0);
+                    gate_ref.register_vcpu(ap_vcpu.interrupt_handle());
+                    let _ = run_vcpu_loop(
+                        &mut ap_vcpu,
+                        mem_ref,
+                        devs_ref,
+                        None,
+                        Some(gate_ref),
+                        true,
+                        ap_id,
+                        num_cpus,
+                        shut_ref,
+                    );
+                });
+        }
+
+        let res = run_vcpu_loop(
+            &mut vcpu,
+            &mem,
+            &devs,
+            rx,
+            Some(&wake_gate),
+            true,
+            0,
+            num_cpus,
+            &shutdown,
+        );
+        shutdown.store(true, Ordering::Release);
+        wake_gate.wake();
+        res
+    })?;
 
     drop(vcpu);
-    vm.unmap_memory(mem.base_addr(), mem.size())?;
-    drop(vm);
+    vm.into_inner()
+        .unwrap()
+        .unmap_memory(mem.base_addr(), mem.size())?;
     Ok(stats)
 }
