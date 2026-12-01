@@ -9,6 +9,29 @@ use tracing::debug;
 use crate::error::{Result, VmmError};
 use crate::memory::GuestMemory;
 
+fn host_tsc_mhz() -> u32 {
+    static MHZ: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MHZ.get_or_init(|| {
+        let mut freq: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: `hw.cpufrequency` is a static C string and `freq`/`size` point to stack storage.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.cpufrequency".as_ptr(),
+                (&raw mut freq).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && freq >= 100_000_000 {
+            (freq / 1_000_000) as u32
+        } else {
+            2000
+        }
+    })
+}
+
 /// Emulates `CPUID` with a safe, filtered x86_64 feature set (hypervisor bit cleared).
 pub fn handle_cpuid<V: Vcpu>(
     vcpu: &mut V,
@@ -18,7 +41,7 @@ pub fn handle_cpuid<V: Vcpu>(
     num_cpus: u8,
 ) -> Result<()> {
     let (eax, ebx, ecx, edx): (u32, u32, u32, u32) = match leaf {
-        0x0000_0000 => (0x0000_000d, 0x756e_6547, 0x6c65_746e, 0x4965_6e69), // GenuineIntel
+        0x0000_0000 => (0x0000_0016, 0x756e_6547, 0x6c65_746e, 0x4965_6e69), // GenuineIntel
         0x0000_0001 => {
             // Family 6, Model 85, Stepping 4; logical CPUs & initial APIC ID
             let eax = 0x0005_0654;
@@ -49,6 +72,15 @@ pub fn handle_cpuid<V: Vcpu>(
             }
             (eax, ebx, ecx, edx)
         }
+        0x0000_0015 => {
+            // TSC / Core Crystal Clock: 25 MHz * (2 * mhz / 25) / 2 = TSC Hz
+            let mhz = host_tsc_mhz();
+            (2, (mhz * 2) / 25, 25_000_000, 0)
+        }
+        0x0000_0016 => {
+            let mhz = host_tsc_mhz();
+            (mhz, mhz, 100, 0)
+        }
         0x8000_0000 => (0x8000_0008, 0, 0, 0),
         0x8000_0001 => {
             // EDX: SYSCALL(11) | NX(20) | LM(29)
@@ -57,6 +89,7 @@ pub fn handle_cpuid<V: Vcpu>(
         }
         0x8000_0002 => (0x6c75_6d41, 0x726f_7461, 0x3638_7820, 0x3436_5f20), // "Amulator x86_64 "
         0x8000_0003 => (0x0055_5043, 0, 0, 0),                               // "CPU\0"
+        0x8000_0007 => (0, 0, 0, 1 << 8),                                    // Invariant TSC
         0x8000_0008 => (0x0000_3027, 0, 0, 0), // 39-bit phys, 48-bit virt
         _ => (0, 0, 0, 0),
     };

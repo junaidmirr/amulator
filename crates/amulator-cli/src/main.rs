@@ -4,7 +4,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-use amulator_display::{run_window_loop, DisplayInputEvent, HeadlessDisplay, WindowDisplaySink};
+use amulator_display::{
+    run_window_loop, DisplayInputEvent, DisplaySink, HeadlessDisplay, WindowDisplaySink,
+};
 use amulator_hv::{HvfHypervisor, Hypervisor};
 use amulator_net::PortForward;
 use amulator_vmm::{
@@ -300,12 +302,17 @@ fn run_boot(args: BootArgs) -> Result<()> {
             &config,
             console_out,
             Some(&rx),
-            Some(sink),
+            Some(sink.clone()),
             None,
         )?;
+        let (w, h) = sink.last_size();
         println!(
-            "\nVM stopped ({:?}) after {} exits.",
-            stats.stop_reason, stats.exits
+            "\nVM stopped ({:?}) after {} exits ({} frames, {}x{}).",
+            stats.stop_reason,
+            stats.exits,
+            sink.frame_count(),
+            w,
+            h
         );
         return Ok(());
     }
