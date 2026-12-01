@@ -1,17 +1,16 @@
-use std::io;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::mpsc;
 
 use amulator_hv::{HvfHypervisor, Hypervisor};
-use amulator_vmm::{run_hello_guest, GuestMode, StopReason};
+use amulator_vmm::{boot_linux, run_hello_guest, GuestMode, StopReason};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(
-    name = "amulator",
-    about = "Lightweight Android emulator (Phase 1 HVF bring-up)"
-)]
+#[command(name = "amulator", about = "Lightweight Android emulator (HVF)")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -24,8 +23,20 @@ enum Commands {
     /// Run the tiny x86 hello-world guest on HVF.
     RunTest {
         /// Guest CPU mode to test.
-        #[arg(long, value_enum, default_value_t = ModeArg::Real)]
+        #[arg(long, value_enum, default_value_t = ModeArg::Both)]
         mode: ModeArg,
+    },
+    /// Boot an x86_64 Linux bzImage kernel to a serial console.
+    Boot {
+        /// Path to Linux x86_64 bzImage.
+        #[arg(long)]
+        kernel: PathBuf,
+        /// Optional path to initrd / initramfs image.
+        #[arg(long)]
+        initrd: Option<PathBuf>,
+        /// Kernel command line.
+        #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
+        cmdline: String,
     },
 }
 
@@ -45,6 +56,11 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Doctor => run_doctor(),
         Commands::RunTest { mode } => run_test(mode),
+        Commands::Boot {
+            kernel,
+            initrd,
+            cmdline,
+        } => run_boot(kernel, initrd, cmdline),
     }
 }
 
@@ -113,6 +129,50 @@ fn run_test(mode: ModeArg) -> Result<()> {
         }
         println!("Guest halted cleanly after {} VM exits.", stats.exits);
     }
+    Ok(())
+}
+
+fn run_boot(kernel_path: PathBuf, initrd_path: Option<PathBuf>, cmdline: String) -> Result<()> {
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        bail!("Hypervisor.framework is not supported on this host (kern.hv_support != 1)");
+    }
+
+    let kernel = std::fs::read(&kernel_path)
+        .with_context(|| format!("failed to read kernel {}", kernel_path.display()))?;
+    let initrd = match initrd_path {
+        Some(ref p) => Some(
+            std::fs::read(p).with_context(|| format!("failed to read initrd {}", p.display()))?,
+        ),
+        None => None,
+    };
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let stats = boot_linux(
+        &hv,
+        &kernel,
+        initrd.as_deref(),
+        &cmdline,
+        Box::new(io::stdout()),
+        Some(&rx),
+    )?;
+    println!(
+        "\nVM stopped ({:?}) after {} exits.",
+        stats.stop_reason, stats.exits
+    );
     Ok(())
 }
 
