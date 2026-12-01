@@ -21,6 +21,12 @@ pub enum VmmError {
 
     #[error("invalid memory size: {0}")]
     InvalidSize(usize),
+
+    #[error("invalid kernel image: {0}")]
+    InvalidKernel(&'static str),
+
+    #[error("unmapped guest physical memory access at {0:#x}")]
+    UnmappedGpa(u64),
 }
 
 pub type Result<T> = std::result::Result<T, VmmError>;

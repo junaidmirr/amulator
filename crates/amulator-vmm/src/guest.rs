@@ -1,13 +1,7 @@
-//! Tiny hand-assembled x86 guest programs for Phase 1 bring-up.
-
-use crate::error::Result;
-use crate::memory::GuestMemory;
+//! Tiny hand-assembled x86 guest programs for Phase 1/2 bring-up.
 
 pub const GUEST_CODE_ADDR: u64 = 0x1000;
 pub const SERIAL_PORT: u16 = 0x3f8;
-pub const PML4_ADDR: u64 = 0x2000;
-const PDPT_ADDR: u64 = 0x3000;
-const PD_ADDR: u64 = 0x4000;
 
 const MESSAGE: &[u8] = b"hello from guest\n\0";
 
@@ -45,13 +39,4 @@ pub fn build_long_mode_hello() -> Vec<u8> {
     ];
     code.extend_from_slice(MESSAGE);
     code
-}
-
-/// Writes identity-mapped 2 MiB page tables at `PML4_ADDR` covering `[0, 2 MiB)`.
-pub fn setup_identity_page_tables(mem: &mut GuestMemory) -> Result<()> {
-    mem.write_u64(PML4_ADDR, PDPT_ADDR | 0x3)?;
-    mem.write_u64(PDPT_ADDR, PD_ADDR | 0x3)?;
-    // PS (bit 7) = 2 MiB huge page
-    mem.write_u64(PD_ADDR, 0x83)?;
-    Ok(())
 }
