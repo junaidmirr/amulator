@@ -1,14 +1,21 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use amulator_display::DisplaySink;
+use amulator_gpu3d::{
+    Gpu3dError, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBox, VirglService,
+    MAX_SUBMIT_BYTES,
+};
 use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 
 use crate::device::VirtioDevice;
-use crate::queue::{AvailChain, VirtQueue};
+use crate::queue::{AvailChain, ChainDesc, VirtQueue};
 
 const VIRTIO_ID_GPU: u32 = 16;
 const QUEUE_MAX_SIZES: &[u16] = &[64, 16]; // 0 = controlq, 1 = cursorq
+
+const VIRTIO_GPU_F_VIRGL: u64 = 1 << 0;
+const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
 
 const MAX_DIM: u32 = 4096;
 const MAX_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -23,17 +30,37 @@ const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
+const CMD_GET_CAPSET_INFO: u32 = 0x0108;
+const CMD_GET_CAPSET: u32 = 0x0109;
+const CMD_CTX_CREATE: u32 = 0x0200;
+const CMD_CTX_DESTROY: u32 = 0x0201;
+const CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+const CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+const CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+const CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+const CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+const CMD_SUBMIT_3D: u32 = 0x0207;
 const CMD_UPDATE_CURSOR: u32 = 0x0300;
 const CMD_MOVE_CURSOR: u32 = 0x0301;
 
 // VirtIO GPU responses
 const RESP_OK_NODATA: u32 = 0x1100;
 const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+const RESP_OK_CAPSET_INFO: u32 = 0x1102;
+const RESP_OK_CAPSET: u32 = 0x1103;
 const RESP_ERR_UNSPEC: u32 = 0x1200;
 const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 const RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
 const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
+const RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
 const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuMode {
+    #[default]
+    Software,
+    Virgl,
+}
 
 struct Resource2D {
     width: u32,
@@ -43,15 +70,27 @@ struct Resource2D {
     backing: Vec<(u64, u32)>,
 }
 
-/// VirtIO GPU 2D device (`virtio-gpu`, device ID 16) forwarding scanout 0 to a `DisplaySink`.
+struct PendingFence {
+    fence_id: u32,
+    head_idx: u16,
+    written: u32,
+}
+
+/// VirtIO GPU device (`virtio-gpu`, device ID 16) supporting 2D software mode and 3D VirGL mode.
 pub struct VirtioGpu {
     mem: Arc<GuestMemoryMmap>,
     width: u32,
     height: u32,
     sink: Arc<dyn DisplaySink>,
+    mode: GpuMode,
+    virgl: Option<VirglService>,
     resources: HashMap<u32, Resource2D>,
+    virgl_res_dims: HashMap<u32, (u32, u32)>,
     scanout_resource: Option<u32>,
+    scanout_rect: (u32, u32),
     xrgb_scratch: Vec<u32>,
+    completed_fences: Arc<Mutex<VecDeque<u32>>>,
+    pending_fences: VecDeque<PendingFence>,
 }
 
 impl VirtioGpu {
@@ -61,69 +100,420 @@ impl VirtioGpu {
         height: u32,
         sink: Arc<dyn DisplaySink>,
     ) -> Self {
+        Self::new_with_mode(mem, width, height, sink, GpuMode::Software, None)
+    }
+
+    pub fn new_with_mode(
+        mem: Arc<GuestMemoryMmap>,
+        width: u32,
+        height: u32,
+        sink: Arc<dyn DisplaySink>,
+        mode: GpuMode,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let completed_fences = Arc::new(Mutex::new(VecDeque::new()));
+        let (actual_mode, virgl) = if mode == GpuMode::Virgl {
+            let cf = completed_fences.clone();
+            let w = waker;
+            let cb: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |fence_id| {
+                cf.lock().unwrap().push_back(fence_id);
+                if let Some(ref wake) = w {
+                    wake();
+                }
+            });
+            match VirglService::start(cb) {
+                Ok(svc) => (GpuMode::Virgl, Some(svc)),
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "virglrenderer init failed; falling back to software 2D"
+                    );
+                    (GpuMode::Software, None)
+                }
+            }
+        } else {
+            (GpuMode::Software, None)
+        };
+
         Self {
             mem,
             width,
             height,
             sink,
+            mode: actual_mode,
+            virgl,
             resources: HashMap::new(),
+            virgl_res_dims: HashMap::new(),
             scanout_resource: None,
+            scanout_rect: (width, height),
             xrgb_scratch: Vec::new(),
+            completed_fences,
+            pending_fences: VecDeque::new(),
         }
     }
 
-    fn handle_control_chain(&mut self, chain: &AvailChain) -> u32 {
+    fn handle_control_chain(&mut self, chain: &AvailChain) -> (u32, Option<(u32, u32)>) {
         let Some((req, resp_desc)) = read_req_and_resp_desc(self.mem.as_ref(), chain) else {
-            return 0;
+            return (0, None);
         };
         if req.len() < 24 {
-            return write_resp(
+            let w = write_resp(
                 self.mem.as_ref(),
                 resp_desc,
                 RESP_ERR_INVALID_PARAMETER,
+                0,
+                0,
                 &[],
             );
+            return (w, None);
         }
 
         let cmd_type = u32::from_le_bytes(req[0..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(req[4..8].try_into().unwrap());
+        let fence_id = u64::from_le_bytes(req[8..16].try_into().unwrap());
+        let ctx_id = u32::from_le_bytes(req[16..20].try_into().unwrap());
+
+        let (resp_type, payload): (u32, Vec<u8>) = if self.mode == GpuMode::Virgl {
+            self.handle_virgl_cmd(cmd_type, ctx_id, &req)
+        } else {
+            self.handle_2d_cmd(cmd_type, &req)
+        };
+
+        let written = write_resp(
+            self.mem.as_ref(),
+            resp_desc,
+            resp_type,
+            flags,
+            fence_id,
+            &payload,
+        );
+        let fence_req = if self.virgl.is_some() && (flags & VIRTIO_GPU_FLAG_FENCE) != 0 {
+            Some((fence_id as u32, ctx_id))
+        } else {
+            None
+        };
+        (written, fence_req)
+    }
+
+    fn handle_virgl_cmd(&mut self, cmd_type: u32, ctx_id: u32, req: &[u8]) -> (u32, Vec<u8>) {
+        let Some(ref svc) = self.virgl else {
+            return (RESP_ERR_UNSPEC, Vec::new());
+        };
         match cmd_type {
-            CMD_GET_DISPLAY_INFO => {
-                // 24-byte header + 16 * 24-byte pmodes; pmode[0] = (0, 0, width, height, enabled=1)
-                let mut payload = vec![0u8; 16 * 24];
-                payload[8..12].copy_from_slice(&self.width.to_le_bytes());
-                payload[12..16].copy_from_slice(&self.height.to_le_bytes());
-                payload[16..20].copy_from_slice(&1u32.to_le_bytes());
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_DISPLAY_INFO, &payload)
+            CMD_GET_DISPLAY_INFO => (RESP_OK_DISPLAY_INFO, self.display_info_payload()),
+            CMD_GET_CAPSET_INFO => {
+                if req.len() < 28 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let index = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                let capset_id = match index {
+                    0 => 1, // VIRTIO_GPU_CAPSET_VIRGL
+                    1 => 2, // VIRTIO_GPU_CAPSET_VIRGL2
+                    _ => return (RESP_ERR_INVALID_PARAMETER, Vec::new()),
+                };
+                match svc.caps(capset_id) {
+                    Ok(caps) => {
+                        let mut p = [0u8; 16];
+                        p[0..4].copy_from_slice(&caps.capset_id.to_le_bytes());
+                        p[4..8].copy_from_slice(&caps.max_ver.to_le_bytes());
+                        p[8..12].copy_from_slice(&caps.max_size.to_le_bytes());
+                        (RESP_OK_CAPSET_INFO, p.to_vec())
+                    }
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_GET_CAPSET => {
+                if req.len() < 32 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let capset_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                match svc.caps(capset_id) {
+                    Ok(caps) => (RESP_OK_CAPSET, caps.raw),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_CTX_CREATE => {
+                if req.len() < 32 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let nlen = u32::from_le_bytes(req[24..28].try_into().unwrap()) as usize;
+                let name = if req.len() >= 32 + nlen.min(64) {
+                    &req[32..32 + nlen.min(64)]
+                } else {
+                    b"guest"
+                };
+                match svc.ctx_create(ctx_id, name) {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_CTX_DESTROY => match svc.ctx_destroy(ctx_id) {
+                Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                Err(e) => (map_gpu3d_err(e), Vec::new()),
+            },
+            CMD_CTX_ATTACH_RESOURCE => {
+                if req.len() < 28 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                match svc.ctx_attach_resource(ctx_id, res_id) {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_CTX_DETACH_RESOURCE => {
+                if req.len() < 28 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                match svc.ctx_detach_resource(ctx_id, res_id) {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
             }
             CMD_RESOURCE_CREATE_2D => {
                 if req.len() < 40 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                let format = u32::from_le_bytes(req[28..32].try_into().unwrap());
+                let w = u32::from_le_bytes(req[32..36].try_into().unwrap());
+                let h = u32::from_le_bytes(req[36..40].try_into().unwrap());
+                let args = ResourceCreateArgs {
+                    handle: res_id,
+                    target: 2, // PIPE_TEXTURE_2D
+                    format,
+                    bind: 0x0a, // RENDER_TARGET | SAMPLER_VIEW
+                    width: w,
+                    height: h,
+                    depth: 1,
+                    array_size: 1,
+                    last_level: 0,
+                    nr_samples: 0,
+                    flags: 0,
+                };
+                match svc.resource_create(args) {
+                    Ok(()) => {
+                        self.virgl_res_dims.insert(res_id, (w, h));
+                        (RESP_OK_NODATA, Vec::new())
+                    }
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_RESOURCE_CREATE_3D => {
+                if req.len() < 68 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                let args = ResourceCreateArgs {
+                    handle: res_id,
+                    target: u32::from_le_bytes(req[28..32].try_into().unwrap()),
+                    format: u32::from_le_bytes(req[32..36].try_into().unwrap()),
+                    bind: u32::from_le_bytes(req[36..40].try_into().unwrap()),
+                    width: u32::from_le_bytes(req[40..44].try_into().unwrap()),
+                    height: u32::from_le_bytes(req[44..48].try_into().unwrap()),
+                    depth: u32::from_le_bytes(req[48..52].try_into().unwrap()),
+                    array_size: u32::from_le_bytes(req[52..56].try_into().unwrap()),
+                    last_level: u32::from_le_bytes(req[56..60].try_into().unwrap()),
+                    nr_samples: u32::from_le_bytes(req[60..64].try_into().unwrap()),
+                    flags: u32::from_le_bytes(req[64..68].try_into().unwrap()),
+                };
+                match svc.resource_create(args) {
+                    Ok(()) => {
+                        self.virgl_res_dims
+                            .insert(res_id, (args.width, args.height));
+                        (RESP_OK_NODATA, Vec::new())
+                    }
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_RESOURCE_UNREF => {
+                if req.len() < 28 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                match svc.resource_unref(res_id) {
+                    Ok(()) => {
+                        self.virgl_res_dims.remove(&res_id);
+                        if self.scanout_resource == Some(res_id) {
+                            self.scanout_resource = None;
+                        }
+                        (RESP_OK_NODATA, Vec::new())
+                    }
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_RESOURCE_ATTACH_BACKING => {
+                let Some((res_id, entries)) = parse_attach_backing(self.mem.as_ref(), req) else {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                };
+                let mut iovs = Vec::with_capacity(entries.len());
+                for (gpa, len) in entries {
+                    let Ok(slice) = self.mem.get_slice(GuestAddress(gpa), len as usize) else {
+                        return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                    };
+                    iovs.push(libc::iovec {
+                        iov_base: slice.ptr_guard_mut().as_ptr().cast(),
+                        iov_len: len as usize,
+                    });
+                }
+                match svc.attach_iov(res_id, SendIovecs(iovs)) {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_RESOURCE_DETACH_BACKING => {
+                if req.len() < 28 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                match svc.detach_iov(res_id) {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_TRANSFER_TO_HOST_2D => {
+                if req.len() < 56 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let x = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                let y = u32::from_le_bytes(req[28..32].try_into().unwrap());
+                let w = u32::from_le_bytes(req[32..36].try_into().unwrap());
+                let h = u32::from_le_bytes(req[36..40].try_into().unwrap());
+                let offset = u64::from_le_bytes(req[40..48].try_into().unwrap());
+                let res_id = u32::from_le_bytes(req[48..52].try_into().unwrap());
+                let args = Transfer3dArgs {
+                    res_id,
+                    ctx_id: 0,
+                    level: 0,
+                    stride: 0,
+                    layer_stride: 0,
+                    box_: VirglBox {
+                        x,
+                        y,
+                        z: 0,
+                        w,
+                        h,
+                        d: 1,
+                    },
+                    offset,
+                };
+                match svc.transfer_to_host_3d(args) {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_TRANSFER_TO_HOST_3D | CMD_TRANSFER_FROM_HOST_3D => {
+                if req.len() < 72 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let args = Transfer3dArgs {
+                    box_: VirglBox {
+                        x: u32::from_le_bytes(req[24..28].try_into().unwrap()),
+                        y: u32::from_le_bytes(req[28..32].try_into().unwrap()),
+                        z: u32::from_le_bytes(req[32..36].try_into().unwrap()),
+                        w: u32::from_le_bytes(req[36..40].try_into().unwrap()),
+                        h: u32::from_le_bytes(req[40..44].try_into().unwrap()),
+                        d: u32::from_le_bytes(req[44..48].try_into().unwrap()),
+                    },
+                    offset: u64::from_le_bytes(req[48..56].try_into().unwrap()),
+                    res_id: u32::from_le_bytes(req[56..60].try_into().unwrap()),
+                    level: u32::from_le_bytes(req[60..64].try_into().unwrap()),
+                    stride: u32::from_le_bytes(req[64..68].try_into().unwrap()),
+                    layer_stride: u32::from_le_bytes(req[68..72].try_into().unwrap()),
+                    ctx_id,
+                };
+                let res = if cmd_type == CMD_TRANSFER_TO_HOST_3D {
+                    svc.transfer_to_host_3d(args)
+                } else {
+                    svc.transfer_from_host_3d(args)
+                };
+                match res {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_SUBMIT_3D => {
+                if req.len() < 32 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let size = u32::from_le_bytes(req[24..28].try_into().unwrap()) as usize;
+                if size == 0 || size > MAX_SUBMIT_BYTES || req.len() < 32 + size {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                match svc.submit_3d(ctx_id, req[32..32 + size].to_vec()) {
+                    Ok(()) => (RESP_OK_NODATA, Vec::new()),
+                    Err(e) => (map_gpu3d_err(e), Vec::new()),
+                }
+            }
+            CMD_SET_SCANOUT => {
+                if req.len() < 48 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let w = u32::from_le_bytes(req[32..36].try_into().unwrap());
+                let h = u32::from_le_bytes(req[36..40].try_into().unwrap());
+                let scanout_id = u32::from_le_bytes(req[40..44].try_into().unwrap());
+                let res_id = u32::from_le_bytes(req[44..48].try_into().unwrap());
+                if scanout_id != 0 {
+                    return (RESP_ERR_INVALID_SCANOUT_ID, Vec::new());
+                }
+                if res_id == 0 {
+                    self.scanout_resource = None;
+                    return (RESP_OK_NODATA, Vec::new());
+                }
+                if !self.virgl_res_dims.contains_key(&res_id) {
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
+                }
+                self.scanout_resource = Some(res_id);
+                self.scanout_rect = (w, h);
+                (RESP_OK_NODATA, Vec::new())
+            }
+            CMD_RESOURCE_FLUSH => {
+                if req.len() < 44 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                }
+                let res_id = u32::from_le_bytes(req[40..44].try_into().unwrap());
+                let Some(&(rw, rh)) = self.virgl_res_dims.get(&res_id) else {
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
+                };
+                if self.scanout_resource == Some(res_id) {
+                    let (sw, sh) = self.scanout_rect;
+                    let w = if sw > 0 { sw.min(rw) } else { rw };
+                    let h = if sh > 0 { sh.min(rh) } else { rh };
+                    // Slow path: read back rendered 3D scanout to CPU memory for softbuffer.
+                    if let Ok((pw, ph, pixels)) = svc.readback_scanout_xrgb(res_id, w, h) {
+                        self.sink.present_xrgb(pw, ph, &pixels);
+                    }
+                }
+                (RESP_OK_NODATA, Vec::new())
+            }
+            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => (RESP_OK_NODATA, Vec::new()),
+            _ => (RESP_ERR_UNSPEC, Vec::new()),
+        }
+    }
+
+    fn handle_2d_cmd(&mut self, cmd_type: u32, req: &[u8]) -> (u32, Vec<u8>) {
+        match cmd_type {
+            CMD_GET_DISPLAY_INFO => (RESP_OK_DISPLAY_INFO, self.display_info_payload()),
+            CMD_RESOURCE_CREATE_2D => {
+                if req.len() < 40 {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
                 let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
                 let format = u32::from_le_bytes(req[28..32].try_into().unwrap());
                 let w = u32::from_le_bytes(req[32..36].try_into().unwrap());
                 let h = u32::from_le_bytes(req[36..40].try_into().unwrap());
                 if res_id == 0 || w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
                 let Some(bytes) = (w as usize)
                     .checked_mul(h as usize)
                     .and_then(|px| px.checked_mul(4))
                 else {
-                    return write_resp(self.mem.as_ref(), resp_desc, RESP_ERR_OUT_OF_MEMORY, &[]);
+                    return (RESP_ERR_OUT_OF_MEMORY, Vec::new());
                 };
                 if bytes > MAX_RESOURCE_BYTES {
-                    return write_resp(self.mem.as_ref(), resp_desc, RESP_ERR_OUT_OF_MEMORY, &[]);
+                    return (RESP_ERR_OUT_OF_MEMORY, Vec::new());
                 }
                 self.resources.insert(
                     res_id,
@@ -135,210 +525,103 @@ impl VirtioGpu {
                         backing: Vec::new(),
                     },
                 );
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
+                (RESP_OK_NODATA, Vec::new())
             }
             CMD_RESOURCE_UNREF => {
                 if req.len() < 28 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
                 let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
                 if self.resources.remove(&res_id).is_none() {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_RESOURCE_ID,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
                 }
                 if self.scanout_resource == Some(res_id) {
                     self.scanout_resource = None;
                 }
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
+                (RESP_OK_NODATA, Vec::new())
             }
             CMD_SET_SCANOUT => {
                 if req.len() < 48 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
                 let scanout_id = u32::from_le_bytes(req[40..44].try_into().unwrap());
                 let res_id = u32::from_le_bytes(req[44..48].try_into().unwrap());
                 if scanout_id != 0 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_SCANOUT_ID,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_SCANOUT_ID, Vec::new());
                 }
                 if res_id == 0 {
                     self.scanout_resource = None;
-                } else if self.resources.contains_key(&res_id) {
-                    self.scanout_resource = Some(res_id);
-                } else {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_RESOURCE_ID,
-                        &[],
-                    );
+                    return (RESP_OK_NODATA, Vec::new());
                 }
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
+                if !self.resources.contains_key(&res_id) {
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
+                }
+                self.scanout_resource = Some(res_id);
+                (RESP_OK_NODATA, Vec::new())
             }
             CMD_RESOURCE_ATTACH_BACKING => {
-                if req.len() < 32 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
-                }
-                let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
-                let nr_entries = u32::from_le_bytes(req[28..32].try_into().unwrap()) as usize;
-                if nr_entries > MAX_BACKING_ENTRIES || req.len() < 32 + nr_entries * 16 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
-                }
-                let mut entries = Vec::with_capacity(nr_entries);
-                for i in 0..nr_entries {
-                    let off = 32 + i * 16;
-                    let addr = u64::from_le_bytes(req[off..off + 8].try_into().unwrap());
-                    let len = u32::from_le_bytes(req[off + 8..off + 12].try_into().unwrap());
-                    if len > 0 {
-                        let Some(end) = addr.checked_add(u64::from(len) - 1) else {
-                            return write_resp(
-                                self.mem.as_ref(),
-                                resp_desc,
-                                RESP_ERR_INVALID_PARAMETER,
-                                &[],
-                            );
-                        };
-                        if self.mem.check_address(GuestAddress(addr)).is_none()
-                            || self.mem.check_address(GuestAddress(end)).is_none()
-                        {
-                            return write_resp(
-                                self.mem.as_ref(),
-                                resp_desc,
-                                RESP_ERR_INVALID_PARAMETER,
-                                &[],
-                            );
-                        }
-                    }
-                    entries.push((addr, len));
-                }
+                let Some((res_id, entries)) = parse_attach_backing(self.mem.as_ref(), req) else {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
+                };
                 let Some(res) = self.resources.get_mut(&res_id) else {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_RESOURCE_ID,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
                 };
                 res.backing = entries;
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
+                (RESP_OK_NODATA, Vec::new())
             }
             CMD_RESOURCE_DETACH_BACKING => {
                 if req.len() < 28 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
                 let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
                 let Some(res) = self.resources.get_mut(&res_id) else {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_RESOURCE_ID,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
                 };
                 res.backing.clear();
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
+                (RESP_OK_NODATA, Vec::new())
             }
             CMD_TRANSFER_TO_HOST_2D => {
                 if req.len() < 56 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
-                let rx = u32::from_le_bytes(req[24..28].try_into().unwrap());
-                let ry = u32::from_le_bytes(req[28..32].try_into().unwrap());
-                let rw = u32::from_le_bytes(req[32..36].try_into().unwrap());
-                let rh = u32::from_le_bytes(req[36..40].try_into().unwrap());
+                let x = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                let y = u32::from_le_bytes(req[28..32].try_into().unwrap());
+                let w = u32::from_le_bytes(req[32..36].try_into().unwrap());
+                let h = u32::from_le_bytes(req[36..40].try_into().unwrap());
                 let offset = u64::from_le_bytes(req[40..48].try_into().unwrap());
                 let res_id = u32::from_le_bytes(req[48..52].try_into().unwrap());
                 let Some(res) = self.resources.get_mut(&res_id) else {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_RESOURCE_ID,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
                 };
-                if rx.checked_add(rw).is_none_or(|e| e > res.width)
-                    || ry.checked_add(rh).is_none_or(|e| e > res.height)
-                {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                if x.saturating_add(w) > res.width || y.saturating_add(h) > res.height {
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
-                // Copy rows from backing SG list into host resource buffer.
-                let stride = (res.width as u64) * 4;
-                let row_bytes = (rw as usize) * 4;
-                let mut row_buf = vec![0u8; row_bytes];
-                for row in 0..u64::from(rh) {
-                    let src_off = offset.saturating_add(row * stride);
-                    if read_backing(self.mem.as_ref(), &res.backing, src_off, &mut row_buf) {
-                        let dst_off = ((u64::from(ry) + row) * stride + u64::from(rx) * 4) as usize;
-                        if dst_off + row_bytes <= res.pixels.len() {
-                            res.pixels[dst_off..dst_off + row_bytes].copy_from_slice(&row_buf);
-                        }
+                let stride = res.width as usize * 4;
+                let row_bytes = w as usize * 4;
+                for row in 0..h as usize {
+                    let src_off = offset + ((y as usize + row) * stride + x as usize * 4) as u64;
+                    let dst_off = (y as usize + row) * stride + x as usize * 4;
+                    if !read_backing(
+                        self.mem.as_ref(),
+                        &res.backing,
+                        src_off,
+                        &mut res.pixels[dst_off..dst_off + row_bytes],
+                    ) {
+                        return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                     }
                 }
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
+                (RESP_OK_NODATA, Vec::new())
             }
             CMD_RESOURCE_FLUSH => {
                 if req.len() < 44 {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_PARAMETER,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                 }
                 let res_id = u32::from_le_bytes(req[40..44].try_into().unwrap());
                 let Some(res) = self.resources.get(&res_id) else {
-                    return write_resp(
-                        self.mem.as_ref(),
-                        resp_desc,
-                        RESP_ERR_INVALID_RESOURCE_ID,
-                        &[],
-                    );
+                    return (RESP_ERR_INVALID_RESOURCE_ID, Vec::new());
                 };
                 if self.scanout_resource == Some(res_id) {
-                    let is_bgra = res.format <= 4; // 1..=4 are B8G8R8A8 / B8G8R8X8
+                    let is_bgra = res.format <= 4;
                     self.xrgb_scratch.clear();
                     self.xrgb_scratch.reserve(res.pixels.len() / 4);
                     for px in res.pixels.chunks_exact(4) {
@@ -352,13 +635,19 @@ impl VirtioGpu {
                     self.sink
                         .present_xrgb(res.width, res.height, &self.xrgb_scratch);
                 }
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
+                (RESP_OK_NODATA, Vec::new())
             }
-            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => {
-                write_resp(self.mem.as_ref(), resp_desc, RESP_OK_NODATA, &[])
-            }
-            _ => write_resp(self.mem.as_ref(), resp_desc, RESP_ERR_UNSPEC, &[]),
+            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => (RESP_OK_NODATA, Vec::new()),
+            _ => (RESP_ERR_UNSPEC, Vec::new()),
         }
+    }
+
+    fn display_info_payload(&self) -> Vec<u8> {
+        let mut payload = vec![0u8; 16 * 24];
+        payload[8..12].copy_from_slice(&self.width.to_le_bytes());
+        payload[12..16].copy_from_slice(&self.height.to_le_bytes());
+        payload[16..20].copy_from_slice(&1u32.to_le_bytes());
+        payload
     }
 }
 
@@ -368,7 +657,11 @@ impl VirtioDevice for VirtioGpu {
     }
 
     fn features(&self) -> u64 {
-        0
+        if self.mode == GpuMode::Virgl {
+            VIRTIO_GPU_F_VIRGL
+        } else {
+            0
+        }
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
@@ -378,6 +671,9 @@ impl VirtioDevice for VirtioGpu {
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let mut cfg = [0u8; 16];
         cfg[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts = 1
+        if self.mode == GpuMode::Virgl {
+            cfg[12..16].copy_from_slice(&2u32.to_le_bytes()); // num_capsets = 2
+        }
         for (i, byte) in data.iter_mut().enumerate() {
             let idx = offset.saturating_add(i as u64) as usize;
             *byte = cfg.get(idx).copied().unwrap_or(0);
@@ -394,11 +690,31 @@ impl VirtioDevice for VirtioGpu {
         }
         let mut raised = false;
         for chain in chains {
-            let written = if queue_idx == 0 {
+            let (written, fence_req) = if queue_idx == 0 {
                 self.handle_control_chain(&chain)
             } else {
-                0
+                (0, None)
             };
+            if let Some((fence_id, ctx_id)) = fence_req {
+                if let Some(ref svc) = self.virgl {
+                    self.pending_fences.push_back(PendingFence {
+                        fence_id,
+                        head_idx: chain.head_idx,
+                        written,
+                    });
+                    if svc.create_fence(fence_id, ctx_id).is_err() {
+                        if let Some(pf) = self.pending_fences.pop_back() {
+                            if queues[0]
+                                .push_used(self.mem.as_ref(), pf.head_idx, pf.written)
+                                .is_ok()
+                            {
+                                raised = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             if queues[queue_idx]
                 .push_used(self.mem.as_ref(), chain.head_idx, written)
                 .is_ok()
@@ -406,27 +722,92 @@ impl VirtioDevice for VirtioGpu {
                 raised = true;
             }
         }
+        if self.poll(queues) {
+            raised = true;
+        }
+        raised
+    }
+
+    fn poll(&mut self, queues: &mut [VirtQueue]) -> bool {
+        let mut raised = false;
+        let mut done = Vec::new();
+        {
+            let mut cf = self.completed_fences.lock().unwrap();
+            while let Some(fid) = cf.pop_front() {
+                done.push(fid);
+            }
+        }
+        for fid in done {
+            if let Some(pos) = self.pending_fences.iter().position(|p| p.fence_id == fid) {
+                let pf = self.pending_fences.remove(pos).unwrap();
+                if queues[0]
+                    .push_used(self.mem.as_ref(), pf.head_idx, pf.written)
+                    .is_ok()
+                {
+                    raised = true;
+                }
+            }
+        }
         raised
     }
 
     fn reset(&mut self) {
         self.resources.clear();
+        self.virgl_res_dims.clear();
         self.scanout_resource = None;
+        self.pending_fences.clear();
+        self.completed_fences.lock().unwrap().clear();
     }
+}
+
+fn map_gpu3d_err(err: Gpu3dError) -> u32 {
+    match err {
+        Gpu3dError::InvalidContext(_) => RESP_ERR_INVALID_CONTEXT_ID,
+        Gpu3dError::InvalidResource(_) => RESP_ERR_INVALID_RESOURCE_ID,
+        Gpu3dError::ResourceLimit => RESP_ERR_OUT_OF_MEMORY,
+        Gpu3dError::InvalidCommandBuffer => RESP_ERR_INVALID_PARAMETER,
+        _ => RESP_ERR_UNSPEC,
+    }
+}
+
+fn parse_attach_backing(mem: &GuestMemoryMmap, req: &[u8]) -> Option<(u32, Vec<(u64, u32)>)> {
+    if req.len() < 32 {
+        return None;
+    }
+    let res_id = u32::from_le_bytes(req[24..28].try_into().unwrap());
+    let nr = u32::from_le_bytes(req[28..32].try_into().unwrap()) as usize;
+    if nr == 0 || nr > MAX_BACKING_ENTRIES || req.len() < 32 + nr * 16 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(nr);
+    for i in 0..nr {
+        let off = 32 + i * 16;
+        let gpa = u64::from_le_bytes(req[off..off + 8].try_into().unwrap());
+        let len = u32::from_le_bytes(req[off + 8..off + 12].try_into().unwrap());
+        if len == 0 || !mem.check_range(GuestAddress(gpa), len as usize) {
+            return None;
+        }
+        entries.push((gpa, len));
+    }
+    Some((res_id, entries))
 }
 
 fn read_req_and_resp_desc(
     mem: &GuestMemoryMmap,
     chain: &AvailChain,
-) -> Option<(Vec<u8>, Option<crate::queue::ChainDesc>)> {
+) -> Option<(Vec<u8>, Option<ChainDesc>)> {
     let mut req = Vec::new();
     let mut resp_desc = None;
+    let max_req = MAX_SUBMIT_BYTES + 4096;
     for d in &chain.descs {
         if d.is_write {
             if resp_desc.is_none() {
                 resp_desc = Some(*d);
             }
-        } else if d.len > 0 && req.len() < 128 * 1024 {
+        } else if d.len > 0
+            && (d.len as usize) <= max_req
+            && req.len() + (d.len as usize) <= max_req
+        {
             let mut buf = vec![0u8; d.len as usize];
             if mem.read_slice(&mut buf, GuestAddress(d.addr)).is_ok() {
                 req.extend_from_slice(&buf);
@@ -438,8 +819,10 @@ fn read_req_and_resp_desc(
 
 fn write_resp(
     mem: &GuestMemoryMmap,
-    resp_desc: Option<crate::queue::ChainDesc>,
+    resp_desc: Option<ChainDesc>,
     resp_type: u32,
+    flags: u32,
+    fence_id: u64,
     payload: &[u8],
 ) -> u32 {
     let Some(d) = resp_desc else {
@@ -451,6 +834,10 @@ fn write_resp(
     }
     let mut buf = vec![0u8; total];
     buf[0..4].copy_from_slice(&resp_type.to_le_bytes());
+    if (flags & VIRTIO_GPU_FLAG_FENCE) != 0 {
+        buf[4..8].copy_from_slice(&VIRTIO_GPU_FLAG_FENCE.to_le_bytes());
+        buf[8..16].copy_from_slice(&fence_id.to_le_bytes());
+    }
     if !payload.is_empty() {
         buf[24..total].copy_from_slice(payload);
     }
@@ -651,5 +1038,48 @@ mod tests {
         );
         assert_eq!(sink.frame_count(), 1);
         assert_eq!(sink.last_size(), (4, 4));
+    }
+
+    #[test]
+    fn gpu_virgl_capsets_and_bad_3d_cmds() {
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4_0000)]).unwrap());
+        let sink = Arc::new(HeadlessDisplay::new());
+        let mut gpu = VirtioGpu::new_with_mode(mem.clone(), 1080, 1920, sink, GpuMode::Virgl, None);
+        assert_eq!(gpu.features() & VIRTIO_GPU_F_VIRGL, VIRTIO_GPU_F_VIRGL);
+
+        let mut q = VirtQueue::new(64);
+        q.size = 16;
+        q.desc_addr = 0x1000;
+        q.avail_addr = 0x2000;
+        q.used_addr = 0x3000;
+        q.ready = true;
+        let mut queues = [q, VirtQueue::new(16)];
+
+        // Capset info
+        let mut cap_info = [0u8; 28];
+        cap_info[0..4].copy_from_slice(&CMD_GET_CAPSET_INFO.to_le_bytes());
+        assert_eq!(
+            send_cmd(&mut gpu, &mut queues, &mem, 0, &cap_info, 40),
+            RESP_OK_CAPSET_INFO
+        );
+
+        // Bad SUBMIT_3D on missing context
+        let mut bad_sub = [0u8; 36];
+        bad_sub[0..4].copy_from_slice(&CMD_SUBMIT_3D.to_le_bytes());
+        bad_sub[16..20].copy_from_slice(&77u32.to_le_bytes()); // ctx 77 missing
+        bad_sub[24..28].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            send_cmd(&mut gpu, &mut queues, &mem, 1, &bad_sub, 24),
+            RESP_ERR_INVALID_CONTEXT_ID
+        );
+
+        // Bad CTX_DESTROY on missing context
+        let mut bad_destroy = [0u8; 24];
+        bad_destroy[0..4].copy_from_slice(&CMD_CTX_DESTROY.to_le_bytes());
+        bad_destroy[16..20].copy_from_slice(&77u32.to_le_bytes());
+        assert_eq!(
+            send_cmd(&mut gpu, &mut queues, &mem, 2, &bad_destroy, 24),
+            RESP_ERR_INVALID_CONTEXT_ID
+        );
     }
 }

@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 amulator-devices.workspace = true
 amulator-display.workspace = true
+amulator-gpu3d = { path = "../amulator-gpu3d" }
 amulator-net.workspace = true
+libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 vm-memory.workspace = true

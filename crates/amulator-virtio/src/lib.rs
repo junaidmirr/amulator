@@ -10,7 +10,7 @@ pub mod rng;
 
 pub use blk::VirtioBlk;
 pub use device::VirtioDevice;
-pub use gpu::VirtioGpu;
+pub use gpu::{GpuMode, VirtioGpu};
 pub use input::{InputEventHandle, InputKind, VirtioInput};
 pub use mmio::{VirtioMmio, VirtioTransport};
 pub use net::VirtioNet;
