@@ -6,6 +6,7 @@ members = [
     "crates/amulator-display",
     "crates/amulator-net",
     "crates/amulator-virtio",
+    "crates/amulator-gpu3d",
     "crates/amulator-vmm",
     "crates/amulator-cli",
 ]

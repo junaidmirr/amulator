@@ -1,0 +1,17 @@
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=VIRGLRENDERER_LIB_DIR");
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let dist_lib = std::env::var_os("VIRGLRENDERER_LIB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../target/virglrenderer-dist/lib"));
+
+    if dist_lib.exists() {
+        println!("cargo:rustc-link-search=native={}", dist_lib.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dist_lib.display());
+    }
+    println!("cargo:rustc-link-lib=dylib=virglrenderer");
+    #[cfg(target_os = "macos")]
+    println!("cargo:rustc-link-lib=framework=OpenGL");
+}
