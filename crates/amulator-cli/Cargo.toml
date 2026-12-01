@@ -1,0 +1,17 @@
+[package]
+name = "amulator-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "amulator"
+path = "src/main.rs"
+
+[dependencies]
+amulator-hv.workspace = true
+amulator-vmm.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
