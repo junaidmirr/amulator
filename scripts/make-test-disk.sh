@@ -61,6 +61,24 @@ ttyS0::respawn:/sbin/getty -n -l /bin/sh 115200 ttyS0 vt100
 ::shutdown:/bin/umount -a -r
 EOF
 
+# Include af_packet.ko + module metadata in the rootfs so udhcpc works out of the box.
+MODLOOP="${CACHE_DIR}/modloop-virt"
+if command -v unsquashfs >/dev/null 2>&1; then
+    if [[ ! -f "${MODLOOP}" ]]; then
+        echo "Downloading modloop-virt..."
+        curl -fsSL -o "${MODLOOP}" "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/netboot/modloop-virt"
+    fi
+    DISK_MOD_DIR="$(mktemp -d)"
+    unsquashfs -d "${DISK_MOD_DIR}" -no-xattrs -q "${MODLOOP}" \
+        "modules/6.12.115-0-virt/modules.*" \
+        "modules/6.12.115-0-virt/kernel/net/packet/af_packet.ko"
+    mkdir -p "${WORK_DIR}/lib/modules/6.12.115-0-virt/kernel/net/packet"
+    cp "${DISK_MOD_DIR}/modules/6.12.115-0-virt/"modules.* "${WORK_DIR}/lib/modules/6.12.115-0-virt/"
+    cp "${DISK_MOD_DIR}/modules/6.12.115-0-virt/kernel/net/packet/af_packet.ko" \
+        "${WORK_DIR}/lib/modules/6.12.115-0-virt/kernel/net/packet/"
+    rm -rf "${DISK_MOD_DIR}"
+fi
+
 # Create raw sparse image and populate ext4 without root/mount.
 rm -f "${OUT_IMG}"
 dd if=/dev/zero of="${OUT_IMG}" bs=1048576 count=0 seek="${SIZE_MB}" status=none
