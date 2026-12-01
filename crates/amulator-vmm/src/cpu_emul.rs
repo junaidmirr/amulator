@@ -152,17 +152,17 @@ pub fn handle_cr_access<V: Vcpu>(vcpu: &mut V, cr: u8, is_write: bool, gpr: u8) 
     Ok(())
 }
 
-/// Decodes and emulates a simple x86 `MOV` MMIO access at `RIP` against `bus`.
+/// Decodes and emulates x86 MMIO instructions (`MOV`, `MOVZX`, `STOS`, `XCHG`, `TEST`, `OR`, `AND`)
+/// at `RIP` against `bus`.
 pub fn emulate_mmio<V: Vcpu>(
     vcpu: &mut V,
     mem: &GuestMemory,
     bus: &Bus,
     gpa: u64,
-    is_write: bool,
+    _is_write: bool,
 ) -> Result<()> {
     let rip = vcpu.read_reg(Reg::Rip)?;
     let mut insn = [0u8; 15];
-    // Read up to 15 bytes from guest RAM at RIP (identity-mapped or low-mem kernel).
     let read_len = insn.len().min(mem.size().saturating_sub(rip as usize));
     if read_len == 0 {
         return Err(VmmError::UnmappedGpa(gpa));
@@ -173,11 +173,15 @@ pub fn emulate_mmio<V: Vcpu>(
     let mut rex_r = 0u8;
     let mut rex_b = 0u8;
     let mut op_size = 4u8;
+    let mut rep = false;
 
     while idx < read_len {
         let b = insn[idx];
         if b == 0x66 {
             op_size = 2;
+            idx += 1;
+        } else if b == 0xf3 {
+            rep = true;
             idx += 1;
         } else if (0x40..=0x4f).contains(&b) {
             rex_r = (b >> 2) & 1;
@@ -188,50 +192,209 @@ pub fn emulate_mmio<V: Vcpu>(
         }
     }
 
-    if idx + 2 > read_len {
+    if idx >= read_len {
         return Err(VmmError::UnmappedGpa(gpa));
     }
     let opcode = insn[idx];
     idx += 1;
+
+    // Handle string STOS (0xAA / 0xAB) before ModRM instructions.
+    if opcode == 0xaa || opcode == 0xab {
+        let size = if opcode == 0xaa { 1 } else { op_size };
+        let val = vcpu.read_reg(Reg::Rax)? as u32;
+        if !bus.mmio_write(gpa, size, val) {
+            return Err(VmmError::UnmappedGpa(gpa));
+        }
+        let rdi = vcpu.read_reg(Reg::Rdi)?;
+        let df = (vcpu.read_reg(Reg::Rflags)? & (1 << 10)) != 0;
+        let step = u64::from(size);
+        vcpu.write_reg(
+            Reg::Rdi,
+            if df {
+                rdi.wrapping_sub(step)
+            } else {
+                rdi.wrapping_add(step)
+            },
+        )?;
+        if rep {
+            let rcx = vcpu.read_reg(Reg::Rcx)?;
+            let next_rcx = rcx.saturating_sub(1);
+            vcpu.write_reg(Reg::Rcx, next_rcx)?;
+            if next_rcx > 0 {
+                return Ok(());
+            }
+        }
+        vcpu.advance_rip(idx as u64)?;
+        return Ok(());
+    }
+
+    // Two-byte opcode prefix (0x0F): MOVZX (0xB6 / 0xB7)
+    if opcode == 0x0f {
+        if idx + 2 > read_len {
+            return Err(VmmError::UnmappedGpa(gpa));
+        }
+        let op2 = insn[idx];
+        idx += 1;
+        let modrm = insn[idx];
+        idx += 1;
+        idx = skip_modrm_addr(idx, modrm, rex_b, read_len)?;
+        let reg_field = ((modrm >> 3) & 7) | (rex_r << 3);
+        let src_size = match op2 {
+            0xb6 => 1,
+            0xb7 => 2,
+            _ => return Err(VmmError::UnmappedGpa(gpa)),
+        };
+        let raw = bus
+            .mmio_read(gpa, src_size)
+            .ok_or(VmmError::UnmappedGpa(gpa))?;
+        let masked = if src_size == 1 {
+            raw & 0xff
+        } else {
+            raw & 0xffff
+        };
+        vcpu.write_reg(gpr_from_index(reg_field), u64::from(masked))?;
+        vcpu.advance_rip(idx as u64)?;
+        return Ok(());
+    }
+
+    if idx >= read_len {
+        return Err(VmmError::UnmappedGpa(gpa));
+    }
     let modrm = insn[idx];
     idx += 1;
-
-    let mod_bits = (modrm >> 6) & 3;
     let reg_field = ((modrm >> 3) & 7) | (rex_r << 3);
-    let rm_field = (modrm & 7) | (rex_b << 3);
-
-    // Account for SIB + displacement to determine instruction length
-    if mod_bits != 3 && (rm_field & 7) == 4 {
-        idx += 1; // SIB byte
-    }
-    match mod_bits {
-        0 if (rm_field & 7) == 5 => idx += 4, // disp32 / RIP-rel
-        1 => idx += 1,                        // disp8
-        2 => idx += 4,                        // disp32
-        _ => {}
-    }
+    idx = skip_modrm_addr(idx, modrm, rex_b, read_len)?;
 
     match opcode {
         // MOV r/m8, r8 (0x88) | MOV r/m32, r32 (0x89)
-        0x88 | 0x89 if is_write => {
+        0x88 | 0x89 => {
             let size = if opcode == 0x88 { 1 } else { op_size };
             let val = vcpu.read_reg(gpr_from_index(reg_field))? as u32;
             if !bus.mmio_write(gpa, size, val) {
                 return Err(VmmError::UnmappedGpa(gpa));
             }
         }
-        // MOV r8, r/m8 (0x8a) | MOV r32, r/m32 (0x8b)
-        0x8a | 0x8b if !is_write => {
+        // MOV r8, r/m8 (0x8A) | MOV r32, r/m32 (0x8B)
+        0x8a | 0x8b => {
             let size = if opcode == 0x8a { 1 } else { op_size };
             let val = bus.mmio_read(gpa, size).ok_or(VmmError::UnmappedGpa(gpa))?;
             vcpu.write_reg(gpr_from_index(reg_field), u64::from(val))?;
         }
-        // MOV r/m32, imm32 (0xc7)
-        0xc7 if is_write && idx + 4 <= read_len => {
+        // MOV r/m8, imm8 (0xC6)
+        0xc6 if idx < read_len => {
+            let imm = u32::from(insn[idx]);
+            idx += 1;
+            if !bus.mmio_write(gpa, 1, imm) {
+                return Err(VmmError::UnmappedGpa(gpa));
+            }
+        }
+        // MOV r/m32, imm32 (0xC7)
+        0xc7 if idx + 4 <= read_len => {
             let imm = u32::from_le_bytes(insn[idx..idx + 4].try_into().unwrap());
             idx += 4;
             if !bus.mmio_write(gpa, op_size, imm) {
                 return Err(VmmError::UnmappedGpa(gpa));
+            }
+        }
+        // XCHG r/m8, r8 (0x86) | XCHG r/m32, r32 (0x87)
+        0x86 | 0x87 => {
+            let size = if opcode == 0x86 { 1 } else { op_size };
+            let old_mem = bus.mmio_read(gpa, size).ok_or(VmmError::UnmappedGpa(gpa))?;
+            let reg_val = vcpu.read_reg(gpr_from_index(reg_field))? as u32;
+            if !bus.mmio_write(gpa, size, reg_val) {
+                return Err(VmmError::UnmappedGpa(gpa));
+            }
+            vcpu.write_reg(gpr_from_index(reg_field), u64::from(old_mem))?;
+        }
+        // TEST r/m, r (0x84 / 0x85)
+        0x84 | 0x85 => {
+            let size = if opcode == 0x84 { 1 } else { op_size };
+            let mem_val = bus.mmio_read(gpa, size).ok_or(VmmError::UnmappedGpa(gpa))?;
+            let reg_val = vcpu.read_reg(gpr_from_index(reg_field))? as u32;
+            update_logic_flags(vcpu, mem_val & reg_val, size)?;
+        }
+        // OR r/m, r (0x08 / 0x09) | AND r/m, r (0x20 / 0x21)
+        0x08 | 0x09 | 0x20 | 0x21 => {
+            let size = if opcode == 0x08 || opcode == 0x20 {
+                1
+            } else {
+                op_size
+            };
+            let mem_val = bus.mmio_read(gpa, size).ok_or(VmmError::UnmappedGpa(gpa))?;
+            let reg_val = vcpu.read_reg(gpr_from_index(reg_field))? as u32;
+            let res = if opcode == 0x08 || opcode == 0x09 {
+                mem_val | reg_val
+            } else {
+                mem_val & reg_val
+            };
+            if !bus.mmio_write(gpa, size, res) {
+                return Err(VmmError::UnmappedGpa(gpa));
+            }
+            update_logic_flags(vcpu, res, size)?;
+        }
+        // OR r, r/m (0x0A / 0x0B) | AND r, r/m (0x22 / 0x23)
+        0x0a | 0x0b | 0x22 | 0x23 => {
+            let size = if opcode == 0x0a || opcode == 0x22 {
+                1
+            } else {
+                op_size
+            };
+            let mem_val = bus.mmio_read(gpa, size).ok_or(VmmError::UnmappedGpa(gpa))?;
+            let reg_val = vcpu.read_reg(gpr_from_index(reg_field))? as u32;
+            let res = if opcode == 0x0a || opcode == 0x0b {
+                reg_val | mem_val
+            } else {
+                reg_val & mem_val
+            };
+            vcpu.write_reg(gpr_from_index(reg_field), u64::from(res))?;
+            update_logic_flags(vcpu, res, size)?;
+        }
+        // Group 1/3 immediate: 0x80 / 0x81 / 0x83 / 0xF6 / 0xF7
+        0x80 | 0x81 | 0x83 | 0xf6 | 0xf7 => {
+            let subop = (modrm >> 3) & 7;
+            let size = if opcode == 0x80 || opcode == 0xf6 {
+                1
+            } else {
+                op_size
+            };
+            let imm: u32 = match opcode {
+                0x80 | 0xf6 if idx < read_len => {
+                    let v = u32::from(insn[idx]);
+                    idx += 1;
+                    v
+                }
+                0x83 if idx < read_len => {
+                    let v = i32::from(insn[idx] as i8) as u32;
+                    idx += 1;
+                    v
+                }
+                0x81 | 0xf7 if idx + 4 <= read_len => {
+                    let v = u32::from_le_bytes(insn[idx..idx + 4].try_into().unwrap());
+                    idx += 4;
+                    v
+                }
+                _ => return Err(VmmError::UnmappedGpa(gpa)),
+            };
+            let mem_val = bus.mmio_read(gpa, size).ok_or(VmmError::UnmappedGpa(gpa))?;
+            match (opcode, subop) {
+                (0xf6 | 0xf7, 0) => {
+                    update_logic_flags(vcpu, mem_val & imm, size)?;
+                }
+                (0x80 | 0x81 | 0x83, 1) => {
+                    let res = mem_val | imm;
+                    if !bus.mmio_write(gpa, size, res) {
+                        return Err(VmmError::UnmappedGpa(gpa));
+                    }
+                    update_logic_flags(vcpu, res, size)?;
+                }
+                (0x80 | 0x81 | 0x83, 4) => {
+                    let res = mem_val & imm;
+                    if !bus.mmio_write(gpa, size, res) {
+                        return Err(VmmError::UnmappedGpa(gpa));
+                    }
+                    update_logic_flags(vcpu, res, size)?;
+                }
+                _ => return Err(VmmError::UnmappedGpa(gpa)),
             }
         }
         _ => {
@@ -245,6 +408,52 @@ pub fn emulate_mmio<V: Vcpu>(
     }
 
     vcpu.advance_rip(idx as u64)?;
+    Ok(())
+}
+
+fn skip_modrm_addr(mut idx: usize, modrm: u8, rex_b: u8, read_len: usize) -> Result<usize> {
+    let mod_bits = (modrm >> 6) & 3;
+    let rm_field = (modrm & 7) | (rex_b << 3);
+    if mod_bits != 3 && (rm_field & 7) == 4 {
+        idx += 1; // SIB byte
+    }
+    match mod_bits {
+        0 if (rm_field & 7) == 5 => idx += 4,
+        1 => idx += 1,
+        2 => idx += 4,
+        _ => {}
+    }
+    if idx > read_len {
+        return Err(VmmError::InvalidKernel("truncated MMIO instruction"));
+    }
+    Ok(idx)
+}
+
+fn update_logic_flags<V: Vcpu>(vcpu: &mut V, val: u32, size: u8) -> Result<()> {
+    let mask = match size {
+        1 => 0xffu32,
+        2 => 0xffffu32,
+        _ => 0xffff_ffffu32,
+    };
+    let sign_bit = match size {
+        1 => 0x80u32,
+        2 => 0x8000u32,
+        _ => 0x8000_0000u32,
+    };
+    let v = val & mask;
+    let mut rflags = vcpu.read_reg(Reg::Rflags)?;
+    // Clear CF(0), PF(2), ZF(6), SF(7), OF(11)
+    rflags &= !((1 << 0) | (1 << 2) | (1 << 6) | (1 << 7) | (1 << 11));
+    if v == 0 {
+        rflags |= 1 << 6; // ZF
+    }
+    if (v & sign_bit) != 0 {
+        rflags |= 1 << 7; // SF
+    }
+    if (v as u8).count_ones().is_multiple_of(2) {
+        rflags |= 1 << 2; // PF
+    }
+    vcpu.write_reg(Reg::Rflags, rflags)?;
     Ok(())
 }
 
@@ -266,5 +475,148 @@ const fn gpr_from_index(idx: u8) -> Reg {
         13 => Reg::R13,
         14 => Reg::R14,
         _ => Reg::R15,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use amulator_devices::Device;
+    use amulator_hv::{HvError, Segment, SegmentReg, VmExit};
+
+    use super::*;
+
+    struct MockVcpu {
+        regs: [u64; 16],
+        rip: u64,
+        rflags: u64,
+    }
+
+    impl MockVcpu {
+        fn new(rip: u64) -> Self {
+            Self {
+                regs: [0; 16],
+                rip,
+                rflags: 0x2,
+            }
+        }
+    }
+
+    impl Vcpu for MockVcpu {
+        fn run(&mut self) -> amulator_hv::Result<VmExit> {
+            Err(HvError::Unsupported)
+        }
+        fn read_reg(&self, reg: Reg) -> amulator_hv::Result<u64> {
+            Ok(match reg {
+                Reg::Rip => self.rip,
+                Reg::Rflags => self.rflags,
+                Reg::Rax => self.regs[0],
+                Reg::Rcx => self.regs[1],
+                Reg::Rdx => self.regs[2],
+                Reg::Rbx => self.regs[3],
+                Reg::Rsp => self.regs[4],
+                Reg::Rbp => self.regs[5],
+                Reg::Rsi => self.regs[6],
+                Reg::Rdi => self.regs[7],
+                _ => 0,
+            })
+        }
+        fn write_reg(&mut self, reg: Reg, val: u64) -> amulator_hv::Result<()> {
+            match reg {
+                Reg::Rip => self.rip = val,
+                Reg::Rflags => self.rflags = val,
+                Reg::Rax => self.regs[0] = val,
+                Reg::Rcx => self.regs[1] = val,
+                Reg::Rdx => self.regs[2] = val,
+                Reg::Rbx => self.regs[3] = val,
+                Reg::Rsp => self.regs[4] = val,
+                Reg::Rbp => self.regs[5] = val,
+                Reg::Rsi => self.regs[6] = val,
+                Reg::Rdi => self.regs[7] = val,
+                _ => {}
+            }
+            Ok(())
+        }
+        fn set_segment(&mut self, _seg: Segment, _val: SegmentReg) -> amulator_hv::Result<()> {
+            Ok(())
+        }
+        fn configure_real_mode(&mut self) -> amulator_hv::Result<()> {
+            Ok(())
+        }
+        fn configure_protected_mode(&mut self, _: u64, _: u16) -> amulator_hv::Result<()> {
+            Ok(())
+        }
+        fn read_efer(&self) -> amulator_hv::Result<u64> {
+            Ok(0)
+        }
+        fn write_efer(&mut self, _: u64) -> amulator_hv::Result<()> {
+            Ok(())
+        }
+        fn inject_irq(&mut self, _: u8) -> amulator_hv::Result<()> {
+            Ok(())
+        }
+        fn set_irq_window_exit(&mut self, _: bool) -> amulator_hv::Result<()> {
+            Ok(())
+        }
+        fn is_interrupt_window_open(&self) -> amulator_hv::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    struct MockMmio(u32);
+    impl Device for MockMmio {
+        fn mmio_read(&mut self, _addr: u64, _size: u8) -> u32 {
+            self.0
+        }
+        fn mmio_write(&mut self, _addr: u64, _size: u8, val: u32) {
+            self.0 = val;
+        }
+    }
+
+    #[test]
+    fn mmio_decoder_handles_mov_movzx_xchg_test_or_and_stos() {
+        let mut mem = GuestMemory::new(4096).unwrap();
+        let dev = Arc::new(Mutex::new(MockMmio(0x1234_5678)));
+        let mut bus = Bus::new();
+        bus.register_mmio(0xfee0_0000, 0x1000, dev.clone());
+
+        // 1. movzx eax, byte ptr [rbx] -> 0x0f 0xb6 0x03
+        mem.write_bytes(0x100, &[0x0f, 0xb6, 0x03]).unwrap();
+        let mut vcpu = MockVcpu::new(0x100);
+        emulate_mmio(&mut vcpu, &mem, &bus, 0xfee0_0020, false).unwrap();
+        assert_eq!(vcpu.read_reg(Reg::Rax).unwrap(), 0x78);
+        assert_eq!(vcpu.read_reg(Reg::Rip).unwrap(), 0x103);
+
+        // 2. xchg [rbx], eax -> 0x87 0x03
+        mem.write_bytes(0x200, &[0x87, 0x03]).unwrap();
+        vcpu.write_reg(Reg::Rip, 0x200).unwrap();
+        vcpu.write_reg(Reg::Rax, 0x0000_00ff).unwrap();
+        emulate_mmio(&mut vcpu, &mem, &bus, 0xfee0_0020, true).unwrap();
+        assert_eq!(vcpu.read_reg(Reg::Rax).unwrap(), 0x1234_5678);
+        assert_eq!(dev.lock().unwrap().0, 0xff);
+
+        // 3. or dword ptr [rbx], 0x100 -> 0x81 0x0b 0x00 0x01 0x00 0x00
+        mem.write_bytes(0x300, &[0x81, 0x0b, 0x00, 0x01, 0x00, 0x00])
+            .unwrap();
+        vcpu.write_reg(Reg::Rip, 0x300).unwrap();
+        emulate_mmio(&mut vcpu, &mem, &bus, 0xfee0_0020, true).unwrap();
+        assert_eq!(dev.lock().unwrap().0, 0x1ff);
+
+        // 4. test dword ptr [rbx], 0x200 -> 0xf7 0x03 0x00 0x02 0x00 0x00 (sets ZF)
+        mem.write_bytes(0x400, &[0xf7, 0x03, 0x00, 0x02, 0x00, 0x00])
+            .unwrap();
+        vcpu.write_reg(Reg::Rip, 0x400).unwrap();
+        emulate_mmio(&mut vcpu, &mem, &bus, 0xfee0_0020, false).unwrap();
+        assert_ne!(vcpu.read_reg(Reg::Rflags).unwrap() & (1 << 6), 0);
+
+        // 5. stosd -> 0xab
+        mem.write_bytes(0x500, &[0xab]).unwrap();
+        vcpu.write_reg(Reg::Rip, 0x500).unwrap();
+        vcpu.write_reg(Reg::Rax, 0xdead_beef).unwrap();
+        vcpu.write_reg(Reg::Rdi, 0xfee0_00b0).unwrap();
+        emulate_mmio(&mut vcpu, &mem, &bus, 0xfee0_00b0, true).unwrap();
+        assert_eq!(dev.lock().unwrap().0, 0xdead_beef);
+        assert_eq!(vcpu.read_reg(Reg::Rdi).unwrap(), 0xfee0_00b4);
     }
 }

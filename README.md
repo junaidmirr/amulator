@@ -19,8 +19,11 @@ cargo build --workspace
 # Run the real-mode and 64-bit long-mode hello guests
 ./target/debug/amulator run-test --mode both
 
+# Download Alpine Linux test kernel + initramfs (x86_64)
+./scripts/fetch-test-kernel.sh
+
 # Boot an x86_64 Linux bzImage kernel to serial console
-./target/debug/amulator boot --kernel path/to/bzImage --initrd path/to/initrd.img
+./target/debug/amulator boot --kernel target/alpine/vmlinuz-virt --initrd target/alpine/initramfs-virt --cmdline "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr"
 ```
 
 ### Tests & Benchmark

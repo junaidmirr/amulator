@@ -162,6 +162,24 @@ impl HvfVcpu {
         ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_LDTR_BASE, 0)?;
         ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_LDTR_LIMIT, 0)?;
         ffi::vmx_write_vmcs(self.id, ffi::VMCS_GUEST_LDTR_AR, 0x10000)?;
+
+        // Enable native MSRs for fast 64-bit syscall/TLS/TSC execution (matches QEMU HVF).
+        for msr in [
+            0x0000_0010, // IA32_TSC
+            0x0000_0174, // SYSENTER_CS
+            0x0000_0175, // SYSENTER_ESP
+            0x0000_0176, // SYSENTER_EIP
+            0xc000_0081, // STAR
+            0xc000_0082, // LSTAR
+            0xc000_0083, // CSTAR
+            0xc000_0084, // SFMASK
+            0xc000_0100, // FS_BASE
+            0xc000_0101, // GS_BASE
+            0xc000_0102, // KERNEL_GS_BASE
+            0xc000_0103, // TSC_AUX
+        ] {
+            let _ = ffi::vcpu_enable_native_msr(self.id, msr, true);
+        }
         Ok(())
     }
 }

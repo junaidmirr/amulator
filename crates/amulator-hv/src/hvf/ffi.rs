@@ -136,6 +136,7 @@ extern "C" {
     fn hv_vcpu_run(vcpu: HvVcpuId) -> HvReturn;
     fn hv_vcpu_read_register(vcpu: HvVcpuId, reg: u32, value: *mut u64) -> HvReturn;
     fn hv_vcpu_write_register(vcpu: HvVcpuId, reg: u32, value: u64) -> HvReturn;
+    fn hv_vcpu_enable_native_msr(vcpu: HvVcpuId, msr: u32, enable: bool) -> HvReturn;
     fn hv_vmx_vcpu_read_vmcs(vcpu: HvVcpuId, field: u32, value: *mut u64) -> HvReturn;
     fn hv_vmx_vcpu_write_vmcs(vcpu: HvVcpuId, field: u32, value: u64) -> HvReturn;
     fn hv_vmx_read_capability(field: u32, value: *mut u64) -> HvReturn;
@@ -198,6 +199,12 @@ pub fn vcpu_read_register(vcpu: HvVcpuId, reg: u32) -> Result<u64> {
 pub fn vcpu_write_register(vcpu: HvVcpuId, reg: u32, val: u64) -> Result<()> {
     // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
     let rc = unsafe { hv_vcpu_write_register(vcpu, reg, val) };
+    HvError::check_hvf(rc)
+}
+
+pub fn vcpu_enable_native_msr(vcpu: HvVcpuId, msr: u32, enable: bool) -> Result<()> {
+    // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
+    let rc = unsafe { hv_vcpu_enable_native_msr(vcpu, msr, enable) };
     HvError::check_hvf(rc)
 }
 
