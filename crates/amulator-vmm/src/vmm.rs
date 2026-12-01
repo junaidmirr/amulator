@@ -5,11 +5,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use amulator_devices::{
-    Bus, Lapic, Pic8259, Pit8254, Uart8250, COM1_IRQ, COM1_PORT, LAPIC_BASE, LAPIC_SIZE, PIT_IRQ,
+    Bus, Lapic, PciHostBridge, Pic8259, Pit8254, Uart8250, COM1_IRQ, COM1_PORT, LAPIC_BASE,
+    LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
 };
 use amulator_hv::{Hypervisor, MemPerm, Reg, Vcpu, Vm, VmExit};
 use amulator_net::{NetBackend, PortForward, SlirpBackend};
-use amulator_virtio::{VirtioBlk, VirtioDevice, VirtioMmio, VirtioNet, VirtioRng, VirtioTransport};
+use amulator_virtio::{
+    VirtioBlk, VirtioDevice, VirtioMmio, VirtioNet, VirtioPci, VirtioRng, VirtioTransport,
+};
 use tracing::{debug, warn};
 
 use crate::boot::{
@@ -51,6 +54,15 @@ const VIRTIO_BLK_IRQ: u8 = 6;
 const VIRTIO_NET_ADDR: u64 = 0xd000_2000;
 const VIRTIO_NET_IRQ: u8 = 7;
 
+const VIRTIO_PCI_BAR_BASE: u32 = 0xd100_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportKind {
+    #[default]
+    Mmio,
+    Pci,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskConfig {
     pub path: PathBuf,
@@ -62,6 +74,7 @@ pub struct BootConfig {
     pub ram_size: usize,
     pub disk: Option<DiskConfig>,
     pub net_forwards: Vec<PortForward>,
+    pub transport: TransportKind,
 }
 
 impl Default for BootConfig {
@@ -70,6 +83,7 @@ impl Default for BootConfig {
             ram_size: DEFAULT_LINUX_RAM_SIZE,
             disk: None,
             net_forwards: Vec::new(),
+            transport: TransportKind::Mmio,
         }
     }
 }
@@ -80,7 +94,8 @@ struct PlatformDevices {
     pic: Arc<Mutex<Pic8259>>,
     pit: Arc<Mutex<Pit8254>>,
     lapic: Arc<Mutex<Lapic>>,
-    virtio_devs: Vec<(u8, Arc<Mutex<VirtioMmio>>)>,
+    pci: Arc<Mutex<PciHostBridge>>,
+    virtio_devs: Vec<(u8, Arc<Mutex<dyn VirtioTransport>>)>,
 }
 
 impl PlatformDevices {
@@ -90,12 +105,14 @@ impl PlatformDevices {
         let pic = Arc::new(Mutex::new(Pic8259::new()));
         let pit = Arc::new(Mutex::new(Pit8254::new()));
         let lapic = Arc::new(Mutex::new(Lapic::new()));
+        let pci = Arc::new(Mutex::new(PciHostBridge::new()));
 
         bus.register_pio(COM1_PORT, 8, uart.clone());
         bus.register_pio(0x20, 2, pic.clone());
         bus.register_pio(0xa0, 2, pic.clone());
         bus.register_pio(0x40, 4, pit.clone());
         bus.register_pio(0x61, 1, pit.clone());
+        bus.register_pio(PCI_CONFIG_ADDR_PORT, 8, pci.clone());
         bus.register_mmio(LAPIC_BASE, LAPIC_SIZE, lapic.clone());
 
         Self {
@@ -104,14 +121,23 @@ impl PlatformDevices {
             pic,
             pit,
             lapic,
+            pci,
             virtio_devs: Vec::new(),
         }
     }
 
-    fn register_virtio(&mut self, addr: u64, irq: u8, dev: Box<dyn VirtioDevice>) {
+    fn register_virtio_mmio(&mut self, addr: u64, irq: u8, dev: Box<dyn VirtioDevice>) {
         let mmio = Arc::new(Mutex::new(VirtioMmio::new(dev)));
         self.bus.register_mmio(addr, VIRTIO_MMIO_SIZE, mmio.clone());
         self.virtio_devs.push((irq, mmio));
+    }
+
+    fn register_virtio_pci(&mut self, slot: u8, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>) {
+        let pci_dev = Arc::new(Mutex::new(VirtioPci::new(dev, bar0, irq)));
+        self.pci.lock().unwrap().add_device(slot, pci_dev.clone());
+        self.bus
+            .register_mmio(u64::from(bar0), VIRTIO_MMIO_SIZE, pci_dev.clone());
+        self.virtio_devs.push((irq, pci_dev));
     }
 
     fn has_pending_irq(&self, rx: Option<&mpsc::Receiver<Vec<u8>>>) -> bool {
@@ -405,7 +431,7 @@ pub fn boot_linux_with_config<H: Hypervisor>(
     }
 
     let mut full_cmdline = cmdline.to_string();
-    if !cmdline.contains("virtio_mmio.device=") {
+    if config.transport == TransportKind::Mmio && !cmdline.contains("virtio_mmio.device=") {
         full_cmdline.push_str(&format!(
             " virtio_mmio.device=4K@0x{VIRTIO_MMIO_BASE:x}:{VIRTIO_RNG_IRQ}"
         ));
@@ -440,8 +466,18 @@ pub fn boot_linux_with_config<H: Hypervisor>(
     };
 
     let mut devs = PlatformDevices::new(serial_out);
-    devs.register_virtio(
+    let mut register_virtio =
+        |slot: u8, mmio_addr: u64, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>| match config
+            .transport
+        {
+            TransportKind::Mmio => devs.register_virtio_mmio(mmio_addr, irq, dev),
+            TransportKind::Pci => devs.register_virtio_pci(slot, bar0, irq, dev),
+        };
+
+    register_virtio(
+        1,
         VIRTIO_MMIO_BASE,
+        VIRTIO_PCI_BAR_BASE,
         VIRTIO_RNG_IRQ,
         Box::new(VirtioRng::new(mem.mmap())),
     );
@@ -453,7 +489,13 @@ pub fn boot_linux_with_config<H: Hypervisor>(
             .map_err(VmmError::Alloc)?;
         let blk = VirtioBlk::new(mem.mmap(), file, disk.read_only).map_err(VmmError::Alloc)?;
         blk.set_waker(waker_fn.clone());
-        devs.register_virtio(VIRTIO_BLK_ADDR, VIRTIO_BLK_IRQ, Box::new(blk));
+        register_virtio(
+            2,
+            VIRTIO_BLK_ADDR,
+            VIRTIO_PCI_BAR_BASE + 0x1000,
+            VIRTIO_BLK_IRQ,
+            Box::new(blk),
+        );
     }
     let net_backend: Box<dyn NetBackend> = match SlirpBackend::new(&config.net_forwards) {
         Ok(mut slirp) => {
@@ -465,8 +507,10 @@ pub fn boot_linux_with_config<H: Hypervisor>(
             Box::new(amulator_net::LoopbackBackend::new())
         }
     };
-    devs.register_virtio(
+    register_virtio(
+        3,
         VIRTIO_NET_ADDR,
+        VIRTIO_PCI_BAR_BASE + 0x2000,
         VIRTIO_NET_IRQ,
         Box::new(VirtioNet::new(mem.mmap(), net_backend)),
     );

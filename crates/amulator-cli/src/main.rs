@@ -8,6 +8,7 @@ use amulator_hv::{HvfHypervisor, Hypervisor};
 use amulator_net::PortForward;
 use amulator_vmm::{
     boot_linux_with_config, run_hello_guest, BootConfig, DiskConfig, GuestMode, StopReason,
+    TransportKind,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -18,6 +19,34 @@ use tracing_subscriber::EnvFilter;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(clap::Args)]
+struct BootArgs {
+    /// Path to Linux x86_64 bzImage.
+    #[arg(long)]
+    kernel: PathBuf,
+    /// Optional path to initrd / initramfs image.
+    #[arg(long)]
+    initrd: Option<PathBuf>,
+    /// Optional raw disk image for virtio-blk (/dev/vda).
+    #[arg(long)]
+    disk: Option<PathBuf>,
+    /// Attach disk read-only.
+    #[arg(long)]
+    ro: bool,
+    /// Guest RAM size (e.g. 256M, 512M, 1G).
+    #[arg(long, default_value = "256M")]
+    ram: String,
+    /// Host-to-guest port forward (e.g. tcp:5555-:5555).
+    #[arg(long = "forward")]
+    forwards: Vec<String>,
+    /// VirtIO transport (mmio or pci).
+    #[arg(long, value_enum, default_value_t = TransportArg::Mmio)]
+    transport: TransportArg,
+    /// Kernel command line.
+    #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
+    cmdline: String,
 }
 
 #[derive(Subcommand)]
@@ -31,29 +60,7 @@ enum Commands {
         mode: ModeArg,
     },
     /// Boot an x86_64 Linux bzImage kernel to a serial console.
-    Boot {
-        /// Path to Linux x86_64 bzImage.
-        #[arg(long)]
-        kernel: PathBuf,
-        /// Optional path to initrd / initramfs image.
-        #[arg(long)]
-        initrd: Option<PathBuf>,
-        /// Optional raw disk image for virtio-blk (/dev/vda).
-        #[arg(long)]
-        disk: Option<PathBuf>,
-        /// Attach disk read-only.
-        #[arg(long)]
-        ro: bool,
-        /// Guest RAM size (e.g. 256M, 512M, 1G).
-        #[arg(long, default_value = "256M")]
-        ram: String,
-        /// Host-to-guest port forward (e.g. tcp:5555-:5555).
-        #[arg(long = "forward")]
-        forwards: Vec<String>,
-        /// Kernel command line.
-        #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
-        cmdline: String,
-    },
+    Boot(BootArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -61,6 +68,12 @@ enum ModeArg {
     Real,
     Long,
     Both,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TransportArg {
+    Mmio,
+    Pci,
 }
 
 fn main() -> Result<()> {
@@ -72,15 +85,7 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Doctor => run_doctor(),
         Commands::RunTest { mode } => run_test(mode),
-        Commands::Boot {
-            kernel,
-            initrd,
-            disk,
-            ro,
-            ram,
-            forwards,
-            cmdline,
-        } => run_boot(kernel, initrd, disk, ro, &ram, &forwards, cmdline),
+        Commands::Boot(args) => run_boot(args),
     }
 }
 
@@ -169,38 +174,39 @@ fn parse_ram_size(spec: &str) -> Result<usize> {
     val.checked_mul(mult).context("RAM size overflows usize")
 }
 
-fn run_boot(
-    kernel_path: PathBuf,
-    initrd_path: Option<PathBuf>,
-    disk_path: Option<PathBuf>,
-    read_only: bool,
-    ram_spec: &str,
-    forward_specs: &[String],
-    cmdline: String,
-) -> Result<()> {
+fn run_boot(args: BootArgs) -> Result<()> {
     let hv = HvfHypervisor::new();
     if !hv.is_supported() {
         bail!("Hypervisor.framework is not supported on this host (kern.hv_support != 1)");
     }
 
-    let ram_size = parse_ram_size(ram_spec)?;
-    let net_forwards = forward_specs
+    let ram_size = parse_ram_size(&args.ram)?;
+    let net_forwards = args
+        .forwards
         .iter()
         .map(|s| PortForward::parse(s).map_err(anyhow::Error::from))
         .collect::<Result<Vec<_>>>()?;
-    let kernel = std::fs::read(&kernel_path)
-        .with_context(|| format!("failed to read kernel {}", kernel_path.display()))?;
-    let initrd = match initrd_path {
+    let kernel = std::fs::read(&args.kernel)
+        .with_context(|| format!("failed to read kernel {}", args.kernel.display()))?;
+    let initrd = match args.initrd {
         Some(ref p) => Some(
             std::fs::read(p).with_context(|| format!("failed to read initrd {}", p.display()))?,
         ),
         None => None,
     };
-    let disk = disk_path.map(|path| DiskConfig { path, read_only });
+    let disk = args.disk.map(|path| DiskConfig {
+        path,
+        read_only: args.ro,
+    });
+    let transport = match args.transport {
+        TransportArg::Mmio => TransportKind::Mmio,
+        TransportArg::Pci => TransportKind::Pci,
+    };
     let config = BootConfig {
         ram_size,
         disk,
         net_forwards,
+        transport,
     };
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -223,7 +229,7 @@ fn run_boot(
         &hv,
         &kernel,
         initrd.as_deref(),
-        &cmdline,
+        &args.cmdline,
         &config,
         Box::new(io::stdout()),
         Some(&rx),
