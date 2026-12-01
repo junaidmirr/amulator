@@ -54,6 +54,12 @@ struct BootArgs {
     /// Run without opening a GUI window (HeadlessDisplay sink).
     #[arg(long)]
     headless: bool,
+    /// Wait for the guest shell prompt, run commands, power off, and exit.
+    #[arg(long)]
+    exec: Option<String>,
+    /// Read commands from a script file, run at the guest shell prompt, power off, and exit.
+    #[arg(long)]
+    script: Option<PathBuf>,
     /// Kernel command line.
     #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
     cmdline: String,
@@ -70,7 +76,7 @@ enum Commands {
         mode: ModeArg,
     },
     /// Boot an x86_64 Linux bzImage kernel to a serial console.
-    Boot(BootArgs),
+    Boot(Box<BootArgs>),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -95,7 +101,7 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Doctor => run_doctor(),
         Commands::RunTest { mode } => run_test(mode),
-        Commands::Boot(args) => run_boot(args),
+        Commands::Boot(args) => run_boot(*args),
     }
 }
 
@@ -250,23 +256,41 @@ fn run_boot(args: BootArgs) -> Result<()> {
         display_height,
     };
 
+    let exec_script = if let Some(ref p) = args.script {
+        Some(
+            std::fs::read_to_string(p)
+                .with_context(|| format!("failed to read script {}", p.display()))?,
+        )
+    } else {
+        args.exec.clone()
+    };
+
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut stdin = io::stdin().lock();
-        let mut buf = [0u8; 64];
-        while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 {
-                break;
+    if exec_script.is_none() {
+        let stdin_tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if stdin_tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
             }
-            if tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+        });
+    }
 
-    let _tty_guard = RawTerminalGuard::enter();
+    let _tty_guard = if exec_script.is_none() {
+        Some(RawTerminalGuard::enter())
+    } else {
+        None
+    };
 
-    if args.headless {
+    let console_out = Box::new(ConsoleObserver::new(tx.clone(), exec_script.clone()));
+
+    if args.headless || exec_script.is_some() {
         let sink = Arc::new(HeadlessDisplay::new());
         let stats = boot_linux_with_display(
             &hv,
@@ -274,7 +298,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
             initrd.as_deref(),
             &args.cmdline,
             &config,
-            Box::new(io::stdout()),
+            console_out,
             Some(&rx),
             Some(sink),
             None,
@@ -300,7 +324,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
                 initrd.as_deref(),
                 &vmm_cmdline,
                 &config,
-                Box::new(io::stdout()),
+                console_out,
                 Some(&rx),
                 Some(vmm_sink.clone()),
                 Some(input_rx),
@@ -413,5 +437,68 @@ impl Drop for RawTerminalGuard {
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
             }
         }
+    }
+}
+
+struct ConsoleObserver {
+    tail: String,
+    hinted: bool,
+    exec_script: Option<String>,
+    exec_sent: bool,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl ConsoleObserver {
+    fn new(tx: mpsc::Sender<Vec<u8>>, exec_script: Option<String>) -> Self {
+        Self {
+            tail: String::new(),
+            hinted: false,
+            exec_script,
+            exec_sent: false,
+            tx,
+        }
+    }
+}
+
+impl io::Write for ConsoleObserver {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut out = io::stdout().lock();
+        out.write_all(buf)?;
+        out.flush()?;
+
+        self.tail.push_str(&String::from_utf8_lossy(buf));
+        if self.tail.len() > 2048 {
+            let cut = self.tail.len() - 1024;
+            let start = self
+                .tail
+                .char_indices()
+                .find(|(i, _)| *i >= cut)
+                .map_or(self.tail.len(), |(i, _)| i);
+            self.tail.drain(..start);
+        }
+
+        if !self.hinted
+            && (self.tail.contains("Mounting root: failed")
+                || self.tail.contains("Mounting boot media: failed"))
+        {
+            self.hinted = true;
+            eprintln!(
+                "\n[amulator hint] Guest failed to mount root; for ext4 disks use --initrd target/alpine/initramfs-ext4"
+            );
+        }
+
+        if !self.exec_sent && (self.tail.ends_with("~ # ") || self.tail.ends_with("/ # ")) {
+            if let Some(script) = self.exec_script.take() {
+                self.exec_sent = true;
+                let payload = format!("{script}\npoweroff -f\n");
+                let _ = self.tx.send(payload.into_bytes());
+            }
+        }
+
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().lock().flush()
     }
 }
