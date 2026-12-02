@@ -5,7 +5,7 @@
 //! host-clock-paced null sink if no audio device is present (e.g. CI).
 
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -27,8 +27,8 @@ pub struct HostAudio {
     pub playback_peak_abs: AtomicU16,
     pub capture_samples: AtomicU64,
     pub host_clock_paced: AtomicBool,
-    _out_stream: Option<Stream>,
-    _in_stream: Option<Stream>,
+    out_stream: Mutex<Option<Stream>>,
+    in_stream: Mutex<Option<Stream>>,
 }
 
 /// Snapshot of audio counters for `--stats` and tests.
@@ -55,8 +55,8 @@ impl HostAudio {
             playback_peak_abs: AtomicU16::new(0),
             capture_samples: AtomicU64::new(0),
             host_clock_paced: AtomicBool::new(false),
-            _out_stream: None,
-            _in_stream: None,
+            out_stream: Mutex::new(None),
+            in_stream: Mutex::new(None),
         })
     }
 
@@ -64,7 +64,7 @@ impl HostAudio {
     /// Never fails VM startup: logs a warning and falls back to silence/null pacing on error.
     pub fn open(enable_mic: bool) -> Arc<Self> {
         let host = cpal::default_host();
-        let mut shared = Arc::new(Self {
+        let shared = Arc::new(Self {
             playback_ring: SampleRing::new(RING_CAPACITY_SAMPLES),
             capture_ring: SampleRing::new(RING_CAPACITY_SAMPLES),
             playback_active: AtomicBool::new(false),
@@ -73,8 +73,8 @@ impl HostAudio {
             playback_peak_abs: AtomicU16::new(0),
             capture_samples: AtomicU64::new(0),
             host_clock_paced: AtomicBool::new(false),
-            _out_stream: None,
-            _in_stream: None,
+            out_stream: Mutex::new(None),
+            in_stream: Mutex::new(None),
         });
 
         let out_stream = Self::try_open_output(&host, &shared);
@@ -84,18 +84,16 @@ impl HostAudio {
             None
         };
 
-        if let Some(inner) = Arc::get_mut(&mut shared) {
-            inner
-                .host_clock_paced
-                .store(out_stream.is_some(), Ordering::Relaxed);
-            inner._out_stream = out_stream;
-            inner._in_stream = in_stream;
-        }
+        shared
+            .host_clock_paced
+            .store(out_stream.is_some(), Ordering::Relaxed);
+        *shared.out_stream.lock().unwrap() = out_stream;
+        *shared.in_stream.lock().unwrap() = in_stream;
         shared
     }
 
     pub fn set_output_playing(&self, playing: bool) {
-        if let Some(ref s) = self._out_stream {
+        if let Some(ref s) = *self.out_stream.lock().unwrap() {
             if playing {
                 let _ = s.play();
             } else {
