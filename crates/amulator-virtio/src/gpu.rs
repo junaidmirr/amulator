@@ -1,10 +1,13 @@
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use amulator_display::DisplaySink;
 use amulator_gpu3d::{
-    Gpu3dError, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBox, VirglService,
-    MAX_SUBMIT_BYTES,
+    Gpu3dError, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBox, VirglLogCallback,
+    VirglService, MAX_SUBMIT_BYTES,
 };
 use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 
@@ -19,7 +22,7 @@ const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
 
 const MAX_DIM: u32 = 4096;
 const MAX_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BACKING_ENTRIES: usize = 4096;
+const MAX_BACKING_ENTRIES: usize = 65536;
 
 // VirtIO GPU commands
 const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
@@ -91,6 +94,8 @@ pub struct VirtioGpu {
     xrgb_scratch: Vec<u32>,
     completed_fences: Arc<Mutex<VecDeque<u32>>>,
     pending_fences: VecDeque<PendingFence>,
+    trace: Option<Arc<Mutex<std::fs::File>>>,
+    trace_t0: Instant,
 }
 
 impl VirtioGpu {
@@ -111,17 +116,59 @@ impl VirtioGpu {
         mode: GpuMode,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
+        Self::new_with_options(mem, width, height, sink, mode, waker, None)
+    }
+
+    pub fn new_with_options(
+        mem: Arc<GuestMemoryMmap>,
+        width: u32,
+        height: u32,
+        sink: Arc<dyn DisplaySink>,
+        mode: GpuMode,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        trace_path: Option<&Path>,
+    ) -> Self {
+        let trace_t0 = Instant::now();
+        let trace = trace_path.and_then(|p| match std::fs::File::create(p) {
+            Ok(f) => Some(Arc::new(Mutex::new(f))),
+            Err(e) => {
+                tracing::warn!(?e, path = %p.display(), "failed to create --gpu-trace file");
+                None
+            }
+        });
         let completed_fences = Arc::new(Mutex::new(VecDeque::new()));
         let (actual_mode, virgl) = if mode == GpuMode::Virgl {
             let cf = completed_fences.clone();
             let w = waker;
+            let tf = trace.clone();
             let cb: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |fence_id| {
+                if let Some(ref f) = tf {
+                    if let Ok(mut guard) = f.lock() {
+                        let _ = writeln!(
+                            guard,
+                            "[{:.3}ms] FENCE_CB fence_id={fence_id}",
+                            trace_t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                }
                 cf.lock().unwrap().push_back(fence_id);
                 if let Some(ref wake) = w {
                     wake();
                 }
             });
-            match VirglService::start(cb) {
+            let log_cb: Option<VirglLogCallback> = trace.clone().map(|tf| {
+                let cb: VirglLogCallback = Arc::new(move |level, msg| {
+                    if let Ok(mut guard) = tf.lock() {
+                        let _ = writeln!(
+                            guard,
+                            "[{:.3}ms] VIRGL_LOG level={level} {msg}",
+                            trace_t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                });
+                cb
+            });
+            match VirglService::start_with_log(cb, log_cb) {
                 Ok(svc) => (GpuMode::Virgl, Some(svc)),
                 Err(err) => {
                     tracing::warn!(
@@ -149,6 +196,8 @@ impl VirtioGpu {
             xrgb_scratch: Vec::new(),
             completed_fences,
             pending_fences: VecDeque::new(),
+            trace,
+            trace_t0,
         }
     }
 
@@ -186,6 +235,7 @@ impl VirtioGpu {
                 "virtio-gpu command error"
             );
         }
+        self.trace_cmd(cmd_type, flags, fence_id, ctx_id, &req, resp_type);
 
         let written = write_resp(
             self.mem.as_ref(),
@@ -195,11 +245,12 @@ impl VirtioGpu {
             fence_id,
             &payload,
         );
-        let fence_req = if self.virgl.is_some() && (flags & VIRTIO_GPU_FLAG_FENCE) != 0 {
-            Some((fence_id as u32, ctx_id))
-        } else {
-            None
-        };
+        let fence_req =
+            if self.virgl.is_some() && resp_type < 0x1200 && (flags & VIRTIO_GPU_FLAG_FENCE) != 0 {
+                Some((fence_id as u32, ctx_id))
+            } else {
+                None
+            };
         (written, fence_req)
     }
 
@@ -719,6 +770,11 @@ impl VirtioDevice for VirtioGpu {
                                 raised = true;
                             }
                         }
+                    } else {
+                        self.trace_msg(format_args!(
+                            "FENCE_CREATE fence_id={fence_id} ctx_id={ctx_id} pending={}",
+                            self.pending_fences.len()
+                        ));
                     }
                     continue;
                 }
@@ -746,13 +802,25 @@ impl VirtioDevice for VirtioGpu {
             }
         }
         for fid in done {
-            if let Some(pos) = self.pending_fences.iter().position(|p| p.fence_id == fid) {
-                let pf = self.pending_fences.remove(pos).unwrap();
-                if queues[0]
-                    .push_used(self.mem.as_ref(), pf.head_idx, pf.written)
-                    .is_ok()
-                {
-                    raised = true;
+            // virglrenderer's write_fence(fid) signals all fences up to and including `fid`.
+            let mut idx = 0;
+            while idx < self.pending_fences.len() {
+                if self.pending_fences[idx].fence_id <= fid {
+                    let pf = self.pending_fences.remove(idx).unwrap();
+                    self.trace_msg(format_args!(
+                        "FENCE_SIGNAL fence_id={} (via {fid}) head={} remaining={}",
+                        pf.fence_id,
+                        pf.head_idx,
+                        self.pending_fences.len()
+                    ));
+                    if queues[0]
+                        .push_used(self.mem.as_ref(), pf.head_idx, pf.written)
+                        .is_ok()
+                    {
+                        raised = true;
+                    }
+                } else {
+                    idx += 1;
                 }
             }
         }
@@ -765,6 +833,105 @@ impl VirtioDevice for VirtioGpu {
         self.scanout_resource = None;
         self.pending_fences.clear();
         self.completed_fences.lock().unwrap().clear();
+    }
+}
+
+impl VirtioGpu {
+    fn trace_msg(&self, args: std::fmt::Arguments<'_>) {
+        if let Some(ref tf) = self.trace {
+            if let Ok(mut guard) = tf.lock() {
+                let _ = writeln!(
+                    guard,
+                    "[{:.3}ms] {args}",
+                    self.trace_t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+    }
+
+    fn trace_cmd(
+        &self,
+        cmd_type: u32,
+        flags: u32,
+        fence_id: u64,
+        ctx_id: u32,
+        req: &[u8],
+        resp_type: u32,
+    ) {
+        if self.trace.is_none() {
+            return;
+        }
+        let u32_at = |off: usize| -> u32 {
+            req.get(off..off + 4)
+                .and_then(|s| s.try_into().ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0)
+        };
+        let name = match cmd_type {
+            CMD_GET_DISPLAY_INFO => "GET_DISPLAY_INFO",
+            CMD_RESOURCE_CREATE_2D => "RESOURCE_CREATE_2D",
+            CMD_RESOURCE_UNREF => "RESOURCE_UNREF",
+            CMD_SET_SCANOUT => "SET_SCANOUT",
+            CMD_RESOURCE_FLUSH => "RESOURCE_FLUSH",
+            CMD_TRANSFER_TO_HOST_2D => "TRANSFER_TO_HOST_2D",
+            CMD_RESOURCE_ATTACH_BACKING => "ATTACH_BACKING",
+            CMD_RESOURCE_DETACH_BACKING => "DETACH_BACKING",
+            CMD_GET_CAPSET_INFO => "GET_CAPSET_INFO",
+            CMD_GET_CAPSET => "GET_CAPSET",
+            CMD_CTX_CREATE => "CTX_CREATE",
+            CMD_CTX_DESTROY => "CTX_DESTROY",
+            CMD_CTX_ATTACH_RESOURCE => "CTX_ATTACH_RESOURCE",
+            CMD_CTX_DETACH_RESOURCE => "CTX_DETACH_RESOURCE",
+            CMD_RESOURCE_CREATE_3D => "RESOURCE_CREATE_3D",
+            CMD_TRANSFER_TO_HOST_3D => "TRANSFER_TO_HOST_3D",
+            CMD_TRANSFER_FROM_HOST_3D => "TRANSFER_FROM_HOST_3D",
+            CMD_SUBMIT_3D => "SUBMIT_3D",
+            CMD_UPDATE_CURSOR => "UPDATE_CURSOR",
+            CMD_MOVE_CURSOR => "MOVE_CURSOR",
+            _ => "UNKNOWN",
+        };
+        match cmd_type {
+            CMD_RESOURCE_CREATE_3D => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} res={} target={} fmt={} bind=0x{:x} size={}x{}x{} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(24), u32_at(28), u32_at(32), u32_at(36), u32_at(40), u32_at(44), u32_at(48)
+            )),
+            CMD_RESOURCE_CREATE_2D => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} res={} fmt={} size={}x{} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(24), u32_at(28), u32_at(32), u32_at(36)
+            )),
+            CMD_RESOURCE_UNREF | CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE
+            | CMD_RESOURCE_DETACH_BACKING => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} res={} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(24)
+            )),
+            CMD_RESOURCE_ATTACH_BACKING => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} res={} nr_entries={} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(24), u32_at(28)
+            )),
+            CMD_SET_SCANOUT => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} scanout={} res={} size={}x{} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(40), u32_at(44), u32_at(32), u32_at(36)
+            )),
+            CMD_RESOURCE_FLUSH => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} res={} size={}x{} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(40), u32_at(32), u32_at(36)
+            )),
+            CMD_TRANSFER_TO_HOST_2D => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} res={} size={}x{} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(48), u32_at(32), u32_at(36)
+            )),
+            CMD_TRANSFER_TO_HOST_3D | CMD_TRANSFER_FROM_HOST_3D => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} res={} size={}x{}x{} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(56), u32_at(36), u32_at(40), u32_at(44)
+            )),
+            CMD_SUBMIT_3D => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} size={} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}",
+                u32_at(24)
+            )),
+            _ => self.trace_msg(format_args!(
+                "CMD {name}(0x{cmd_type:x}) ctx={ctx_id} flags=0x{flags:x} fence={fence_id} resp=0x{resp_type:x}"
+            )),
+        }
     }
 }
 

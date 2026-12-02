@@ -56,6 +56,9 @@ struct BootArgs {
     /// GPU rendering mode (software 2D or virgl 3D).
     #[arg(long, value_enum, default_value_t = GpuArg::Software)]
     gpu: GpuArg,
+    /// Write virtio-gpu command/fence/virglrenderer trace to a file.
+    #[arg(long)]
+    gpu_trace: Option<PathBuf>,
     /// Run without opening a GUI window (HeadlessDisplay sink).
     #[arg(long)]
     headless: bool,
@@ -273,6 +276,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
         display_width,
         display_height,
         gpu_mode,
+        gpu_trace: args.gpu_trace.clone(),
         print_stats: args.stats,
     };
 

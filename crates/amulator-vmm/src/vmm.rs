@@ -84,6 +84,7 @@ pub struct BootConfig {
     pub display_width: u32,
     pub display_height: u32,
     pub gpu_mode: GpuMode,
+    pub gpu_trace: Option<PathBuf>,
     pub print_stats: bool,
 }
 
@@ -98,6 +99,7 @@ impl Default for BootConfig {
             display_width: 1080,
             display_height: 1920,
             gpu_mode: GpuMode::Software,
+            gpu_trace: None,
             print_stats: false,
         }
     }
@@ -704,13 +706,14 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             base_mmio,
             base_bar,
             12,
-            Box::new(VirtioGpu::new_with_mode(
+            Box::new(VirtioGpu::new_with_options(
                 mem.mmap(),
                 config.display_width,
                 config.display_height,
                 sink,
                 config.gpu_mode,
                 Some(waker_fn.clone()),
+                config.gpu_trace.as_deref(),
             )),
         );
         let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);

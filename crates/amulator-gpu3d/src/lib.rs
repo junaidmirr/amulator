@@ -133,6 +133,11 @@ extern "C" {
         iovec_cnt: u32,
     ) -> c_int;
     fn virgl_renderer_create_fence(client_fence_id: c_int, ctx_id: u32) -> c_int;
+    fn virgl_set_log_callback(
+        cb: Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void)>,
+        user_data: *mut c_void,
+        free_cb: Option<unsafe extern "C" fn(*mut c_void)>,
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -253,7 +258,8 @@ mod cgl {
 
 struct CookieState {
     fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
-    pending_fences: std::sync::atomic::AtomicUsize,
+    last_created_fence: std::sync::atomic::AtomicU32,
+    last_signaled_fence: std::sync::atomic::AtomicU32,
     root_gl_ctx: std::sync::atomic::AtomicPtr<c_void>,
 }
 
@@ -263,11 +269,9 @@ unsafe extern "C" fn write_fence(cookie: *mut c_void, fence: u32) {
     }
     // SAFETY: `cookie` is a `Box<CookieState>` owned by `VirglRenderer` until `cleanup`.
     let state = unsafe { &*(cookie as *const CookieState) };
-    let _ = state.pending_fences.fetch_update(
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-        |n| Some(n.saturating_sub(1)),
-    );
+    state
+        .last_signaled_fence
+        .store(fence, std::sync::atomic::Ordering::Release);
     (state.fence_cb)(fence);
 }
 
@@ -298,6 +302,30 @@ pub struct VirglCaps {
     pub raw: Vec<u8>,
 }
 
+pub type VirglLogCallback = Arc<dyn Fn(i32, &str) + Send + Sync>;
+
+unsafe extern "C" fn virgl_log_trampoline(
+    log_level: c_int,
+    message: *const c_char,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() || message.is_null() {
+        return;
+    }
+    // SAFETY: `user_data` is a `Box<VirglLogCallback>` freed by `free_log_trampoline`.
+    let cb = unsafe { &*(user_data as *const VirglLogCallback) };
+    // SAFETY: `message` is a valid NUL-terminated C string from virglrenderer.
+    let msg = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+    cb(log_level, msg.trim_end());
+}
+
+unsafe extern "C" fn free_log_trampoline(user_data: *mut c_void) {
+    if !user_data.is_null() {
+        // SAFETY: `user_data` was allocated with `Box::into_raw` in `VirglRenderer`.
+        unsafe { drop(Box::from_raw(user_data as *mut VirglLogCallback)) };
+    }
+}
+
 /// Safe RAII handle to `virglrenderer` (must be used only on the thread that created it).
 pub struct VirglRenderer {
     cookie: *mut CookieState,
@@ -306,6 +334,24 @@ pub struct VirglRenderer {
 
 impl VirglRenderer {
     pub fn init_with_fence(fence_cb: Arc<dyn Fn(u32) + Send + Sync>) -> Result<Self, Gpu3dError> {
+        Self::init_with_callbacks(fence_cb, None)
+    }
+
+    pub fn init_with_callbacks(
+        fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
+        log_cb: Option<VirglLogCallback>,
+    ) -> Result<Self, Gpu3dError> {
+        if let Some(cb) = log_cb {
+            let raw = Box::into_raw(Box::new(cb));
+            // SAFETY: `raw` is freed via `free_log_trampoline` when replaced or at process exit.
+            unsafe {
+                virgl_set_log_callback(
+                    Some(virgl_log_trampoline),
+                    raw.cast(),
+                    Some(free_log_trampoline),
+                );
+            }
+        }
         #[cfg(target_os = "macos")]
         let cb = VirglRendererCallbacks {
             version: 1,
@@ -325,7 +371,8 @@ impl VirglRenderer {
 
         let cookie = Box::into_raw(Box::new(CookieState {
             fence_cb,
-            pending_fences: std::sync::atomic::AtomicUsize::new(0),
+            last_created_fence: std::sync::atomic::AtomicU32::new(0),
+            last_signaled_fence: std::sync::atomic::AtomicU32::new(0),
             root_gl_ctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         }));
         let callbacks = Box::into_raw(Box::new(cb));
@@ -367,10 +414,14 @@ impl VirglRenderer {
     fn has_pending_fences(&self) -> bool {
         // SAFETY: `self.cookie` is valid until `Drop`.
         unsafe {
-            (*self.cookie)
-                .pending_fences
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
+            let s = &*self.cookie;
+            let created = s
+                .last_created_fence
+                .load(std::sync::atomic::Ordering::Acquire);
+            let signaled = s
+                .last_signaled_fence
+                .load(std::sync::atomic::Ordering::Acquire);
+            created != signaled
         }
     }
 }
@@ -630,19 +681,12 @@ impl RenderState {
         // SAFETY: `self.renderer.cookie` is valid on the render thread.
         unsafe {
             (*self.renderer.cookie)
-                .pending_fences
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                .last_created_fence
+                .store(fence_id, std::sync::atomic::Ordering::Release);
         }
         // SAFETY: `virgl_renderer_init` succeeded; `fence_id` is passed as `client_fence_id`.
         let rc = unsafe { virgl_renderer_create_fence(fence_id as c_int, ctx_id) };
         if rc != 0 {
-            unsafe {
-                let _ = (*self.renderer.cookie).pending_fences.fetch_update(
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                    |n| Some(n.saturating_sub(1)),
-                );
-            }
             return Err(Gpu3dError::Virgl(rc));
         }
         // SAFETY: poll immediately in case fence already completed synchronously.
@@ -740,12 +784,19 @@ pub struct VirglService {
 
 impl VirglService {
     pub fn start(fence_cb: Arc<dyn Fn(u32) + Send + Sync>) -> Result<Self, Gpu3dError> {
+        Self::start_with_log(fence_cb, None)
+    }
+
+    pub fn start_with_log(
+        fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
+        log_cb: Option<VirglLogCallback>,
+    ) -> Result<Self, Gpu3dError> {
         let (tx, rx) = mpsc::channel::<RenderMsg>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), Gpu3dError>>(1);
         let thread = thread::Builder::new()
             .name("amulator-virgl".to_string())
             .spawn(move || {
-                let renderer = match VirglRenderer::init_with_fence(fence_cb) {
+                let renderer = match VirglRenderer::init_with_callbacks(fence_cb, log_cb) {
                     Ok(r) => {
                         let _ = init_tx.send(Ok(()));
                         r

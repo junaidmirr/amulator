@@ -11,15 +11,19 @@ Measured on macOS Intel (`x86_64`, `hw.cpufrequency=2000000000`) with `amulator 
 
 ## Before / After Comparison
 
-| Metric | Software (`--gpu software`, `HWACCEL=0`) | VirGL (`--gpu virgl`, `HWACCEL=1`) |
+| Metric | Software (`--gpu software`, `HWACCEL=0`, `1080x1920`) | VirGL (`--gpu virgl`, `HWACCEL=1`, `1280x768`) |
 | --- | --- | --- |
 | SurfaceFlinger GLES renderer | `Google SwiftShader, OpenGL ES 3.0` | `Red Hat, virgl, OpenGL ES 3.0 Mesa 19.3.5` |
-| Boot to `sys.boot_completed=1` | `24.95s` | `12s – 28s` (clean boots) |
-| Idle host CPU (home screen) | `16.9% – 18.1%` of 1 core | `1.1% – 1.6%` of 1 core (`GRALLOC=gbm`) |
-| Settings scroll (`dumpsys gfxinfo`) | `105` frames in `5.73s` (`~18.3 fps`), `100%` jank, `50th=73ms, 90th=93ms, 99th=121ms`, `178.9%` CPU | Blocked on `GRALLOC=gbm` by guest `drm_hwcomposer` (`could not create drm fb -22` -> `Failed to squash all -114` -> `sync_wait` on `surfaceflinger: 0`). With `GRALLOC=drm`: `8` frames (`50th=81ms, 90th=150ms`), `200.1%` CPU (`Illegal resource` in `RenderThread`). |
+| Boot to `sys.boot_completed=1` | `24.95s` | `25.02s` |
+| Idle host CPU (home screen) | `16.9% – 18.1%` of 1 core | `1.1% – 1.6%` of 1 core (home screen); `39.2%` after Settings |
+| Settings scroll (`dumpsys gfxinfo`) | `105` frames in `5.73s` (`~18.3 fps`), `100%` jank, `50th=73ms, 90th=93ms, 95th=101ms, 99th=121ms`, `178.9%` CPU | `161` frames in `6.83s` (`~23.6 fps`), `57.76%` jank (`93/161`), `50th=21ms, 90th=93ms, 95th=133ms, 99th=150ms`, `136.0%` CPU |
+| Fences (`--gpu-trace`) | N/A | `3210` created, `3210` signaled (`0` stuck) |
+| `Illegal resource` errors | N/A | `0` |
 
-## Known Remaining Guest/Host Issues (Deferred Beyond Phase 5b)
+> [!NOTE]
+> The `1280x768` resolution in `--gpu virgl` comes from Android-x86's `init.sh` (`video=${video:-1280x768}` for `*DRM*emulated`). With `MAX_BACKING_ENTRIES = 65536` and cumulative fence signaling (`fence_id <= fid`), `Settings` opens and scrolls cleanly with zero stuck fences and zero `Illegal resource` errors.
 
-1. **`drm_hwcomposer` + `gralloc.gbm` `sync_wait` hang**: On Android-x86 9.0-r2 (`Linux 4.19` `virtio-gpu`), `hwc-platform-drm-generic` fails `drmModeAddFB2` (`-22` / `EINVAL`) on `gralloc.gbm` buffers and `hwc-drm-compositor-worker` fails GL squash (`-114` / `EALREADY`), leaving a `surfaceflinger` release fence unsignaled (`fence active: 1 / 0`) when launching `Settings`.
-2. **Cross-context shared resource lookup (`Illegal resource`)**: Under `GRALLOC=drm` / `RenderThread`, `virglrenderer` occasionally reports `VIRGL_ERROR_CTX_ILLEGAL_RESOURCE` on `TRANSFER3D` / `CREATE_OBJECT` across shared DRM prime buffers.
-3. **Slow-path scanout readback**: `CMD_RESOURCE_FLUSH` currently uses `virgl_renderer_transfer_read_iov` to CPU memory for `softbuffer` (`IOSurface`/Metal zero-copy is deferred to a later phase).
+## Known Remaining Quirks (Deferred Beyond Phase 5b)
+
+1. **Apple OpenGL 4.1 Core GLSL compiler**: Some `virglrenderer` TGSI-to-GLSL shaders emit `vec4(temp0).xxxx .x`, causing `vrend_compile_shader: Illegal shader 0` (`337` `CMD_SUBMIT_3D` `0x1200` errors during Settings scroll). Switching to ANGLE (Metal backend) in a future phase will eliminate Apple desktop GLSL quirks.
+2. **Slow-path scanout readback**: `CMD_RESOURCE_FLUSH` currently uses `virgl_renderer_transfer_read_iov` to CPU memory for `softbuffer` (`IOSurface`/Metal zero-copy is deferred to a later phase).
