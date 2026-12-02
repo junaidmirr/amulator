@@ -1,8 +1,9 @@
 //! Display sink abstraction and `winit` + `softbuffer` CPU window backend.
 
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -71,6 +72,9 @@ struct Framebuffer {
 pub struct WindowDisplaySink {
     fb: Arc<Mutex<Framebuffer>>,
     frames: AtomicU64,
+    iosurface_frames: AtomicU64,
+    xrgb_frames: AtomicU64,
+    debug_overlay: AtomicBool,
     proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
 }
 
@@ -91,8 +95,23 @@ impl WindowDisplaySink {
                 iosurface_id: None,
             })),
             frames: AtomicU64::new(0),
+            iosurface_frames: AtomicU64::new(0),
+            xrgb_frames: AtomicU64::new(0),
+            debug_overlay: AtomicBool::new(false),
             proxy: Mutex::new(None),
         })
+    }
+
+    pub fn set_debug_overlay(&self, enabled: bool) {
+        self.debug_overlay.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn iosurface_frame_count(&self) -> u64 {
+        self.iosurface_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn xrgb_frame_count(&self) -> u64 {
+        self.xrgb_frames.load(Ordering::Relaxed)
     }
 
     pub fn request_quit(&self) {
@@ -113,6 +132,7 @@ impl DisplaySink for WindowDisplaySink {
             fb.pixels.extend_from_slice(pixels);
         }
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.xrgb_frames.fetch_add(1, Ordering::Relaxed);
         if let Some(ref p) = *self.proxy.lock().unwrap() {
             let _ = p.send_event(UserEvent::Redraw);
         }
@@ -126,6 +146,7 @@ impl DisplaySink for WindowDisplaySink {
             fb.iosurface_id = Some(iosurface_id);
         }
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.iosurface_frames.fetch_add(1, Ordering::Relaxed);
         if let Some(ref p) = *self.proxy.lock().unwrap() {
             let _ = p.send_event(UserEvent::Redraw);
         }
@@ -162,6 +183,8 @@ where
         surface: None,
         win_w: width.max(1),
         win_h: height.max(1),
+        fps_t0: Instant::now(),
+        fps_last_frames: 0,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
@@ -176,6 +199,8 @@ struct App {
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     win_w: u32,
     win_h: u32,
+    fps_t0: Instant,
+    fps_last_frames: u64,
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -265,6 +290,24 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl App {
     fn draw_frame(&mut self) {
+        if self.sink.debug_overlay.load(Ordering::Relaxed) {
+            let elapsed = self.fps_t0.elapsed().as_secs_f64();
+            if elapsed >= 0.5 {
+                let total = self.sink.frame_count();
+                let delta = total.saturating_sub(self.fps_last_frames);
+                let fps = delta as f64 / elapsed;
+                let io = self.sink.iosurface_frame_count();
+                let xr = self.sink.xrgb_frame_count();
+                if let Some(ref win) = self.window {
+                    win.set_title(&format!(
+                        "{} — {fps:.1} fps | {total} frames (iosurface={io}, xrgb={xr})",
+                        self.title
+                    ));
+                }
+                self.fps_last_frames = total;
+                self.fps_t0 = Instant::now();
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             let iosurface_id = self.sink.fb.lock().unwrap().iosurface_id;
@@ -325,6 +368,7 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32) {
     }
     #[link(name = "objc")]
     extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
     }
@@ -349,6 +393,16 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32) {
             std::mem::transmute(objc_msgSend as *const ());
         let set_contents: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
             std::mem::transmute(objc_msgSend as *const ());
+        let call_void: extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let call_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let ca_tx = objc_getClass(c"CATransaction".as_ptr());
+        if !ca_tx.is_null() {
+            call_void(ca_tx, sel_registerName(c"begin".as_ptr()));
+            call_bool(ca_tx, sel_registerName(c"setDisableActions:".as_ptr()), 1);
+        }
         let sel_wants = sel_registerName(c"setWantsLayer:".as_ptr());
         set_wants_layer(ns_view, sel_wants, 1);
         let sel_layer = sel_registerName(c"layer".as_ptr());
@@ -356,6 +410,9 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32) {
         if !layer.is_null() {
             let sel_contents = sel_registerName(c"setContents:".as_ptr());
             set_contents(layer, sel_contents, surface);
+        }
+        if !ca_tx.is_null() {
+            call_void(ca_tx, sel_registerName(c"commit".as_ptr()));
         }
         CFRelease(surface);
     }

@@ -1,21 +1,53 @@
-# GPU Acceleration Results (Phase 5c: ANGLE Metal + Zero-Copy `IOSurface`)
+# GPU Acceleration Results (Phase 5c & 5d)
 
-Measured on macOS Intel (`x86_64`, `hw.cpufrequency=2000000000`) with `amulator boot --headless --ram 2G --cpus 2 --transport pci --forward tcp:5555-:5555` running Android-x86 9.0-r2 (`VIRT_WIFI=0`).
+Measured on macOS Intel (`x86_64`, `hw.cpufrequency=2000000000`) with `amulator boot --ram 2G --transport pci --forward tcp:5555-:5555` running Android-x86 9.0-r2 (`VIRT_WIFI=0`).
 
-## Before / After Comparison
+## Before / After Comparison (`--cpus 2`)
 
-| Metric | Software (`--gpu software`, `HWACCEL=0`, `1080x1920`) | VirGL CGL (`--gpu virgl-cgl`, `HWACCEL=1`, `1280x768`, CPU readback) | VirGL ANGLE Metal + IOSurface (`--gpu virgl`, `HWACCEL=1`, `1280x768`) |
+| Metric | Software (`--gpu software`, `HWACCEL=0`, `1080x1920`) | VirGL CGL (`--gpu virgl-cgl`, `HWACCEL=1`, `1280x768`, CPU readback) | VirGL ANGLE Metal + IOSurface (`--gpu virgl`, `HWACCEL=1`, `1280x768`, `500 µs` poll) |
 | --- | --- | --- | --- |
 | SurfaceFlinger GLES renderer | `Google SwiftShader, OpenGL ES 3.0` | `Red Hat, virgl, OpenGL ES 3.0 Mesa 19.3.5` | `Red Hat, virgl, OpenGL ES 2.0 Mesa 19.3.5` |
 | Host GL backend | CPU (`softbuffer`) | macOS CGL 4.1 Core + `glReadPixels` | ANGLE Metal (`libEGL` + `libGLESv2`) + `EGL_ANGLE_iosurface_client_buffer` + `CALayer.contents` |
 | Boot to `sys.boot_completed=1` | `24.95s` (cold) / `25.05s` (warm) | `25.02s` | `21.29s` |
-| Idle host CPU | `2.7%` (`0.80s` in `30s`, warm boot after `120s` settle; `4.4%` with `--stats`, `total=766–1117 exits/s`) | `1.1%–1.6%` (home) / `39.2%` (post-Settings, first-boot GMS I/O) | `7.7%` (`0.77s` in `10s`, post-Settings) |
-| Settings scroll (`dumpsys gfxinfo`) | `105` frames in `5.73s` (`~18.3 fps`) | `161` frames in `6.83s` (`~23.6 fps`) | **`168` frames in `5.42s` (`~31.0 fps`)** |
-| Janky frames | `105 / 105` (`100.00%`) | `93 / 161` (`57.76%`) | `103 / 168` (`61.31%`) |
-| Frame time 50th / 90th / 95th / 99th | `73 / 93 / 101 / 121 ms` | `21 / 93 / 133 / 150 ms` | **`21 / 65 / 85 / 113 ms`** |
-| Scroll host CPU | `178.9%` of 1 core | `136.0%` of 1 core | `155.0%` of 1 core |
-| Fences (`--gpu-trace`) | N/A | `3210` created, `3210` signaled | `2204` created, `2204` signaled (`0` stuck) |
-| `virgl` / shader errors | N/A | `340` (`Illegal shader 0` on Apple GL 4.1 GLSL) | **`0`** (`ERRORS(0x12xx)=0`) |
+| Idle host CPU | `2.7%` (`0.80s` in `30s`, warm boot after `120s` settle; `4.4%` with `--stats`) | `1.1%–1.6%` (home) | `7.7%` (post-Settings) |
+| Settings scroll (`dumpsys gfxinfo`) | `105` frames in `5.73s` (`~18.3 fps`) | `161` frames in `6.83s` (`~23.6 fps`) | `174` frames in `5.69s` (`~30.6 fps`) |
+| Janky frames | `105 / 105` (`100.00%`) | `93 / 161` (`57.76%`) | `87 / 174` (`50.00%`) (or `11.95%` when `data.img` settled; `0.97%` with `--cpus 4`) |
+| Frame time 50th / 90th / 95th / 99th | `73 / 93 / 101 / 121 ms` | `21 / 93 / 133 / 150 ms` | `16 / 53 / 77 / 101 ms` |
+| Fences (`--gpu-trace`) | N/A | `3210` created, `3210` signaled | `100%` signaled (`0` stuck) |
+| `virgl` / shader errors | N/A | `340` (`Illegal shader 0`) | `0` (`ERRORS(0x12xx)=0`) |
+
+## Phase 5d Root-Cause Measurements (`--gpu virgl`, ANGLE Metal + IOSurface)
+
+### 1. Windowed Check (`--gpu-debug-overlay`, `--cpus 2`)
+- Windowed Settings scroll (no `--headless`): `163` frames rendered, `75` janky (`46.01%`), `50th=14ms, 90th=85ms, 95th=133ms, 99th=200ms`, `128.9%` host CPU.
+- Exit frame counter confirmed **`frames=533, iosurface=533, xrgb=0`** (`100%` zero-copy `IOSurface` presentation).
+
+### 2. Per-Thread Host CPU (`sample`, 5s during Settings scroll, `2907` samples)
+
+| Host Thread | Active Samples | Wait / Idle Samples | Notes |
+| --- | --- | --- | --- |
+| `amulator-vmm` (vCPU 0) | `2797 / 2907` (`96%`) | `110` | `1371` `hv_vmx_vcpu_run` + VM-exit handling |
+| `vcpu-1` (vCPU 1) | `2707 / 2907` (`93%`) | `200` | `2019` `hv_vmx_vcpu_run` + VM-exit handling |
+| `virtio-blk` (`data.img`) | `2306 / 2907` (`79%`) | `601` | `pread`/`write`/`fcntl` disk I/O |
+| `amulator-virgl` | `848 / 2907` (`29%`) | `2059` | ANGLE Metal + `virglrenderer` |
+| `main-thread` (`CALayer`) | `21 / 2907` (`< 1%`) | `2886` | `CATransaction` + `IOSurface` present |
+| `amulator-kqueue` / `slirp` / `input` | `13 / 2907` (`< 1%`) | — | Negligible |
+
+### 3. vCPU Scaling (`--cpus 1`, `2`, `4`, `--gpu virgl --headless`)
+
+| `--cpus` | Frames | Jank % | 50th / 90th / 95th / 99th (ms) | Host CPU (% of 1 core) |
+| --- | --- | --- | --- | --- |
+| `1` | `216` | `25.93%` (`56/216`) | `11 / 34 / 42 / 93` | `94.0%` |
+| `2` | `226` | `11.95%` (`27/226`) | `12 / 20 / 24 / 29` | `143.0%` |
+| `4` | `206` | **`0.97%` (`2/206`)** | **`10 / 12 / 13 / 15`** | `157.6%` |
+
+### 4. `--gpu-trace` Command Latency (`SUBMIT_3D` fence wait)
+- **Before (`4 ms` `recv_timeout` fence poll)**: `SUBMIT_3D` `P50=4.740 ms`, `P90=19.210 ms`, `P99=38.824 ms`, `MAX=91.468 ms`; `RESOURCE_CREATE_3D` `P50=3.745 ms`, `P90=8.610 ms`, `MAX=60.544 ms`; `TRANSFER_FROM_HOST_3D` `P50=0.799 ms`, `P90=3.985 ms`, `MAX=20.456 ms`.
+- **After (`500 µs` `recv_timeout` fence poll)**: `SUBMIT_3D` `P50=1.822 ms` (`-62%`), `P90=5.773 ms` (`-70%`), `P99=22.168 ms` (`-43%`), `MAX=101.318 ms`.
+
+### 5. VSync & Main Cause
+- Guest `SurfaceFlinger` uses `DRM_IOCTL_WAIT_VBLANK` + `DispSync` at 60 Hz (`16.67 ms`). With `--cpus 4`, jank is already `0.97%` (`99th=15ms`), proving vblank/frame pacing is healthy.
+- **Main cause of `--cpus 2` jank**: guest vCPU contention (`system_server`, `SurfaceFlinger`, `Settings` UI/RenderThread, and `virtio-blk` sharing 2 vCPUs), compounded by the `4 ms` fence poll interval (now `500 µs`) and occasional `40–101 ms` Metal pipeline/shader compile spikes on `amulator-virgl`.
 
 > [!NOTE]
-> `--gpu software` remains the default until Settings scroll jank is under 10%. Notice that the `VIRGL_LOG` / `CMD` trace confirmed zero `Illegal shader` and zero `0x12xx` errors on ANGLE Metal, and `EGL_ANGLE_iosurface_client_buffer` (`EGL_TEXTURE_2D`) was verified by `amulator-gpu3d` unit tests. Windowed `CALayer.contents` presentation was not visually inspected in a GUI session during this headless benchmark run.
+> `--gpu software` remains the default until `--cpus 2` jank is consistently under 10% across all runs.

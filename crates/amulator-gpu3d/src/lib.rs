@@ -1423,7 +1423,7 @@ impl VirglService {
                 let mut state = RenderState::new(renderer);
                 loop {
                     let msg = if state.renderer.has_pending_fences() {
-                        match rx.recv_timeout(Duration::from_millis(4)) {
+                        match rx.recv_timeout(Duration::from_micros(500)) {
                             Ok(m) => m,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 // SAFETY: on dedicated render thread.

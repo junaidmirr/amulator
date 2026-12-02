@@ -59,6 +59,9 @@ struct BootArgs {
     /// Write virtio-gpu command/fence/virglrenderer trace to a file.
     #[arg(long)]
     gpu_trace: Option<PathBuf>,
+    /// Show live FPS and presented frame counts in the emulator window title.
+    #[arg(long)]
+    gpu_debug_overlay: bool,
     /// Run without opening a GUI window (HeadlessDisplay sink).
     #[arg(long)]
     headless: bool,
@@ -342,6 +345,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
     }
 
     let sink = WindowDisplaySink::new(display_width, display_height);
+    sink.set_debug_overlay(args.gpu_debug_overlay);
     let (input_tx, input_rx) = mpsc::channel::<DisplayInputEvent>();
     let vmm_sink = sink.clone();
     let vmm_cmdline = args.cmdline;
@@ -364,15 +368,25 @@ fn run_boot(args: BootArgs) -> Result<()> {
             res
         })?;
 
-    run_window_loop("Amulator", display_width, display_height, sink, move |ev| {
-        let _ = input_tx.send(ev);
-    })
+    run_window_loop(
+        "Amulator",
+        display_width,
+        display_height,
+        sink.clone(),
+        move |ev| {
+            let _ = input_tx.send(ev);
+        },
+    )
     .map_err(|e| anyhow::anyhow!("display window error: {e}"))?;
 
     if let Ok(Ok(stats)) = vmm_handle.join() {
         println!(
-            "\nVM stopped ({:?}) after {} exits.",
-            stats.stop_reason, stats.exits
+            "\nVM stopped ({:?}) after {} exits (frames={}, iosurface={}, xrgb={}).",
+            stats.stop_reason,
+            stats.exits,
+            sink.frame_count(),
+            sink.iosurface_frame_count(),
+            sink.xrgb_frame_count()
         );
     }
     Ok(())
