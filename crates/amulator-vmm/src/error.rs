@@ -1,3 +1,4 @@
+use amulator_devices::snapshot::SnapshotError;
 use amulator_hv::HvError;
 use thiserror::Error;
 
@@ -27,6 +28,9 @@ pub enum VmmError {
 
     #[error("unmapped guest physical memory access at {0:#x}")]
     UnmappedGpa(u64),
+
+    #[error("snapshot error: {0}")]
+    Snapshot(#[from] SnapshotError),
 }
 
 pub type Result<T> = std::result::Result<T, VmmError>;

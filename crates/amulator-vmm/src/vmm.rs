@@ -1,17 +1,24 @@
 use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use amulator_devices::snapshot::{
+    decode_container, encode_container, OwnedSection, Snapshot, SnapshotError, SnapshotReader,
+    SnapshotWriter, FLAG_ZSTD_RAM,
+};
 use amulator_devices::{
     set_current_vcpu_id, Bus, CmosRtc, LapicCluster, PciHostBridge, Pic8259, Pit8254, Uart8250,
     COM1_IRQ, COM1_PORT, IA32_TSC_DEADLINE_MSR, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT,
     PIT_IRQ,
 };
 use amulator_display::{DisplayInputEvent, DisplaySink};
-use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, Vm, VmExit};
+use amulator_hv::{
+    Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, VcpuSnapshot, Vm, VmExit,
+};
 use amulator_net::{NetBackend, PortForward, SlirpBackend};
 use amulator_virtio::{
     GpuMode, InputKind, VirtioBlk, VirtioDevice, VirtioGpu, VirtioInput, VirtioMmio, VirtioNet,
@@ -29,6 +36,11 @@ use crate::error::{Result, VmmError};
 use crate::event::{EventLoop, VcpuWakeGate};
 use crate::guest::{build_long_mode_hello, build_real_mode_hello, GUEST_CODE_ADDR};
 use crate::memory::GuestMemory;
+use crate::snapshot::{
+    clone_or_copy_disk, decode_disk_meta, decode_net_meta, decode_vcpus, decode_vmm_meta,
+    encode_disk_meta, encode_net_meta, encode_vcpus, encode_vmm_meta, restore_sparse_ram,
+    save_sparse_ram, sha256_file, DiskSnapMeta, VmmSnapMeta,
+};
 
 pub const DEFAULT_LINUX_RAM_SIZE: usize = 256 * 1024 * 1024;
 
@@ -86,6 +98,8 @@ pub struct BootConfig {
     pub gpu_mode: GpuMode,
     pub gpu_trace: Option<PathBuf>,
     pub print_stats: bool,
+    pub control_socket: Option<PathBuf>,
+    pub restore_from: Option<PathBuf>,
 }
 
 impl Default for BootConfig {
@@ -101,6 +115,8 @@ impl Default for BootConfig {
             gpu_mode: GpuMode::Software,
             gpu_trace: None,
             print_stats: false,
+            control_socket: None,
+            restore_from: None,
         }
     }
 }
@@ -110,6 +126,7 @@ struct PlatformDevices {
     uart: Arc<Mutex<Uart8250>>,
     pic: Arc<Mutex<Pic8259>>,
     pit: Arc<Mutex<Pit8254>>,
+    cmos: Arc<Mutex<CmosRtc>>,
     lapic: Arc<Mutex<LapicCluster>>,
     pci: Arc<Mutex<PciHostBridge>>,
     virtio_devs: Vec<(u8, Arc<Mutex<dyn VirtioTransport>>)>,
@@ -122,6 +139,7 @@ impl PlatformDevices {
         let uart = Arc::new(Mutex::new(Uart8250::new(serial_out)));
         let pic = Arc::new(Mutex::new(Pic8259::new()));
         let pit = Arc::new(Mutex::new(Pit8254::new()));
+        let cmos = Arc::new(Mutex::new(CmosRtc::new()));
         let lapic = Arc::new(Mutex::new(LapicCluster::new(num_cpus)));
         let pci = Arc::new(Mutex::new(PciHostBridge::new()));
 
@@ -130,7 +148,7 @@ impl PlatformDevices {
         bus.register_pio(0xa0, 2, pic.clone());
         bus.register_pio(0x40, 4, pit.clone());
         bus.register_pio(0x61, 1, pit.clone());
-        bus.register_pio(0x70, 2, Arc::new(Mutex::new(CmosRtc::new())));
+        bus.register_pio(0x70, 2, cmos.clone());
         bus.register_pio(PCI_CONFIG_ADDR_PORT, 8, pci.clone());
         bus.register_mmio(LAPIC_BASE, LAPIC_SIZE, lapic.clone());
 
@@ -139,6 +157,7 @@ impl PlatformDevices {
             uart,
             pic,
             pit,
+            cmos,
             lapic,
             pci,
             virtio_devs: Vec::new(),
@@ -268,6 +287,7 @@ fn run_vcpu_loop<V: Vcpu>(
     num_cpus: u8,
     shutdown: &AtomicBool,
     print_stats: bool,
+    control: Option<&VmmControl>,
 ) -> Result<RunStats> {
     set_current_vcpu_id(vcpu_id);
     let mut exits = 0u64;
@@ -283,6 +303,17 @@ fn run_vcpu_loop<V: Vcpu>(
                 stop_reason: StopReason::Halted,
                 exits,
             });
+        }
+        if let Some(ctrl) = control {
+            if ctrl.paused.load(Ordering::Acquire) {
+                ctrl.park_vcpu(vcpu_id, vcpu, shutdown);
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(RunStats {
+                        stop_reason: StopReason::Halted,
+                        exits,
+                    });
+                }
+            }
         }
         if devs.has_pending_irq(vcpu_id, rx) {
             if vcpu.is_interrupt_window_open()? {
@@ -516,7 +547,7 @@ pub fn run_hello_guest<H: Hypervisor, W: Write>(
     let devs = PlatformDevices::new(Box::new(SharedWriter(buf.clone())), 1);
     let shutdown = AtomicBool::new(false);
     let stats = run_vcpu_loop(
-        &mut vcpu, &mem, &devs, None, None, false, 0, 1, &shutdown, false,
+        &mut vcpu, &mem, &devs, None, None, false, 0, 1, &shutdown, false, None,
     )?;
 
     serial_out.write_all(&buf.lock().unwrap())?;
@@ -575,8 +606,18 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     display_sink: Option<Arc<dyn DisplaySink>>,
     input_rx: Option<mpsc::Receiver<DisplayInputEvent>>,
 ) -> Result<RunStats> {
+    let mut effective_config = config.clone();
+    let loaded_snap = if let Some(ref snap_dir) = config.restore_from {
+        Some(load_snapshot_metadata(snap_dir, &mut effective_config)?)
+    } else {
+        None
+    };
+
     let mut vm = hv.create_vm()?;
-    let mut mem = GuestMemory::new(config.ram_size)?;
+    let mut mem = GuestMemory::new(effective_config.ram_size)?;
+    if let Some(ref snap) = loaded_snap {
+        restore_sparse_ram(&mem, &snap.dir, snap.use_zstd)?;
+    }
 
     let mut vcpu = vm.create_vcpu()?;
     // SAFETY: `mem` outlives `vcpu` and is explicitly unmapped before drop.
@@ -584,44 +625,54 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
     }
 
-    let mut full_cmdline = cmdline.to_string();
-    if config.transport == TransportKind::Mmio && !cmdline.contains("virtio_mmio.device=") {
-        full_cmdline.push_str(&format!(
-            " virtio_mmio.device=4K@0x{VIRTIO_MMIO_BASE:x}:{VIRTIO_RNG_IRQ}"
-        ));
-        full_cmdline.push_str(&format!(
-            " virtio_mmio.device=4K@0x{VIRTIO_NET_ADDR:x}:{VIRTIO_NET_IRQ}"
-        ));
-        for idx in 0..config.disks.len() {
-            let addr = VIRTIO_BLK_ADDR + (idx as u64 + 2) * 0x1000;
-            let irq = if idx == 0 {
-                VIRTIO_BLK_IRQ
-            } else {
-                10 + (idx as u8 - 1)
-            };
-            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{addr:x}:{irq}"));
+    let num_cpus = effective_config.cpus.max(1);
+    if loaded_snap.is_none() {
+        let mut full_cmdline = cmdline.to_string();
+        if effective_config.transport == TransportKind::Mmio
+            && !cmdline.contains("virtio_mmio.device=")
+        {
+            full_cmdline.push_str(&format!(
+                " virtio_mmio.device=4K@0x{VIRTIO_MMIO_BASE:x}:{VIRTIO_RNG_IRQ}"
+            ));
+            full_cmdline.push_str(&format!(
+                " virtio_mmio.device=4K@0x{VIRTIO_NET_ADDR:x}:{VIRTIO_NET_IRQ}"
+            ));
+            for idx in 0..effective_config.disks.len() {
+                let addr = VIRTIO_BLK_ADDR + (idx as u64 + 2) * 0x1000;
+                let irq = if idx == 0 {
+                    VIRTIO_BLK_IRQ
+                } else {
+                    10 + (idx as u8 - 1)
+                };
+                full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{addr:x}:{irq}"));
+            }
+            if display_sink.is_some() {
+                let base = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
+                full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{base:x}:12"));
+                full_cmdline.push_str(&format!(
+                    " virtio_mmio.device=4K@0x{:x}:14",
+                    base + 0x1000
+                ));
+                full_cmdline.push_str(&format!(
+                    " virtio_mmio.device=4K@0x{:x}:15",
+                    base + 0x2000
+                ));
+            }
         }
-        if display_sink.is_some() {
-            let base = VIRTIO_BLK_ADDR + (config.disks.len() as u64 + 2) * 0x1000;
-            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{base:x}:12"));
-            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{:x}:14", base + 0x1000));
-            full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{:x}:15", base + 0x2000));
-        }
+
+        let entry_32 = load_bzimage(&mut mem, kernel, initrd, &full_cmdline)?;
+        setup_gdt(&mut mem)?;
+        write_acpi_tables(&mut mem, num_cpus)?;
+
+        // Linux 32-bit boot protocol: flat 32-bit segments, paging off, ESI = boot_params.
+        vcpu.configure_protected_mode(GDT_ADDR, GDT_LIMIT)?;
+        vcpu.write_reg(Reg::Rip, entry_32)?;
+        vcpu.write_reg(Reg::Rsi, BOOT_PARAMS_ADDR)?;
+        vcpu.write_reg(Reg::Rbp, 0)?;
+        vcpu.write_reg(Reg::Rdi, 0)?;
+        vcpu.write_reg(Reg::Rbx, 0)?;
+        vcpu.write_reg(Reg::Rsp, 0x8000)?;
     }
-
-    let num_cpus = config.cpus.max(1);
-    let entry_32 = load_bzimage(&mut mem, kernel, initrd, &full_cmdline)?;
-    setup_gdt(&mut mem)?;
-    write_acpi_tables(&mut mem, num_cpus)?;
-
-    // Linux 32-bit boot protocol: flat 32-bit segments, paging off, ESI = boot_params.
-    vcpu.configure_protected_mode(GDT_ADDR, GDT_LIMIT)?;
-    vcpu.write_reg(Reg::Rip, entry_32)?;
-    vcpu.write_reg(Reg::Rsi, BOOT_PARAMS_ADDR)?;
-    vcpu.write_reg(Reg::Rbp, 0)?;
-    vcpu.write_reg(Reg::Rdi, 0)?;
-    vcpu.write_reg(Reg::Rbx, 0)?;
-    vcpu.write_reg(Reg::Rsp, 0x8000)?;
 
     let wake_gate = Arc::new(VcpuWakeGate::new(num_cpus));
     wake_gate.register_vcpu(0, vcpu.interrupt_handle());
@@ -648,7 +699,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         lapic.set_timer_armer(timer_armer_fn);
     }
     let mut register_virtio =
-        |slot: u8, mmio_addr: u64, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>| match config
+        |slot: u8, mmio_addr: u64, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>| match effective_config
             .transport
         {
             TransportKind::Mmio => devs.register_virtio_mmio(mmio_addr, irq, dev),
@@ -662,7 +713,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         VIRTIO_RNG_IRQ,
         Box::new(VirtioRng::new(mem.mmap())),
     );
-    let net_backend: Box<dyn NetBackend> = match SlirpBackend::new(&config.net_forwards) {
+    let net_backend: Box<dyn NetBackend> = match SlirpBackend::new(&effective_config.net_forwards) {
         Ok(mut slirp) => {
             slirp.set_rx_waker(waker_fn.clone());
             Box::new(slirp)
@@ -679,7 +730,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         VIRTIO_NET_IRQ,
         Box::new(VirtioNet::new(mem.mmap(), net_backend)),
     );
-    for (idx, disk) in config.disks.iter().enumerate() {
+    for (idx, disk) in effective_config.disks.iter().enumerate() {
         let file = OpenOptions::new()
             .read(true)
             .write(!disk.read_only)
@@ -698,9 +749,9 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     }
 
     if let Some(sink) = display_sink {
-        let base_slot = 3 + config.disks.len() as u8;
-        let base_mmio = VIRTIO_BLK_ADDR + (config.disks.len() as u64 + 2) * 0x1000;
-        let base_bar = VIRTIO_PCI_BAR_BASE + (config.disks.len() as u32 + 2) * 0x1000;
+        let base_slot = 3 + effective_config.disks.len() as u8;
+        let base_mmio = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
+        let base_bar = VIRTIO_PCI_BAR_BASE + (effective_config.disks.len() as u32 + 2) * 0x1000;
         register_virtio(
             base_slot,
             base_mmio,
@@ -708,12 +759,12 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             12,
             Box::new(VirtioGpu::new_with_options(
                 mem.mmap(),
-                config.display_width,
-                config.display_height,
+                effective_config.display_width,
+                effective_config.display_height,
                 sink,
-                config.gpu_mode,
+                effective_config.gpu_mode,
                 Some(waker_fn.clone()),
-                config.gpu_trace.as_deref(),
+                effective_config.gpu_trace.as_deref(),
             )),
         );
         let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);
@@ -747,43 +798,91 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         );
     }
 
-    let print_stats = config.print_stats;
+    if let Some(ref snap) = loaded_snap {
+        apply_loaded_snapshot(&devs, snap)?;
+        vcpu.restore_state(&snap.vcpu_snaps[0])?;
+    }
+
+    let print_stats = effective_config.print_stats;
     let vm = Mutex::new(vm);
     let shutdown = AtomicBool::new(false);
+    let control = VmmControl::new(num_cpus);
+    let control_socket = effective_config.control_socket.clone();
+    let snap_vcpus = loaded_snap.as_ref().map(|s| s.vcpu_snaps.clone());
+
     let stats = std::thread::scope(|scope| {
+        if let Some(ref sock_path) = control_socket {
+            let ctrl_ref = &control;
+            let devs_ref = &devs;
+            let mem_ref = &mem;
+            let cfg_ref = &effective_config;
+            let gate_ref = &wake_gate;
+            let shut_ref = &shutdown;
+            let sock_owned = sock_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("amulator-control".to_string())
+                .spawn_scoped(scope, move || {
+                    control_listener_loop(
+                        &sock_owned,
+                        ctrl_ref,
+                        devs_ref,
+                        mem_ref,
+                        cfg_ref,
+                        gate_ref,
+                        shut_ref,
+                    );
+                });
+        }
+
         for ap_id in 1..num_cpus {
             let vm_ref = &vm;
             let mem_ref = &mem;
             let devs_ref = &devs;
             let gate_ref = &wake_gate;
             let shut_ref = &shutdown;
+            let ctrl_ref = &control;
+            let ap_snap = snap_vcpus
+                .as_ref()
+                .and_then(|v| v.get(usize::from(ap_id)).cloned());
             let _ = std::thread::Builder::new()
                 .name(format!("vcpu-{ap_id}"))
                 .spawn_scoped(scope, move || {
                     set_current_vcpu_id(ap_id);
-                    let sipi_vec = loop {
-                        if shut_ref.load(Ordering::Acquire) {
+                    let mut ap_vcpu = if let Some(snap) = ap_snap {
+                        let Ok(mut v) = vm_ref.lock().unwrap().create_vcpu() else {
+                            return;
+                        };
+                        if v.restore_state(&snap).is_err() {
                             return;
                         }
-                        if let Some(vec) = devs_ref.lapic.lock().unwrap().take_sipi(ap_id) {
-                            break vec;
+                        v
+                    } else {
+                        let sipi_vec = loop {
+                            if shut_ref.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(vec) = devs_ref.lapic.lock().unwrap().take_sipi(ap_id) {
+                                break vec;
+                            }
+                            gate_ref.wait_vcpu(ap_id);
+                        };
+                        let Ok(mut v) = vm_ref.lock().unwrap().create_vcpu() else {
+                            return;
+                        };
+                        if v.configure_real_mode().is_err() {
+                            return;
                         }
-                        gate_ref.wait_vcpu(ap_id);
+                        let cs = SegmentReg {
+                            selector: u16::from(sipi_vec) << 8,
+                            base: u64::from(sipi_vec) << 12,
+                            limit: 0xffff,
+                            access_rights: 0x9b,
+                        };
+                        let _ = v.set_segment(Segment::Cs, cs);
+                        let _ = v.write_reg(Reg::Rip, 0);
+                        v
                     };
-                    let Ok(mut ap_vcpu) = vm_ref.lock().unwrap().create_vcpu() else {
-                        return;
-                    };
-                    if ap_vcpu.configure_real_mode().is_err() {
-                        return;
-                    }
-                    let cs = SegmentReg {
-                        selector: u16::from(sipi_vec) << 8,
-                        base: u64::from(sipi_vec) << 12,
-                        limit: 0xffff,
-                        access_rights: 0x9b,
-                    };
-                    let _ = ap_vcpu.set_segment(Segment::Cs, cs);
-                    let _ = ap_vcpu.write_reg(Reg::Rip, 0);
+                    ctrl_ref.active_cpus.fetch_add(1, Ordering::AcqRel);
                     gate_ref.register_vcpu(ap_id, ap_vcpu.interrupt_handle());
                     let _ = run_vcpu_loop(
                         &mut ap_vcpu,
@@ -796,6 +895,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                         num_cpus,
                         shut_ref,
                         print_stats,
+                        Some(ctrl_ref),
                     );
                 });
         }
@@ -811,8 +911,10 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             num_cpus,
             &shutdown,
             print_stats,
+            Some(&control),
         );
         shutdown.store(true, Ordering::Release);
+        control.resume();
         wake_gate.wake();
         res
     })?;
@@ -822,4 +924,513 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         .unwrap()
         .unmap_memory(mem.base_addr(), mem.size())?;
     Ok(stats)
+}
+
+struct VmmControl {
+    paused: AtomicBool,
+    active_cpus: AtomicUsize,
+    parked: (Mutex<usize>, Condvar),
+    resume_cv: (Mutex<bool>, Condvar),
+    vcpu_snaps: Mutex<Vec<Option<VcpuSnapshot>>>,
+}
+
+impl VmmControl {
+    fn new(num_cpus: u8) -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            active_cpus: AtomicUsize::new(1),
+            parked: (Mutex::new(0), Condvar::new()),
+            resume_cv: (Mutex::new(false), Condvar::new()),
+            vcpu_snaps: Mutex::new(vec![None; usize::from(num_cpus.max(1))]),
+        }
+    }
+
+    fn pause(&self, wake_gate: &VcpuWakeGate, shutdown: &AtomicBool) -> bool {
+        let was_paused = self.paused.swap(true, Ordering::AcqRel);
+        wake_gate.wake();
+        let (lock, cv) = &self.parked;
+        let guard = lock.lock().unwrap();
+        let _guard = cv
+            .wait_while(guard, |count| {
+                !shutdown.load(Ordering::Acquire) && *count < self.active_cpus.load(Ordering::Acquire)
+            })
+            .unwrap();
+        !was_paused
+    }
+
+    fn resume(&self) {
+        for slot in self.vcpu_snaps.lock().unwrap().iter_mut() {
+            *slot = None;
+        }
+        let _g = self.resume_cv.0.lock().unwrap();
+        self.paused.store(false, Ordering::Release);
+        self.resume_cv.1.notify_all();
+    }
+
+    fn park_vcpu<V: Vcpu>(&self, vcpu_id: u8, vcpu: &V, shutdown: &AtomicBool) {
+        if let Ok(snap) = vcpu.save_state() {
+            let mut snaps = self.vcpu_snaps.lock().unwrap();
+            if let Some(slot) = snaps.get_mut(usize::from(vcpu_id)) {
+                *slot = Some(snap);
+            }
+        }
+        {
+            let (lock, cv) = &self.parked;
+            let mut count = lock.lock().unwrap();
+            *count += 1;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &self.resume_cv;
+            let guard = lock.lock().unwrap();
+            let _guard = cv
+                .wait_while(guard, |_| {
+                    self.paused.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire)
+                })
+                .unwrap();
+        }
+        let (lock, cv) = &self.parked;
+        let mut count = lock.lock().unwrap();
+        *count = count.saturating_sub(1);
+        cv.notify_all();
+    }
+}
+
+struct LoadedSnapshot {
+    dir: PathBuf,
+    use_zstd: bool,
+    vcpu_snaps: Vec<VcpuSnapshot>,
+    pic_payload: Vec<u8>,
+    pit_payload: Vec<u8>,
+    cmos_payload: Vec<u8>,
+    uart_payload: Vec<u8>,
+    pci_payload: Vec<u8>,
+    lapic_payload: Vec<u8>,
+    vdev_payload: Vec<u8>,
+}
+
+fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedSnapshot> {
+    let bytes = std::fs::read(dir.join("state.amsnap")).map_err(VmmError::Alloc)?;
+    let dec = decode_container(&bytes)?;
+    let use_zstd = (dec.flags & FLAG_ZSTD_RAM) != 0;
+
+    let vmm_meta = decode_vmm_meta(dec.find(*b"VMM0")?.payload)?;
+    if vmm_meta.gpu_mode != 0 || config.gpu_mode != GpuMode::Software {
+        return Err(SnapshotError::InvalidData(
+            "snapshots only support --gpu software".into(),
+        )
+        .into());
+    }
+    config.cpus = vmm_meta.cpus;
+    config.transport = if vmm_meta.transport_pci {
+        TransportKind::Pci
+    } else {
+        TransportKind::Mmio
+    };
+    config.display_width = vmm_meta.display_width;
+    config.display_height = vmm_meta.display_height;
+    config.ram_size = dec.ram_size as usize;
+
+    let disk_metas = decode_disk_meta(dec.find(*b"DISK")?.payload)?;
+    if config.disks.is_empty() {
+        for (idx, dm) in disk_metas.iter().enumerate() {
+            let path = if dm.read_only {
+                PathBuf::from(&dm.path)
+            } else {
+                dir.join(format!("live-disk-{idx}.img"))
+            };
+            config.disks.push(DiskConfig {
+                path,
+                read_only: dm.read_only,
+            });
+        }
+    }
+    if config.disks.len() != disk_metas.len() {
+        return Err(SnapshotError::InvalidData(format!(
+            "disk count mismatch: snapshot has {}, CLI passed {}",
+            disk_metas.len(),
+            config.disks.len()
+        ))
+        .into());
+    }
+    for (idx, (disk, meta)) in config.disks.iter().zip(disk_metas.iter()).enumerate() {
+        if disk.read_only != meta.read_only {
+            return Err(SnapshotError::InvalidData(format!(
+                "disk {idx} read_only mismatch"
+            ))
+            .into());
+        }
+        if meta.read_only {
+            let actual_len = std::fs::metadata(&disk.path)
+                .map_err(|e| {
+                    SnapshotError::InvalidData(format!(
+                        "missing base disk {}: {e}",
+                        disk.path.display()
+                    ))
+                })?
+                .len();
+            if actual_len != meta.byte_len {
+                return Err(SnapshotError::InvalidData(format!(
+                    "base disk {} size mismatch (expected {}, got {actual_len})",
+                    disk.path.display(),
+                    meta.byte_len
+                ))
+                .into());
+            }
+            if let Some(expected_hash) = meta.sha256 {
+                let actual_hash = sha256_file(&disk.path)?;
+                if actual_hash != expected_hash {
+                    return Err(SnapshotError::InvalidData(format!(
+                        "base disk {} SHA-256 mismatch (snapshot does not match current image)",
+                        disk.path.display()
+                    ))
+                    .into());
+                }
+            }
+        } else {
+            let src_clone = dir.join(format!("disk-{idx}.img"));
+            clone_or_copy_disk(&src_clone, &disk.path)?;
+        }
+    }
+
+    if config.net_forwards.is_empty() {
+        config.net_forwards = decode_net_meta(dec.find(*b"NET0")?.payload)?;
+    }
+
+    let vcpu_snaps = decode_vcpus(dec.find(*b"VCPU")?.payload, usize::from(vmm_meta.cpus))?;
+    Ok(LoadedSnapshot {
+        dir: dir.to_path_buf(),
+        use_zstd,
+        vcpu_snaps,
+        pic_payload: dec.find(*b"PIC0")?.payload.to_vec(),
+        pit_payload: dec.find(*b"PIT0")?.payload.to_vec(),
+        cmos_payload: dec.find(*b"CMOS")?.payload.to_vec(),
+        uart_payload: dec.find(*b"UART")?.payload.to_vec(),
+        pci_payload: dec.find(*b"PCI0")?.payload.to_vec(),
+        lapic_payload: dec.find(*b"LAPI")?.payload.to_vec(),
+        vdev_payload: dec.find(*b"VDEV")?.payload.to_vec(),
+    })
+}
+
+fn apply_loaded_snapshot(devs: &PlatformDevices, snap: &LoadedSnapshot) -> Result<()> {
+    devs.pic
+        .lock()
+        .unwrap()
+        .restore_state(&mut SnapshotReader::new(&snap.pic_payload), 1)?;
+    devs.pit
+        .lock()
+        .unwrap()
+        .restore_state(&mut SnapshotReader::new(&snap.pit_payload), 1)?;
+    devs.cmos
+        .lock()
+        .unwrap()
+        .restore_state(&mut SnapshotReader::new(&snap.cmos_payload), 1)?;
+    devs.uart
+        .lock()
+        .unwrap()
+        .restore_state(&mut SnapshotReader::new(&snap.uart_payload), 1)?;
+    devs.pci
+        .lock()
+        .unwrap()
+        .restore_state(&mut SnapshotReader::new(&snap.pci_payload), 1)?;
+    devs.lapic
+        .lock()
+        .unwrap()
+        .restore_state(&mut SnapshotReader::new(&snap.lapic_payload), 1)?;
+
+    let mut vr = SnapshotReader::new(&snap.vdev_payload);
+    let count = vr.read_u32()? as usize;
+    if count != devs.virtio_devs.len() {
+        return Err(SnapshotError::InvalidBounds("virtio device count mismatch").into());
+    }
+    for (_, dev) in &devs.virtio_devs {
+        let bytes = vr.read_bytes(128 * 1024 * 1024)?;
+        let mut dev_guard = dev.lock().unwrap();
+        let mut dr = SnapshotReader::new(&bytes);
+        dev_guard.restore_transport_state(&mut dr, 1)?;
+        dr.finish()?;
+        dev_guard.on_post_restore();
+    }
+    vr.finish()?;
+    Ok(())
+}
+
+fn save_vm_snapshot(
+    dir: &Path,
+    use_zstd: bool,
+    control: &VmmControl,
+    devs: &PlatformDevices,
+    mem: &GuestMemory,
+    config: &BootConfig,
+) -> std::result::Result<(), String> {
+    if config.gpu_mode != GpuMode::Software {
+        return Err("snapshots are only supported with --gpu software".to_string());
+    }
+    for (_, dev) in &devs.virtio_devs {
+        dev.lock()
+            .unwrap()
+            .prepare_snapshot()
+            .map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create snapshot dir: {e}"))?;
+
+    save_sparse_ram(mem, dir, use_zstd).map_err(|e| e.to_string())?;
+
+    let mut disk_metas = Vec::with_capacity(config.disks.len());
+    for (idx, disk) in config.disks.iter().enumerate() {
+        let byte_len = std::fs::metadata(&disk.path)
+            .map_err(|e| format!("stat {}: {e}", disk.path.display()))?
+            .len();
+        let sha256 = if disk.read_only {
+            Some(sha256_file(&disk.path).map_err(|e| e.to_string())?)
+        } else {
+            clone_or_copy_disk(&disk.path, &dir.join(format!("disk-{idx}.img")))
+                .map_err(|e| e.to_string())?;
+            None
+        };
+        disk_metas.push(DiskSnapMeta {
+            read_only: disk.read_only,
+            byte_len,
+            sha256,
+            path: disk.path.to_string_lossy().into_owned(),
+        });
+    }
+
+    let snaps_guard = control.vcpu_snaps.lock().unwrap();
+    let vcpu_snaps: Vec<VcpuSnapshot> = snaps_guard.iter().filter_map(|s| s.clone()).collect();
+    if vcpu_snaps.len() != usize::from(config.cpus.max(1)) {
+        return Err(format!(
+            "only {}/{} vCPUs captured (APs may not be started yet)",
+            vcpu_snaps.len(),
+            config.cpus
+        ));
+    }
+
+    let mut pic_w = SnapshotWriter::new();
+    devs.pic
+        .lock()
+        .unwrap()
+        .save_state(&mut pic_w)
+        .map_err(|e| e.to_string())?;
+    let mut pit_w = SnapshotWriter::new();
+    devs.pit
+        .lock()
+        .unwrap()
+        .save_state(&mut pit_w)
+        .map_err(|e| e.to_string())?;
+    let mut cmos_w = SnapshotWriter::new();
+    devs.cmos
+        .lock()
+        .unwrap()
+        .save_state(&mut cmos_w)
+        .map_err(|e| e.to_string())?;
+    let mut uart_w = SnapshotWriter::new();
+    devs.uart
+        .lock()
+        .unwrap()
+        .save_state(&mut uart_w)
+        .map_err(|e| e.to_string())?;
+    let mut pci_w = SnapshotWriter::new();
+    devs.pci
+        .lock()
+        .unwrap()
+        .save_state(&mut pci_w)
+        .map_err(|e| e.to_string())?;
+    let mut lapic_w = SnapshotWriter::new();
+    devs.lapic
+        .lock()
+        .unwrap()
+        .save_state(&mut lapic_w)
+        .map_err(|e| e.to_string())?;
+
+    let mut vdev_w = SnapshotWriter::new();
+    vdev_w.write_u32(devs.virtio_devs.len() as u32);
+    for (_, dev) in &devs.virtio_devs {
+        let mut dw = SnapshotWriter::new();
+        dev.lock()
+            .unwrap()
+            .save_transport_state(&mut dw)
+            .map_err(|e| e.to_string())?;
+        vdev_w.write_bytes(dw.as_slice()).map_err(|e| e.to_string())?;
+    }
+
+    let vmm_payload = encode_vmm_meta(&VmmSnapMeta {
+        cpus: config.cpus.max(1),
+        transport_pci: config.transport == TransportKind::Pci,
+        display_width: config.display_width,
+        display_height: config.display_height,
+        has_display: true,
+        gpu_mode: 0,
+    });
+    let sections = vec![
+        OwnedSection {
+            tag: *b"VMM0",
+            version: 1,
+            payload: vmm_payload,
+        },
+        OwnedSection {
+            tag: *b"VCPU",
+            version: 1,
+            payload: encode_vcpus(&vcpu_snaps).map_err(|e| e.to_string())?,
+        },
+        OwnedSection {
+            tag: *b"LAPI",
+            version: 1,
+            payload: lapic_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"PIC0",
+            version: 1,
+            payload: pic_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"PIT0",
+            version: 1,
+            payload: pit_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"CMOS",
+            version: 1,
+            payload: cmos_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"UART",
+            version: 1,
+            payload: uart_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"PCI0",
+            version: 1,
+            payload: pci_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"VDEV",
+            version: 1,
+            payload: vdev_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"DISK",
+            version: 1,
+            payload: encode_disk_meta(&disk_metas).map_err(|e| e.to_string())?,
+        },
+        OwnedSection {
+            tag: *b"NET0",
+            version: 1,
+            payload: encode_net_meta(&config.net_forwards),
+        },
+    ];
+    let flags = if use_zstd { FLAG_ZSTD_RAM } else { 0 };
+    let container = encode_container(flags, mem.size() as u64, &sections).map_err(|e| e.to_string())?;
+    let tmp = dir.join("state.amsnap.tmp");
+    std::fs::write(&tmp, &container).map_err(|e| format!("write state.amsnap: {e}"))?;
+    std::fs::rename(&tmp, dir.join("state.amsnap"))
+        .map_err(|e| format!("rename state.amsnap: {e}"))?;
+    Ok(())
+}
+
+fn control_listener_loop(
+    sock_path: &Path,
+    control: &VmmControl,
+    devs: &PlatformDevices,
+    mem: &GuestMemory,
+    config: &BootConfig,
+    wake_gate: &VcpuWakeGate,
+    shutdown: &AtomicBool,
+) {
+    let _ = std::fs::remove_file(sock_path);
+    let listener = match UnixListener::bind(sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            warn!(path = %sock_path.display(), "control socket bind failed: {e}");
+            return;
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+
+    while !shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                handle_control_client(stream, control, devs, mem, config, wake_gate, shutdown);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs::remove_file(sock_path);
+}
+
+fn handle_control_client(
+    mut stream: UnixStream,
+    control: &VmmControl,
+    devs: &PlatformDevices,
+    mem: &GuestMemory,
+    config: &BootConfig,
+    wake_gate: &VcpuWakeGate,
+    shutdown: &AtomicBool,
+) {
+    let _ = stream.set_nonblocking(false);
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let cmd = line.trim();
+        let reply = if cmd == "status" {
+            if control.paused.load(Ordering::Acquire) {
+                "OK paused\n".to_string()
+            } else {
+                "OK running\n".to_string()
+            }
+        } else if cmd == "pause" {
+            control.pause(wake_gate, shutdown);
+            "OK paused\n".to_string()
+        } else if cmd == "resume" {
+            control.resume();
+            "OK running\n".to_string()
+        } else if cmd == "quit" {
+            shutdown.store(true, Ordering::Release);
+            control.resume();
+            wake_gate.wake();
+            let _ = stream.write_all(b"OK quitting\n");
+            break;
+        } else if let Some(rest) = cmd.strip_prefix("save ") {
+            let mut parts = rest.split_whitespace();
+            let mut use_zstd = false;
+            let mut dir_arg: Option<&str> = None;
+            for p in &mut parts {
+                if p == "--zstd" {
+                    use_zstd = true;
+                } else {
+                    dir_arg = Some(p);
+                }
+            }
+            if let Some(dir_str) = dir_arg {
+                let initiated_pause = control.pause(wake_gate, shutdown);
+                let res = save_vm_snapshot(
+                    Path::new(dir_str),
+                    use_zstd,
+                    control,
+                    devs,
+                    mem,
+                    config,
+                );
+                if initiated_pause {
+                    control.resume();
+                }
+                match res {
+                    Ok(()) => format!("OK saved {dir_str}\n"),
+                    Err(e) => format!("ERR {e}\n"),
+                }
+            } else {
+                "ERR usage: save [--zstd] <dir>\n".to_string()
+            }
+        } else {
+            format!("ERR unknown command '{cmd}'\n")
+        };
+        let _ = stream.write_all(reply.as_bytes());
+        line.clear();
+    }
 }

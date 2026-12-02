@@ -505,6 +505,129 @@ pub fn decode_vcpus(payload: &[u8], expected_cpus: usize) -> SnapResult<Vec<Vcpu
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmmSnapMeta {
+    pub cpus: u8,
+    pub transport_pci: bool,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub has_display: bool,
+    pub gpu_mode: u8,
+}
+
+pub fn encode_vmm_meta(m: &VmmSnapMeta) -> Vec<u8> {
+    let mut w = SnapshotWriter::new();
+    w.write_u8(m.cpus);
+    w.write_bool(m.transport_pci);
+    w.write_u32(m.display_width);
+    w.write_u32(m.display_height);
+    w.write_bool(m.has_display);
+    w.write_u8(m.gpu_mode);
+    w.into_vec()
+}
+
+pub fn decode_vmm_meta(payload: &[u8]) -> SnapResult<VmmSnapMeta> {
+    let mut r = SnapshotReader::new(payload);
+    let cpus = r.read_u8()?;
+    if cpus == 0 || cpus > 64 {
+        return Err(SnapshotError::InvalidBounds("invalid cpu count in VMM0"));
+    }
+    let transport_pci = r.read_bool()?;
+    let display_width = r.read_u32()?;
+    let display_height = r.read_u32()?;
+    let has_display = r.read_bool()?;
+    let gpu_mode = r.read_u8()?;
+    r.finish()?;
+    Ok(VmmSnapMeta {
+        cpus,
+        transport_pci,
+        display_width,
+        display_height,
+        has_display,
+        gpu_mode,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskSnapMeta {
+    pub read_only: bool,
+    pub byte_len: u64,
+    pub sha256: Option<[u8; 32]>,
+    pub path: String,
+}
+
+pub fn encode_disk_meta(disks: &[DiskSnapMeta]) -> SnapResult<Vec<u8>> {
+    let mut w = SnapshotWriter::new();
+    w.write_u32(disks.len() as u32);
+    for d in disks {
+        w.write_bool(d.read_only);
+        w.write_u64(d.byte_len);
+        w.write_bool(d.sha256.is_some());
+        if let Some(h) = &d.sha256 {
+            w.write_raw(h);
+        }
+        w.write_str(&d.path)?;
+    }
+    Ok(w.into_vec())
+}
+
+pub fn decode_disk_meta(payload: &[u8]) -> SnapResult<Vec<DiskSnapMeta>> {
+    let mut r = SnapshotReader::new(payload);
+    let count = r.read_u32()? as usize;
+    if count > 16 {
+        return Err(SnapshotError::InvalidBounds("too many disks in DISK"));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let read_only = r.read_bool()?;
+        let byte_len = r.read_u64()?;
+        let has_hash = r.read_bool()?;
+        let sha256 = if has_hash {
+            Some(r.read_raw(32)?.try_into().unwrap())
+        } else {
+            None
+        };
+        let path = r.read_str(4096)?;
+        out.push(DiskSnapMeta {
+            read_only,
+            byte_len,
+            sha256,
+            path,
+        });
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+pub fn encode_net_meta(forwards: &[amulator_net::PortForward]) -> Vec<u8> {
+    let mut w = SnapshotWriter::new();
+    w.write_u32(forwards.len() as u32);
+    for f in forwards {
+        w.write_bool(f.is_udp);
+        w.write_u16(f.host_port);
+        w.write_u16(f.guest_port);
+    }
+    w.into_vec()
+}
+
+pub fn decode_net_meta(payload: &[u8]) -> SnapResult<Vec<amulator_net::PortForward>> {
+    let mut r = SnapshotReader::new(payload);
+    let count = r.read_u32()? as usize;
+    if count > 128 {
+        return Err(SnapshotError::InvalidBounds("too many port forwards in NET0"));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(amulator_net::PortForward {
+            is_udp: r.read_bool()?,
+            host_port: r.read_u16()?,
+            guest_port: r.read_u16()?,
+        });
+    }
+    r.finish()?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

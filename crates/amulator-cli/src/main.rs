@@ -1,5 +1,5 @@
-use std::io::{self, Read};
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -26,9 +26,9 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct BootArgs {
-    /// Path to Linux x86_64 bzImage.
+    /// Path to Linux x86_64 bzImage (required unless --restore is set).
     #[arg(long)]
-    kernel: PathBuf,
+    kernel: Option<PathBuf>,
     /// Optional path to initrd / initramfs image.
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -53,9 +53,9 @@ struct BootArgs {
     /// Virtual display resolution (WxH).
     #[arg(long, default_value = "1080x1920")]
     display: String,
-    /// GPU rendering mode (virgl 3D or software 2D).
-    #[arg(long, value_enum, default_value_t = GpuArg::Virgl)]
-    gpu: GpuArg,
+    /// GPU rendering mode (virgl 3D or software 2D; defaults to virgl on boot, software on --restore).
+    #[arg(long, value_enum)]
+    gpu: Option<GpuArg>,
     /// Write virtio-gpu command/fence/virglrenderer trace to a file.
     #[arg(long)]
     gpu_trace: Option<PathBuf>,
@@ -77,6 +77,12 @@ struct BootArgs {
     /// Kernel command line.
     #[arg(long, default_value = "console=ttyS0 earlyprintk=serial,ttyS0")]
     cmdline: String,
+    /// Unix domain socket path for live VMM control (save, pause, resume, quit, status).
+    #[arg(long)]
+    control: Option<PathBuf>,
+    /// Restore VM state from a saved snapshot name or directory.
+    #[arg(long)]
+    restore: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -91,6 +97,26 @@ enum Commands {
     },
     /// Boot an x86_64 Linux bzImage kernel to a serial console.
     Boot(Box<BootArgs>),
+    /// Manage live VM snapshots via a control socket.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SnapshotAction {
+    /// Save a live VM snapshot via the control socket.
+    Save {
+        /// Snapshot name (under ~/.amulator/snapshots/) or directory path.
+        name: String,
+        /// Control socket path passed to `amulator boot --control`.
+        #[arg(long, default_value = "/tmp/amulator.sock")]
+        control: PathBuf,
+        /// Compress guest RAM with zstd (smaller file, slower restore).
+        #[arg(long)]
+        zstd: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -123,6 +149,51 @@ fn main() -> Result<()> {
         Commands::Doctor => run_doctor(),
         Commands::RunTest { mode } => run_test(mode),
         Commands::Boot(args) => run_boot(*args),
+        Commands::Snapshot { action } => run_snapshot(action),
+    }
+}
+
+fn resolve_snapshot_dir(name: &Path) -> PathBuf {
+    let s = name.to_string_lossy();
+    if s.contains('/') || s.starts_with('.') {
+        name.to_path_buf()
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".amulator/snapshots")
+            .join(name)
+    } else {
+        name.to_path_buf()
+    }
+}
+
+fn run_snapshot(action: SnapshotAction) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    match action {
+        SnapshotAction::Save {
+            name,
+            control,
+            zstd,
+        } => {
+            let dir = resolve_snapshot_dir(Path::new(&name));
+            let mut stream = UnixStream::connect(&control).with_context(|| {
+                format!("failed to connect to control socket {}", control.display())
+            })?;
+            let cmd = if zstd {
+                format!("save --zstd {}\n", dir.display())
+            } else {
+                format!("save {}\n", dir.display())
+            };
+            stream.write_all(cmd.as_bytes())?;
+            let mut reply = String::new();
+            BufReader::new(stream).read_line(&mut reply)?;
+            let reply = reply.trim();
+            if let Some(err) = reply.strip_prefix("ERR ") {
+                bail!("snapshot save failed: {err}");
+            }
+            println!("{reply}");
+            Ok(())
+        }
     }
 }
 
@@ -239,8 +310,13 @@ fn run_boot(args: BootArgs) -> Result<()> {
         .iter()
         .map(|s| PortForward::parse(s).map_err(anyhow::Error::from))
         .collect::<Result<Vec<_>>>()?;
-    let kernel = std::fs::read(&args.kernel)
-        .with_context(|| format!("failed to read kernel {}", args.kernel.display()))?;
+    let restore_from = args.restore.as_deref().map(resolve_snapshot_dir);
+    let kernel = match args.kernel {
+        Some(ref k) => std::fs::read(k)
+            .with_context(|| format!("failed to read kernel {}", k.display()))?,
+        None if restore_from.is_some() => Vec::new(),
+        None => bail!("--kernel is required unless --restore is specified"),
+    };
     let initrd = match args.initrd {
         Some(ref p) => Some(
             std::fs::read(p).with_context(|| format!("failed to read initrd {}", p.display()))?,
@@ -268,9 +344,11 @@ fn run_boot(args: BootArgs) -> Result<()> {
     };
     let (display_width, display_height) = parse_display_size(&args.display)?;
     let gpu_mode = match args.gpu {
-        GpuArg::Software => GpuMode::Software,
-        GpuArg::Virgl => GpuMode::Virgl,
-        GpuArg::VirglCgl => GpuMode::VirglCgl,
+        Some(GpuArg::Software) => GpuMode::Software,
+        Some(GpuArg::Virgl) => GpuMode::Virgl,
+        Some(GpuArg::VirglCgl) => GpuMode::VirglCgl,
+        None if restore_from.is_some() => GpuMode::Software,
+        None => GpuMode::Virgl,
     };
     let cpus = args
         .cpus
@@ -297,6 +375,8 @@ fn run_boot(args: BootArgs) -> Result<()> {
         gpu_mode,
         gpu_trace: args.gpu_trace.clone(),
         print_stats: args.stats,
+        control_socket: args.control.clone(),
+        restore_from,
     };
 
     let exec_script = if let Some(ref p) = args.script {
