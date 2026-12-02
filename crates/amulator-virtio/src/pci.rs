@@ -1,3 +1,6 @@
+use amulator_devices::snapshot::{
+    Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 use amulator_devices::{Device, PciDevice};
 
 use crate::device::VirtioDevice;
@@ -124,6 +127,82 @@ impl VirtioTransport for VirtioPci {
             self.isr_status |= 1;
         }
         self.isr_status != 0
+    }
+
+    fn prepare_snapshot(&mut self) -> SnapResult<()> {
+        self.device.prepare_snapshot(&mut self.queues)
+    }
+
+    fn save_transport_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        self.save_state(w)
+    }
+
+    fn restore_transport_state(
+        &mut self,
+        r: &mut SnapshotReader<'_>,
+        version: u32,
+    ) -> SnapResult<()> {
+        self.restore_state(r, version)
+    }
+
+    fn on_post_restore(&mut self) {
+        self.device.on_post_restore();
+    }
+}
+
+impl Snapshot for VirtioPci {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u32(self.device.device_type());
+        w.write_u32(self.bar0_addr);
+        w.write_bool(self.bar0_sizing);
+        w.write_u16(self.command);
+        w.write_u8(self.irq_line);
+        w.write_u32(self.device_features_sel);
+        w.write_u64(self.driver_features);
+        w.write_u32(self.driver_features_sel);
+        w.write_u16(self.queue_sel);
+        w.write_u8(self.status);
+        w.write_u8(self.isr_status);
+        w.write_u32(self.queues.len() as u32);
+        for q in &self.queues {
+            q.save_state(w)?;
+        }
+        self.device.save_device_state(w)
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        let dev_type = r.read_u32()?;
+        if dev_type != self.device.device_type() {
+            return Err(SnapshotError::InvalidData(format!(
+                "virtio-pci device type mismatch: snapshot {dev_type}, host {}",
+                self.device.device_type()
+            )));
+        }
+        self.bar0_addr = r.read_u32()?;
+        self.bar0_sizing = r.read_bool()?;
+        self.command = r.read_u16()?;
+        self.irq_line = r.read_u8()?;
+        self.device_features_sel = r.read_u32()?;
+        self.driver_features = r.read_u64()?;
+        self.driver_features_sel = r.read_u32()?;
+        self.queue_sel = r.read_u16()?;
+        self.status = r.read_u8()?;
+        self.isr_status = r.read_u8()?;
+        let qlen = r.read_u32()? as usize;
+        if qlen != self.queues.len() {
+            return Err(SnapshotError::InvalidBounds("virtio queue count mismatch"));
+        }
+        for q in &mut self.queues {
+            q.restore_state(r, 1)?;
+        }
+        self.device.ack_features(self.driver_features);
+        self.device.restore_device_state(r, 1)
     }
 }
 

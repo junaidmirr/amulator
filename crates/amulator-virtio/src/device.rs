@@ -1,3 +1,5 @@
+use amulator_devices::snapshot::{Result as SnapResult, SnapshotReader, SnapshotWriter};
+
 use crate::queue::VirtQueue;
 
 /// VirtIO device interface decoupled from the transport (MMIO or PCI).
@@ -31,4 +33,22 @@ pub trait VirtioDevice: Send {
 
     /// Resets device state to power-on defaults.
     fn reset(&mut self) {}
+
+    /// Prepares the device for snapshotting (e.g. flushes pending disk I/O or rejects unsupported modes).
+    fn prepare_snapshot(&mut self, _queues: &mut [VirtQueue]) -> SnapResult<()> {
+        Ok(())
+    }
+
+    /// Serializes device-specific state.
+    fn save_device_state(&self, _w: &mut SnapshotWriter) -> SnapResult<()> {
+        Ok(())
+    }
+
+    /// Restores device-specific state.
+    fn restore_device_state(&mut self, _r: &mut SnapshotReader<'_>, _version: u32) -> SnapResult<()> {
+        Ok(())
+    }
+
+    /// Hook called after restore completes (e.g. re-present display or reset slirp connections).
+    fn on_post_restore(&mut self) {}
 }

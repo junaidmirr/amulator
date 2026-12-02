@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use amulator_devices::snapshot::{
+    Result as SnapResult, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 use amulator_net::{LoopbackBackend, NetBackend};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -161,6 +164,27 @@ impl VirtioDevice for VirtioNet {
         } else {
             false
         }
+    }
+
+    fn save_device_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_raw(&self.mac);
+        Ok(())
+    }
+
+    fn restore_device_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        let mac = r.read_raw(6)?;
+        self.mac.copy_from_slice(mac);
+        Ok(())
+    }
+
+    fn on_post_restore(&mut self) {
+        self.backend.reset_connections();
     }
 }
 

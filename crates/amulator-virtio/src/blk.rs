@@ -4,6 +4,9 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use amulator_devices::snapshot::{
+    Result as SnapResult, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::device::VirtioDevice;
@@ -27,12 +30,17 @@ const QUEUE_MAX_SIZES: &[u16] = &[128];
 
 type BlkWaker = Arc<dyn Fn() + Send + Sync>;
 
+enum BlkMsg {
+    Chain(AvailChain),
+    Sync(mpsc::Sender<std::io::Result<()>>),
+}
+
 /// VirtIO block device (`virtio-blk`, device ID 2) with worker-thread `pread`/`pwrite`.
 pub struct VirtioBlk {
     mem: Arc<GuestMemoryMmap>,
     capacity_sectors: u64,
     read_only: bool,
-    req_tx: Option<mpsc::Sender<AvailChain>>,
+    req_tx: Option<mpsc::Sender<BlkMsg>>,
     done_rx: mpsc::Receiver<(u16, u32)>,
     waker: Arc<std::sync::Mutex<Option<BlkWaker>>>,
     worker_done: Arc<(Mutex<bool>, Condvar)>,
@@ -43,7 +51,7 @@ impl VirtioBlk {
     pub fn new(mem: Arc<GuestMemoryMmap>, file: File, read_only: bool) -> std::io::Result<Self> {
         let len = file.metadata()?.len();
         let capacity_sectors = len / SECTOR_SIZE;
-        let (req_tx, req_rx) = mpsc::channel::<AvailChain>();
+        let (req_tx, req_rx) = mpsc::channel::<BlkMsg>();
         let (done_tx, done_rx) = mpsc::channel::<(u16, u32)>();
         let waker: Arc<std::sync::Mutex<Option<BlkWaker>>> = Arc::new(std::sync::Mutex::new(None));
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
@@ -58,30 +66,46 @@ impl VirtioBlk {
                 let mut stats = BlkStats::default();
                 let mut last_report = Instant::now();
                 let mut scratch = Vec::<u8>::with_capacity(64 * 1024);
-                'worker: while let Ok(mut chain) = req_rx.recv() {
+                'worker: while let Ok(mut msg) = req_rx.recv() {
+                    let mut had_chain = false;
                     loop {
-                        let (head_idx, written) = process_chain(
-                            &worker_mem,
-                            &file,
-                            len,
-                            read_only,
-                            chain,
-                            &mut scratch,
-                            if stats_enabled { Some(&mut stats) } else { None },
-                        );
-                        if done_tx.send((head_idx, written)).is_err() {
-                            break 'worker;
+                        match msg {
+                            BlkMsg::Chain(chain) => {
+                                had_chain = true;
+                                let (head_idx, written) = process_chain(
+                                    &worker_mem,
+                                    &file,
+                                    len,
+                                    read_only,
+                                    chain,
+                                    &mut scratch,
+                                    if stats_enabled {
+                                        Some(&mut stats)
+                                    } else {
+                                        None
+                                    },
+                                );
+                                if done_tx.send((head_idx, written)).is_err() {
+                                    break 'worker;
+                                }
+                            }
+                            BlkMsg::Sync(ack) => {
+                                let res = if read_only { Ok(()) } else { file.sync_all() };
+                                let _ = ack.send(res);
+                            }
                         }
                         match req_rx.try_recv() {
-                            Ok(next) => chain = next,
+                            Ok(next) => msg = next,
                             Err(_) => break,
                         }
                     }
                     if scratch.capacity() > 4 * 1024 * 1024 {
                         scratch.shrink_to(1024 * 1024);
                     }
-                    if let Some(ref w) = *worker_waker.lock().unwrap() {
-                        w();
+                    if had_chain {
+                        if let Some(ref w) = *worker_waker.lock().unwrap() {
+                            w();
+                        }
                     }
                     if stats_enabled && last_report.elapsed() >= Duration::from_secs(5) {
                         let secs = last_report.elapsed().as_secs_f64();
@@ -175,7 +199,7 @@ impl VirtioDevice for VirtioBlk {
         };
         if let Some(ref tx) = self.req_tx {
             while let Ok(Some(chain)) = queue.pop_avail(self.mem.as_ref()) {
-                if tx.send(chain).is_err() {
+                if tx.send(BlkMsg::Chain(chain)).is_err() {
                     break;
                 }
             }
@@ -197,6 +221,48 @@ impl VirtioDevice for VirtioBlk {
             }
         }
         raised
+    }
+
+    fn prepare_snapshot(&mut self, queues: &mut [VirtQueue]) -> SnapResult<()> {
+        if let Some(ref tx) = self.req_tx {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            tx.send(BlkMsg::Sync(ack_tx))
+                .map_err(|_| SnapshotError::InvalidData("virtio-blk worker stopped".into()))?;
+            ack_rx
+                .recv()
+                .map_err(|_| SnapshotError::InvalidData("virtio-blk sync aborted".into()))?
+                .map_err(|e| SnapshotError::InvalidData(format!("virtio-blk sync failed: {e}")))?;
+        }
+        let _ = self.poll(queues);
+        Ok(())
+    }
+
+    fn save_device_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u64(self.capacity_sectors);
+        w.write_bool(self.read_only);
+        Ok(())
+    }
+
+    fn restore_device_state(
+        &mut self,
+        r: &mut SnapshotReader<'_>,
+        version: u32,
+    ) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        let cap = r.read_u64()?;
+        let ro = r.read_bool()?;
+        if cap != self.capacity_sectors || ro != self.read_only {
+            return Err(SnapshotError::InvalidData(format!(
+                "virtio-blk geometry/mode mismatch: snapshot ({cap}, ro={ro}), host ({}, ro={})",
+                self.capacity_sectors, self.read_only
+            )));
+        }
+        Ok(())
     }
 }
 

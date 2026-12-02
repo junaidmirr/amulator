@@ -1,6 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use amulator_devices::snapshot::{
+    Result as SnapResult, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 use amulator_display::DisplayInputEvent;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -224,5 +227,38 @@ impl VirtioDevice for VirtioInput {
         } else {
             false
         }
+    }
+
+    fn save_device_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u8(self.config_select);
+        w.write_u8(self.config_subsel);
+        let q = self.pending.lock().unwrap();
+        w.write_u32(q.len() as u32);
+        for ev in q.iter() {
+            w.write_raw(ev);
+        }
+        Ok(())
+    }
+
+    fn restore_device_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        self.config_select = r.read_u8()?;
+        self.config_subsel = r.read_u8()?;
+        let count = r.read_u32()? as usize;
+        if count > 4096 {
+            return Err(SnapshotError::InvalidBounds("virtio-input pending overflow"));
+        }
+        let mut q = self.pending.lock().unwrap();
+        q.clear();
+        for _ in 0..count {
+            let ev: [u8; 8] = r.read_raw(8)?.try_into().unwrap();
+            q.push_back(ev);
+        }
+        Ok(())
     }
 }

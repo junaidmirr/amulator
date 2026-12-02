@@ -4,6 +4,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use amulator_devices::snapshot::{
+    Result as SnapResult, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 use amulator_display::DisplaySink;
 use amulator_gpu3d::{
     Gpu3dError, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBackendKind, VirglBox,
@@ -852,6 +855,120 @@ impl VirtioDevice for VirtioGpu {
         self.scanout_resource = None;
         self.pending_fences.clear();
         self.completed_fences.lock().unwrap().clear();
+    }
+
+    fn prepare_snapshot(&mut self, _queues: &mut [VirtQueue]) -> SnapResult<()> {
+        if self.mode.is_virgl() {
+            return Err(SnapshotError::InvalidData(
+                "snapshots are only supported with --gpu software (virgl 3D state cannot be serialized)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn save_device_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        if self.mode.is_virgl() {
+            return Err(SnapshotError::InvalidData(
+                "snapshots are only supported with --gpu software".into(),
+            ));
+        }
+        w.write_u32(self.width);
+        w.write_u32(self.height);
+        w.write_bool(self.scanout_resource.is_some());
+        w.write_u32(self.scanout_resource.unwrap_or(0));
+        w.write_u32(self.scanout_rect.0);
+        w.write_u32(self.scanout_rect.1);
+        w.write_u32(self.resources.len() as u32);
+        for (&res_id, res) in &self.resources {
+            w.write_u32(res_id);
+            w.write_u32(res.width);
+            w.write_u32(res.height);
+            w.write_u32(res.format);
+            w.write_bytes(&res.pixels)?;
+            w.write_u32(res.backing.len() as u32);
+            for &(addr, len) in &res.backing {
+                w.write_u64(addr);
+                w.write_u32(len);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_device_state(
+        &mut self,
+        r: &mut SnapshotReader<'_>,
+        version: u32,
+    ) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        if self.mode.is_virgl() {
+            return Err(SnapshotError::InvalidData(
+                "snapshots cannot be restored into --gpu virgl; pass --gpu software".into(),
+            ));
+        }
+        self.width = r.read_u32()?;
+        self.height = r.read_u32()?;
+        let has_scanout = r.read_bool()?;
+        let scanout_id = r.read_u32()?;
+        self.scanout_resource = if has_scanout { Some(scanout_id) } else { None };
+        let sw = r.read_u32()?;
+        let sh = r.read_u32()?;
+        self.scanout_rect = (sw, sh);
+        let res_count = r.read_u32()? as usize;
+        if res_count > 256 {
+            return Err(SnapshotError::InvalidBounds("virtio-gpu resource count > 256"));
+        }
+        self.resources.clear();
+        for _ in 0..res_count {
+            let res_id = r.read_u32()?;
+            let rw = r.read_u32()?;
+            let rh = r.read_u32()?;
+            let format = r.read_u32()?;
+            let pixels = r.read_bytes(64 * 1024 * 1024)?;
+            let back_len = r.read_u32()? as usize;
+            if back_len > 4096 {
+                return Err(SnapshotError::InvalidBounds("virtio-gpu backing count > 4096"));
+            }
+            let mut backing = Vec::with_capacity(back_len);
+            for _ in 0..back_len {
+                backing.push((r.read_u64()?, r.read_u32()?));
+            }
+            self.resources.insert(
+                res_id,
+                Resource2D {
+                    width: rw,
+                    height: rh,
+                    format,
+                    pixels,
+                    backing,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn on_post_restore(&mut self) {
+        if let Some(res_id) = self.scanout_resource {
+            if let Some(res) = self.resources.get(&res_id) {
+                let is_bgra = res.format <= 4;
+                self.xrgb_scratch.clear();
+                self.xrgb_scratch.reserve(res.pixels.len() / 4);
+                for px in res.pixels.chunks_exact(4) {
+                    let xrgb = if is_bgra {
+                        (u32::from(px[2]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[0])
+                    } else {
+                        (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2])
+                    };
+                    self.xrgb_scratch.push(xrgb);
+                }
+                self.sink
+                    .present_xrgb(res.width, res.height, &self.xrgb_scratch);
+            }
+        }
     }
 }
 

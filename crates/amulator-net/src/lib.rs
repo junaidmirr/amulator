@@ -73,6 +73,9 @@ pub trait NetBackend: Send {
 
     /// Registers a wake callback invoked whenever new RX frames arrive for the guest.
     fn set_rx_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>);
+
+    /// Tears down active host sockets/connections and rebinds port forwards (used on snapshot restore).
+    fn reset_connections(&mut self) {}
 }
 
 const MAX_LOOPBACK_PACKETS: usize = 64;

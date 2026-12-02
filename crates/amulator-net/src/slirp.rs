@@ -262,6 +262,7 @@ pub struct SlirpBackend {
     wake_write_fd: c_int,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    forwards: Vec<PortForward>,
 }
 
 impl SlirpBackend {
@@ -350,7 +351,23 @@ impl SlirpBackend {
             wake_write_fd,
             stop,
             worker: Some(worker),
+            forwards: forwards.to_vec(),
         })
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.kick();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if self.wake_write_fd >= 0 {
+            // SAFETY: `wake_write_fd` is owned by `SlirpBackend`.
+            unsafe {
+                libc::close(self.wake_write_fd);
+            }
+            self.wake_write_fd = -1;
+        }
     }
 
     fn kick(&self) {
@@ -364,15 +381,7 @@ impl SlirpBackend {
 
 impl Drop for SlirpBackend {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.kick();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-        // SAFETY: `wake_write_fd` is owned by `SlirpBackend`.
-        unsafe {
-            libc::close(self.wake_write_fd);
-        }
+        self.shutdown();
     }
 }
 
@@ -396,6 +405,23 @@ impl NetBackend for SlirpBackend {
 
     fn set_rx_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
         *self.state.waker.lock().unwrap() = Some(waker);
+    }
+
+    fn reset_connections(&mut self) {
+        let waker = self.state.waker.lock().unwrap().clone();
+        let forwards = self.forwards.clone();
+        self.shutdown();
+        match Self::new(&forwards) {
+            Ok(mut fresh) => {
+                if let Some(w) = waker {
+                    fresh.set_rx_waker(w);
+                }
+                *self = fresh;
+            }
+            Err(e) => {
+                warn!("slirp reset_connections failed: {e}");
+            }
+        }
     }
 }
 

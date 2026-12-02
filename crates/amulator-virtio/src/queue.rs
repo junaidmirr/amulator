@@ -1,5 +1,8 @@
 use std::sync::atomic::{fence, Ordering};
 
+use amulator_devices::snapshot::{
+    Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 use thiserror::Error;
 use vm_memory::{Bytes, GuestAddress, GuestMemory};
 
@@ -49,6 +52,49 @@ pub struct VirtQueue {
     pub used_addr: u64,
     next_avail: u16,
     next_used: u16,
+}
+
+impl Snapshot for VirtQueue {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u16(self.max_size);
+        w.write_u16(self.size);
+        w.write_bool(self.ready);
+        w.write_u64(self.desc_addr);
+        w.write_u64(self.avail_addr);
+        w.write_u64(self.used_addr);
+        w.write_u16(self.next_avail);
+        w.write_u16(self.next_used);
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        let max_size = r.read_u16()?;
+        let size = r.read_u16()?;
+        let ready = r.read_bool()?;
+        let desc_addr = r.read_u64()?;
+        let avail_addr = r.read_u64()?;
+        let used_addr = r.read_u64()?;
+        let next_avail = r.read_u16()?;
+        let next_used = r.read_u16()?;
+        if max_size != self.max_size || size > self.max_size || (size != 0 && !size.is_power_of_two())
+        {
+            return Err(SnapshotError::InvalidBounds("invalid virtqueue size"));
+        }
+        self.size = size;
+        self.ready = ready;
+        self.desc_addr = desc_addr;
+        self.avail_addr = avail_addr;
+        self.used_addr = used_addr;
+        self.next_avail = next_avail;
+        self.next_used = next_used;
+        Ok(())
+    }
 }
 
 impl VirtQueue {
