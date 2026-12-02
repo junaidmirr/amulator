@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bus::Device;
+use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
 
 /// Minimal MC146818 CMOS/RTC (ports `0x70..=0x71`) returning host UTC wall-clock time.
 pub struct CmosRtc {
@@ -71,6 +72,26 @@ fn utc_from_unix_secs(unix_secs: u64) -> (i64, u8, u8, u8, u8, u8, u8) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
     let year = y + i64::from(m <= 2);
     (year, m, d, dow, hour, min, sec)
+}
+
+impl Snapshot for CmosRtc {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u8(self.index);
+        w.write_u8(self.reg_b);
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        self.index = r.read_u8()?;
+        self.reg_b = r.read_u8()?;
+        r.finish()
+    }
 }
 
 impl Device for CmosRtc {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bus::Device;
+use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
 
 pub const LAPIC_BASE: u64 = 0xfee0_0000;
 pub const LAPIC_SIZE: u64 = 0x1000;
@@ -58,6 +59,120 @@ pub struct Lapic {
     tsc_hz: u64,
     pending_ipis: VecDeque<u8>,
     pending_sipi: Option<u8>,
+}
+
+impl Snapshot for Lapic {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        let now = Instant::now();
+        w.write_u8(self.apic_id);
+        w.write_u32(self.id);
+        w.write_u32(self.ldr);
+        w.write_u32(self.dfr);
+        w.write_u32(self.tpr);
+        w.write_u32(self.svr);
+        w.write_u32(self.lvt_timer);
+        w.write_u32(self.lvt_lint0);
+        w.write_u32(self.lvt_lint1);
+        w.write_u32(self.lvt_error);
+        w.write_u32(self.timer_init);
+        w.write_u32(self.timer_div);
+        w.write_u32(self.icr_lo);
+        w.write_u32(self.icr_hi);
+        let start_elapsed_ns = now.saturating_duration_since(self.timer_start).as_nanos() as u64;
+        w.write_u64(start_elapsed_ns);
+        w.write_bool(self.timer_deadline.is_some());
+        let rem_ns = self
+            .timer_deadline
+            .map_or(0, |d| d.saturating_duration_since(now).as_nanos() as u64);
+        w.write_u64(rem_ns);
+        w.write_u64(self.timer_period.as_nanos() as u64);
+        w.write_u64(self.tsc_deadline);
+        w.write_u64(self.tsc_hz);
+        let ipis: Vec<u8> = self.pending_ipis.iter().copied().collect();
+        w.write_bytes(&ipis)?;
+        w.write_bool(self.pending_sipi.is_some());
+        w.write_u8(self.pending_sipi.unwrap_or(0));
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        let now = Instant::now();
+        self.apic_id = r.read_u8()?;
+        self.id = r.read_u32()?;
+        self.ldr = r.read_u32()?;
+        self.dfr = r.read_u32()?;
+        self.tpr = r.read_u32()?;
+        self.svr = r.read_u32()?;
+        self.lvt_timer = r.read_u32()?;
+        self.lvt_lint0 = r.read_u32()?;
+        self.lvt_lint1 = r.read_u32()?;
+        self.lvt_error = r.read_u32()?;
+        self.timer_init = r.read_u32()?;
+        self.timer_div = r.read_u32()?;
+        self.icr_lo = r.read_u32()?;
+        self.icr_hi = r.read_u32()?;
+        let start_elapsed_ns = r.read_u64()?;
+        self.timer_start = now
+            .checked_sub(Duration::from_nanos(start_elapsed_ns))
+            .unwrap_or(now);
+        let has_deadline = r.read_bool()?;
+        let rem_ns = r.read_u64()?;
+        self.timer_deadline = if has_deadline {
+            Some(now + Duration::from_nanos(rem_ns))
+        } else {
+            None
+        };
+        self.timer_period = Duration::from_nanos(r.read_u64()?);
+        self.tsc_deadline = r.read_u64()?;
+        self.tsc_hz = r.read_u64()?;
+        let ipis = r.read_bytes(1024)?;
+        self.pending_ipis = ipis.into();
+        let has_sipi = r.read_bool()?;
+        let sipi = r.read_u8()?;
+        self.pending_sipi = if has_sipi { Some(sipi) } else { None };
+        Ok(())
+    }
+}
+
+impl Snapshot for LapicCluster {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u32(self.lapics.len() as u32);
+        for l in &self.lapics {
+            l.save_state(w)?;
+        }
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        let count = r.read_u32()? as usize;
+        if count != self.lapics.len() {
+            return Err(SnapshotError::InvalidData(format!(
+                "LAPIC count mismatch: snapshot has {count}, VM has {}",
+                self.lapics.len()
+            )));
+        }
+        let now = Instant::now();
+        for (idx, l) in self.lapics.iter_mut().enumerate() {
+            l.restore_state(r, version)?;
+            if let (Some(armer), Some(dl)) = (&self.timer_armer, l.timer_deadline) {
+                let ns = dl.saturating_duration_since(now).as_nanos() as u64;
+                armer(idx as u8, Some(ns.max(1)));
+            }
+        }
+        r.finish()
+    }
 }
 
 impl Default for Lapic {

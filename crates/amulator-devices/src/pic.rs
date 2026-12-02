@@ -1,4 +1,5 @@
 use crate::bus::Device;
+use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
 
 /// Dual 8259A Programmable Interrupt Controller (master `0x20..=0x21`, slave `0xa0..=0xa1`).
 pub struct Pic8259 {
@@ -91,6 +92,46 @@ impl SinglePic {
             return None;
         }
         Some(highest)
+    }
+    fn save_to(&self, w: &mut SnapshotWriter) {
+        w.write_u8(self.irr);
+        w.write_u8(self.isr);
+        w.write_u8(self.imr);
+        w.write_u8(self.vector_base);
+        w.write_u8(self.icw_step);
+        w.write_bool(self.expect_icw4);
+        w.write_bool(self.read_isr);
+    }
+
+    fn restore_from(&mut self, r: &mut SnapshotReader<'_>) -> SnapResult<()> {
+        self.irr = r.read_u8()?;
+        self.isr = r.read_u8()?;
+        self.imr = r.read_u8()?;
+        self.vector_base = r.read_u8()?;
+        self.icw_step = r.read_u8()?;
+        self.expect_icw4 = r.read_bool()?;
+        self.read_isr = r.read_bool()?;
+        Ok(())
+    }
+}
+
+impl Snapshot for Pic8259 {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        self.master.save_to(w);
+        self.slave.save_to(w);
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        self.master.restore_from(r)?;
+        self.slave.restore_from(r)?;
+        r.finish()
     }
 }
 

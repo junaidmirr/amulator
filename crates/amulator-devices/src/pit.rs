@@ -1,6 +1,7 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::bus::Device;
+use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
 
 pub const PIT_IRQ: u8 = 0;
 const PIT_HZ: u64 = 1_193_182;
@@ -98,6 +99,68 @@ impl Channel {
             self.read_hi = false;
             self.write_hi = false;
         }
+    }
+
+    fn save_to(&self, w: &mut SnapshotWriter, now: Instant) {
+        w.write_u16(self.reload);
+        w.write_bool(self.latch.is_some());
+        w.write_u16(self.latch.unwrap_or(0));
+        w.write_bool(self.read_hi);
+        w.write_bool(self.write_hi);
+        w.write_u8(self.access_mode);
+        w.write_bool(self.started_at.is_some());
+        let elapsed_ns = self
+            .started_at
+            .map_or(0, |s| now.saturating_duration_since(s).as_nanos() as u64);
+        w.write_u64(elapsed_ns);
+    }
+
+    fn restore_from(&mut self, r: &mut SnapshotReader<'_>, now: Instant) -> SnapResult<()> {
+        self.reload = r.read_u16()?;
+        let has_latch = r.read_bool()?;
+        let latch_val = r.read_u16()?;
+        self.latch = if has_latch { Some(latch_val) } else { None };
+        self.read_hi = r.read_bool()?;
+        self.write_hi = r.read_bool()?;
+        self.access_mode = r.read_u8()?;
+        let has_start = r.read_bool()?;
+        let elapsed_ns = r.read_u64()?;
+        self.started_at = if has_start {
+            Some(now.checked_sub(Duration::from_nanos(elapsed_ns)).unwrap_or(now))
+        } else {
+            None
+        };
+        Ok(())
+    }
+}
+
+impl Snapshot for Pit8254 {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        let now = Instant::now();
+        self.ch0.save_to(w, now);
+        self.ch2.save_to(w, now);
+        w.write_u8(self.port61);
+        let tick_elapsed_ns = now.saturating_duration_since(self.last_tick).as_nanos() as u64;
+        w.write_u64(tick_elapsed_ns);
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        let now = Instant::now();
+        self.ch0.restore_from(r, now)?;
+        self.ch2.restore_from(r, now)?;
+        self.port61 = r.read_u8()?;
+        let tick_elapsed_ns = r.read_u64()?;
+        self.last_tick = now
+            .checked_sub(Duration::from_nanos(tick_elapsed_ns))
+            .unwrap_or(now);
+        r.finish()
     }
 }
 

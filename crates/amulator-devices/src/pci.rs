@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::bus::Device;
+use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
 
 pub const PCI_CONFIG_ADDR_PORT: u16 = 0x0cf8;
 pub const PCI_CONFIG_DATA_PORT: u16 = 0x0cfc;
@@ -43,6 +44,24 @@ impl PciHostBridge {
             0x0c => 0x0000_0000,
             _ => 0,
         }
+    }
+}
+
+impl Snapshot for PciHostBridge {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u32(self.config_addr);
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        self.config_addr = r.read_u32()?;
+        r.finish()
     }
 }
 

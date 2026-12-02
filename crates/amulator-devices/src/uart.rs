@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 
 use crate::bus::Device;
+use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
 
 pub const COM1_PORT: u16 = 0x3f8;
 pub const COM1_IRQ: u8 = 4;
@@ -55,6 +56,40 @@ impl Uart8250 {
 
     fn dlab(&self) -> bool {
         (self.lcr & 0x80) != 0
+    }
+}
+
+impl Snapshot for Uart8250 {
+    fn save_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
+        w.write_u8(self.ier);
+        w.write_u8(self.lcr);
+        w.write_u8(self.mcr);
+        w.write_u8(self.scr);
+        w.write_u8(self.dll);
+        w.write_u8(self.dlm);
+        w.write_bool(self.thre_pending);
+        let rx: Vec<u8> = self.rx_fifo.iter().copied().collect();
+        w.write_bytes(&rx)?;
+        Ok(())
+    }
+
+    fn restore_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
+        if version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                got: version,
+            });
+        }
+        self.ier = r.read_u8()?;
+        self.lcr = r.read_u8()?;
+        self.mcr = r.read_u8()?;
+        self.scr = r.read_u8()?;
+        self.dll = r.read_u8()?;
+        self.dlm = r.read_u8()?;
+        self.thre_pending = r.read_bool()?;
+        let rx = r.read_bytes(65536)?;
+        self.rx_fifo = rx.into();
+        r.finish()
     }
 }
 
