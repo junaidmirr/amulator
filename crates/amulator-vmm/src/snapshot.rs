@@ -1,0 +1,553 @@
+//! Snapshot RAM (sparse `mmap` + optional `zstd`), APFS `clonefile()`, SHA-256 disk checks,
+//! and vCPU/VMM section codecs.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+
+use amulator_devices::snapshot::{
+    crc32, Result as SnapResult, SnapshotError, SnapshotReader, SnapshotWriter, MAX_RAM_BYTES,
+};
+use amulator_hv::{SegmentReg, VcpuSnapshot};
+
+use crate::memory::GuestMemory;
+
+pub const RAM_MAGIC: &[u8; 8] = b"AMRAM001";
+pub const RAM_VERSION: u32 = 1;
+pub const PAGE_SIZE: usize = 4096;
+const RAM_HEADER_LEN: usize = 40;
+
+extern "C" {
+    fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    fn CC_SHA256_Init(c: *mut CCSha256Ctx) -> c_int;
+    fn CC_SHA256_Update(c: *mut CCSha256Ctx, data: *const c_void, len: u32) -> c_int;
+    fn CC_SHA256_Final(md: *mut u8, c: *mut CCSha256Ctx) -> c_int;
+
+    fn ZSTD_compressBound(src_size: usize) -> usize;
+    fn ZSTD_compress(
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        src_size: usize,
+        compression_level: c_int,
+    ) -> usize;
+    fn ZSTD_getFrameContentSize(src: *const c_void, src_size: usize) -> u64;
+    fn ZSTD_decompress(
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        compressed_size: usize,
+    ) -> usize;
+    fn ZSTD_isError(code: usize) -> c_uint;
+}
+
+use std::ffi::c_uint;
+
+#[repr(C)]
+struct CCSha256Ctx {
+    count: [u32; 2],
+    hash: [u32; 8],
+    wbuf: [u32; 16],
+}
+
+/// Computes SHA-256 digest of a file on disk (streaming in 1 MiB chunks).
+pub fn sha256_file(path: &Path) -> SnapResult<[u8; 32]> {
+    let mut file = File::open(path)
+        .map_err(|e| SnapshotError::InvalidData(format!("open {} failed: {e}", path.display())))?;
+    let mut ctx = std::mem::MaybeUninit::<CCSha256Ctx>::uninit();
+    // SAFETY: `ctx` is an out-pointer initialized by `CC_SHA256_Init`.
+    unsafe { CC_SHA256_Init(ctx.as_mut_ptr()) };
+    let mut ctx = unsafe { ctx.assume_init() };
+
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            SnapshotError::InvalidData(format!("read {} failed: {e}", path.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        // SAFETY: `ctx` is initialized and `&buf[..n]` is valid for `n` bytes.
+        unsafe { CC_SHA256_Update(&mut ctx, buf.as_ptr().cast::<c_void>(), n as u32) };
+    }
+    let mut digest = [0u8; 32];
+    // SAFETY: `digest` is 32 bytes and `ctx` is initialized.
+    unsafe { CC_SHA256_Final(digest.as_mut_ptr(), &mut ctx) };
+    Ok(digest)
+}
+
+/// Clones `src` to `dst` using APFS `clonefile()` (copy-on-write, O(1) metadata),
+/// falling back to `std::fs::copy` on non-APFS or cross-volume targets.
+pub fn clone_or_copy_disk(src: &Path, dst: &Path) -> SnapResult<()> {
+    let _ = std::fs::remove_file(dst);
+    let c_src = CString::new(src.as_os_str().as_encoded_bytes())
+        .map_err(|_| SnapshotError::InvalidData("disk path contains NUL".into()))?;
+    let c_dst = CString::new(dst.as_os_str().as_encoded_bytes())
+        .map_err(|_| SnapshotError::InvalidData("disk clone path contains NUL".into()))?;
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths.
+    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
+        std::fs::copy(src, dst)
+            .map_err(|e| SnapshotError::InvalidData(format!("disk copy failed: {e}")))?;
+        return Ok(());
+    }
+    Err(SnapshotError::InvalidData(format!(
+        "clonefile({} -> {}) failed: {err}",
+        src.display(),
+        dst.display()
+    )))
+}
+
+fn is_zero_page(page: &[u8]) -> bool {
+    page.chunks_exact(8).all(|c| c == [0u8; 8])
+}
+
+/// Builds the sparse `AMRAM001` byte stream in memory or writes it directly to `ram.bin` / `ram.zst`.
+pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapResult<()> {
+    let ram_size = mem.size();
+    if ram_size == 0 || ram_size % PAGE_SIZE != 0 || (ram_size as u64) > MAX_RAM_BYTES {
+        return Err(SnapshotError::InvalidBounds("invalid guest RAM size"));
+    }
+    let total_pages = ram_size / PAGE_SIZE;
+    // SAFETY: `mem.host_ptr()` points to `ram_size` valid bytes of guest RAM while VM is paused.
+    let ram = unsafe { std::slice::from_raw_parts(mem.host_ptr(), ram_size) };
+
+    let mut pfns: Vec<u64> = Vec::new();
+    for pfn in 0..total_pages {
+        let off = pfn * PAGE_SIZE;
+        if !is_zero_page(&ram[off..off + PAGE_SIZE]) {
+            pfns.push(pfn as u64);
+        }
+    }
+
+    let mut index_bytes = Vec::with_capacity(pfns.len() * 8);
+    for &pfn in &pfns {
+        index_bytes.extend_from_slice(&pfn.to_le_bytes());
+    }
+    let index_crc = crc32(&index_bytes);
+    let raw_header_and_index = RAM_HEADER_LEN + index_bytes.len();
+    let data_offset = raw_header_and_index.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    let pad_len = data_offset - raw_header_and_index;
+
+    let mut header = [0u8; RAM_HEADER_LEN];
+    header[0..8].copy_from_slice(RAM_MAGIC);
+    header[8..12].copy_from_slice(&RAM_VERSION.to_le_bytes());
+    header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    header[16..24].copy_from_slice(&(ram_size as u64).to_le_bytes());
+    header[24..32].copy_from_slice(&(pfns.len() as u64).to_le_bytes());
+    header[32..36].copy_from_slice(&index_crc.to_le_bytes());
+    header[36..40].copy_from_slice(&(data_offset as u32).to_le_bytes());
+
+    if !use_zstd {
+        let path = dir.join("ram.bin");
+        let mut f = File::create(&path)
+            .map_err(|e| SnapshotError::InvalidData(format!("create ram.bin: {e}")))?;
+        f.write_all(&header)
+            .and_then(|()| f.write_all(&index_bytes))
+            .and_then(|()| {
+                if pad_len > 0 {
+                    f.write_all(&vec![0u8; pad_len])
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin header: {e}")))?;
+        for &pfn in &pfns {
+            let off = (pfn as usize) * PAGE_SIZE;
+            f.write_all(&ram[off..off + PAGE_SIZE])
+                .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin page: {e}")))?;
+        }
+        return Ok(());
+    }
+
+    let total_raw = data_offset + pfns.len() * PAGE_SIZE;
+    let mut raw = Vec::with_capacity(total_raw);
+    raw.extend_from_slice(&header);
+    raw.extend_from_slice(&index_bytes);
+    raw.resize(data_offset, 0);
+    for &pfn in &pfns {
+        let off = (pfn as usize) * PAGE_SIZE;
+        raw.extend_from_slice(&ram[off..off + PAGE_SIZE]);
+    }
+    // SAFETY: `ZSTD_compressBound` computes worst-case compressed size for `raw.len()`.
+    let bound = unsafe { ZSTD_compressBound(raw.len()) };
+    let mut compressed = vec![0u8; bound];
+    // SAFETY: `compressed` has `bound` bytes and `raw` has `raw.len()` bytes.
+    let csize = unsafe {
+        ZSTD_compress(
+            compressed.as_mut_ptr().cast::<c_void>(),
+            compressed.len(),
+            raw.as_ptr().cast::<c_void>(),
+            raw.len(),
+            3,
+        )
+    };
+    // SAFETY: `ZSTD_isError` checks the return code from `ZSTD_compress`.
+    if unsafe { ZSTD_isError(csize) } != 0 {
+        return Err(SnapshotError::InvalidData("zstd compression failed".into()));
+    }
+    compressed.truncate(csize);
+    std::fs::write(dir.join("ram.zst"), &compressed)
+        .map_err(|e| SnapshotError::InvalidData(format!("write ram.zst: {e}")))?;
+    Ok(())
+}
+
+struct ParsedRamHeader {
+    ram_size: u64,
+    nonzero_pages: usize,
+    data_offset: usize,
+    pfns: Vec<u64>,
+}
+
+fn parse_and_validate_ram_header(buf: &[u8], expected_ram_size: usize) -> SnapResult<ParsedRamHeader> {
+    if buf.len() < RAM_HEADER_LEN {
+        return Err(SnapshotError::InvalidBounds("ram header truncated"));
+    }
+    if &buf[0..8] != RAM_MAGIC {
+        return Err(SnapshotError::BadMagic);
+    }
+    let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    if version != RAM_VERSION {
+        return Err(SnapshotError::UnsupportedVersion {
+            expected: RAM_VERSION,
+            got: version,
+        });
+    }
+    let page_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+    if page_size != PAGE_SIZE {
+        return Err(SnapshotError::InvalidBounds("unsupported RAM page_size"));
+    }
+    let ram_size = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    if ram_size != expected_ram_size as u64 || ram_size > MAX_RAM_BYTES {
+        return Err(SnapshotError::InvalidBounds("RAM size mismatch"));
+    }
+    let nonzero_pages_u64 = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let total_pages = ram_size / PAGE_SIZE as u64;
+    if nonzero_pages_u64 > total_pages {
+        return Err(SnapshotError::InvalidBounds("nonzero_pages > total_pages"));
+    }
+    let nonzero_pages = nonzero_pages_u64 as usize;
+    let expected_crc = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+    let data_offset = u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize;
+    let index_end = RAM_HEADER_LEN + nonzero_pages * 8;
+    if data_offset < index_end || !data_offset.is_multiple_of(PAGE_SIZE) {
+        return Err(SnapshotError::InvalidBounds("invalid RAM data_offset"));
+    }
+    if buf.len() < data_offset {
+        return Err(SnapshotError::InvalidBounds("truncated RAM index"));
+    }
+    let index_slice = &buf[RAM_HEADER_LEN..index_end];
+    let got_crc = crc32(index_slice);
+    if got_crc != expected_crc {
+        return Err(SnapshotError::ChecksumMismatch {
+            what: "RAM PFN index",
+            expected: expected_crc,
+            got: got_crc,
+        });
+    }
+    let mut pfns = Vec::with_capacity(nonzero_pages);
+    let mut prev: Option<u64> = None;
+    for chunk in index_slice.chunks_exact(8) {
+        let pfn = u64::from_le_bytes(chunk.try_into().unwrap());
+        if pfn >= total_pages {
+            return Err(SnapshotError::InvalidBounds("PFN out of RAM bounds"));
+        }
+        if let Some(p) = prev {
+            if pfn <= p {
+                return Err(SnapshotError::InvalidBounds("PFNs not strictly increasing"));
+            }
+        }
+        prev = Some(pfn);
+        pfns.push(pfn);
+    }
+    Ok(ParsedRamHeader {
+        ram_size,
+        nonzero_pages,
+        data_offset,
+        pfns,
+    })
+}
+
+/// Restores guest RAM from `ram.bin` (lazy `mmap(MAP_PRIVATE | MAP_FIXED)`) or `ram.zst`.
+pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapResult<()> {
+    if !use_zstd {
+        let path = dir.join("ram.bin");
+        let mut f = File::open(&path)
+            .map_err(|e| SnapshotError::InvalidData(format!("open ram.bin: {e}")))?;
+        let file_len = f
+            .metadata()
+            .map_err(|e| SnapshotError::InvalidData(format!("stat ram.bin: {e}")))?
+            .len();
+        let mut hdr = [0u8; RAM_HEADER_LEN];
+        f.read_exact(&mut hdr)
+            .map_err(|_| SnapshotError::InvalidBounds("truncated ram.bin header"))?;
+        if &hdr[0..8] != RAM_MAGIC {
+            return Err(SnapshotError::BadMagic);
+        }
+        let nonzero = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        let data_offset = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as u64;
+        let max_total = (mem.size() / PAGE_SIZE) as u64;
+        if nonzero > max_total {
+            return Err(SnapshotError::InvalidBounds("nonzero_pages > total_pages"));
+        }
+        let needed_len = data_offset
+            .checked_add(nonzero * PAGE_SIZE as u64)
+            .ok_or(SnapshotError::InvalidBounds("ram.bin size overflow"))?;
+        if file_len < needed_len {
+            return Err(SnapshotError::InvalidBounds("truncated ram.bin payloads"));
+        }
+        let mut prefix = vec![0u8; data_offset as usize];
+        use std::io::Seek;
+        f.seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| f.read_exact(&mut prefix))
+            .map_err(|_| SnapshotError::InvalidBounds("truncated ram.bin index"))?;
+        let parsed = parse_and_validate_ram_header(&prefix, mem.size())?;
+
+        // Coalesce contiguous PFNs into runs and mmap(MAP_PRIVATE | MAP_FIXED) directly from ram.bin.
+        let fd = f.as_raw_fd();
+        let host_base = mem.host_ptr() as *mut u8;
+        let mut i = 0usize;
+        while i < parsed.pfns.len() {
+            let start_pfn = parsed.pfns[i];
+            let file_page_start = i;
+            let mut run = 1usize;
+            while i + run < parsed.pfns.len() && parsed.pfns[i + run] == start_pfn + run as u64 {
+                run += 1;
+            }
+            let gpa_off = (start_pfn as usize) * PAGE_SIZE;
+            let file_off = parsed.data_offset + file_page_start * PAGE_SIZE;
+            // SAFETY: `host_base.add(gpa_off)` is page-aligned inside `GuestMemory` (`ram_size`),
+            // and `file_off..file_off + run * PAGE_SIZE` is validated within `file_len`.
+            let mapped = unsafe {
+                libc::mmap(
+                    host_base.add(gpa_off).cast::<c_void>(),
+                    run * PAGE_SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED,
+                    fd,
+                    file_off as libc::off_t,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(SnapshotError::InvalidData(format!(
+                    "mmap(MAP_FIXED) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            i += run;
+        }
+        return Ok(());
+    }
+
+    let compressed = std::fs::read(dir.join("ram.zst"))
+        .map_err(|e| SnapshotError::InvalidData(format!("read ram.zst: {e}")))?;
+    // SAFETY: `compressed` is a valid byte slice.
+    let decomp_size = unsafe {
+        ZSTD_getFrameContentSize(compressed.as_ptr().cast::<c_void>(), compressed.len())
+    };
+    let max_stream = (mem.size() as u64) + 64 * 1024 * 1024;
+    if decomp_size == u64::MAX || decomp_size == u64::MAX - 1 || decomp_size > max_stream {
+        return Err(SnapshotError::InvalidBounds("invalid zstd RAM frame size"));
+    }
+    let mut raw = vec![0u8; decomp_size as usize];
+    // SAFETY: `raw` has `decomp_size` bytes and `compressed` is valid.
+    let got = unsafe {
+        ZSTD_decompress(
+            raw.as_mut_ptr().cast::<c_void>(),
+            raw.len(),
+            compressed.as_ptr().cast::<c_void>(),
+            compressed.len(),
+        )
+    };
+    // SAFETY: `ZSTD_isError` checks `ZSTD_decompress` status.
+    if unsafe { ZSTD_isError(got) } != 0 || got != raw.len() {
+        return Err(SnapshotError::InvalidData("zstd decompression failed".into()));
+    }
+    let parsed = parse_and_validate_ram_header(&raw, mem.size())?;
+    let needed = parsed
+        .data_offset
+        .checked_add(parsed.nonzero_pages * PAGE_SIZE)
+        .ok_or(SnapshotError::InvalidBounds("zstd RAM stream overflow"))?;
+    if raw.len() < needed {
+        return Err(SnapshotError::InvalidBounds("truncated zstd RAM payloads"));
+    }
+    let _ = parsed.ram_size;
+    // SAFETY: `mem.host_ptr()` points to `mem.size()` writable bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(mem.host_ptr() as *mut u8, mem.size()) };
+    for (idx, &pfn) in parsed.pfns.iter().enumerate() {
+        let src_off = parsed.data_offset + idx * PAGE_SIZE;
+        let dst_off = (pfn as usize) * PAGE_SIZE;
+        dst[dst_off..dst_off + PAGE_SIZE].copy_from_slice(&raw[src_off..src_off + PAGE_SIZE]);
+    }
+    Ok(())
+}
+
+/// Serializes all `VcpuSnapshot`s into a `VCPU` section payload.
+pub fn encode_vcpus(vcpus: &[VcpuSnapshot]) -> SnapResult<Vec<u8>> {
+    let mut w = SnapshotWriter::new();
+    w.write_u32(vcpus.len() as u32);
+    for v in vcpus {
+        for &g in &v.gprs {
+            w.write_u64(g);
+        }
+        w.write_u64(v.cr0);
+        w.write_u64(v.cr2);
+        w.write_u64(v.cr3);
+        w.write_u64(v.cr4);
+        w.write_u64(v.cr8);
+        w.write_u64(v.xcr0);
+        w.write_u64(v.efer);
+        w.write_u32(v.vmentry_controls);
+        w.write_u64(v.idt_base);
+        w.write_u32(v.idt_limit);
+        w.write_u64(v.gdt_base);
+        w.write_u32(v.gdt_limit);
+        for s in &v.segments {
+            w.write_u16(s.selector);
+            w.write_u64(s.base);
+            w.write_u32(s.limit);
+            w.write_u32(s.access_rights);
+        }
+        w.write_u32(v.msrs.len() as u32);
+        for &(id, val) in &v.msrs {
+            w.write_u32(id);
+            w.write_u64(val);
+        }
+        w.write_bytes(&v.fpstate)?;
+        w.write_u32(v.interruptibility);
+        w.write_u32(v.activity_state);
+        w.write_u32(v.vmentry_irq_info);
+        w.write_u64(v.guest_tsc);
+    }
+    Ok(w.into_vec())
+}
+
+/// Deserializes `VcpuSnapshot`s from an untrusted `VCPU` section payload.
+pub fn decode_vcpus(payload: &[u8], expected_cpus: usize) -> SnapResult<Vec<VcpuSnapshot>> {
+    let mut r = SnapshotReader::new(payload);
+    let count = r.read_u32()? as usize;
+    if count != expected_cpus || count == 0 || count > 64 {
+        return Err(SnapshotError::InvalidBounds("vCPU count mismatch"));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut gprs = [0u64; 18];
+        for g in &mut gprs {
+            *g = r.read_u64()?;
+        }
+        let cr0 = r.read_u64()?;
+        let cr2 = r.read_u64()?;
+        let cr3 = r.read_u64()?;
+        let cr4 = r.read_u64()?;
+        let cr8 = r.read_u64()?;
+        let xcr0 = r.read_u64()?;
+        let efer = r.read_u64()?;
+        let vmentry_controls = r.read_u32()?;
+        let idt_base = r.read_u64()?;
+        let idt_limit = r.read_u32()?;
+        let gdt_base = r.read_u64()?;
+        let gdt_limit = r.read_u32()?;
+        let mut segments = [SegmentReg {
+            selector: 0,
+            base: 0,
+            limit: 0,
+            access_rights: 0,
+        }; 8];
+        for s in &mut segments {
+            s.selector = r.read_u16()?;
+            s.base = r.read_u64()?;
+            s.limit = r.read_u32()?;
+            s.access_rights = r.read_u32()?;
+        }
+        let msr_count = r.read_u32()? as usize;
+        if msr_count > 128 {
+            return Err(SnapshotError::InvalidBounds("MSR count > 128"));
+        }
+        let mut msrs = Vec::with_capacity(msr_count);
+        for _ in 0..msr_count {
+            msrs.push((r.read_u32()?, r.read_u64()?));
+        }
+        let fpstate = r.read_bytes(16384)?;
+        let interruptibility = r.read_u32()?;
+        let activity_state = r.read_u32()?;
+        let vmentry_irq_info = r.read_u32()?;
+        let guest_tsc = r.read_u64()?;
+        out.push(VcpuSnapshot {
+            gprs,
+            cr0,
+            cr2,
+            cr3,
+            cr4,
+            cr8,
+            xcr0,
+            efer,
+            vmentry_controls,
+            idt_base,
+            idt_limit,
+            gdt_base,
+            gdt_limit,
+            segments,
+            msrs,
+            fpstate,
+            interruptibility,
+            activity_state,
+            vmentry_irq_info,
+            guest_tsc,
+        });
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_ram_raw_mmap_and_zstd_roundtrip_and_corruption_rejection() {
+        let dir = std::env::temp_dir().join(format!("amulator_ram_snap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut mem = GuestMemory::new(256 * 1024).unwrap();
+        mem.write_bytes(4096, b"page-one-data").unwrap();
+        mem.write_bytes(4096 * 10, b"page-ten-data").unwrap();
+
+        // 1. Raw sparse mmap(MAP_PRIVATE) roundtrip
+        save_sparse_ram(&mem, &dir, false).unwrap();
+        let mem2 = GuestMemory::new(256 * 1024).unwrap();
+        restore_sparse_ram(&mem2, &dir, false).unwrap();
+        let mut b1 = [0u8; 13];
+        let mut b10 = [0u8; 13];
+        mem2.read_bytes(4096, &mut b1).unwrap();
+        mem2.read_bytes(4096 * 10, &mut b10).unwrap();
+        assert_eq!(&b1, b"page-one-data");
+        assert_eq!(&b10, b"page-ten-data");
+
+        // 2. Zstd roundtrip
+        save_sparse_ram(&mem, &dir, true).unwrap();
+        let mem3 = GuestMemory::new(256 * 1024).unwrap();
+        restore_sparse_ram(&mem3, &dir, true).unwrap();
+        mem3.read_bytes(4096 * 10, &mut b10).unwrap();
+        assert_eq!(&b10, b"page-ten-data");
+
+        // 3. Corrupt ram.bin rejected
+        let mut raw_bin = std::fs::read(dir.join("ram.bin")).unwrap();
+        raw_bin[40] ^= 0xff; // corrupt PFN index -> CRC mismatch
+        std::fs::write(dir.join("ram.bin"), &raw_bin).unwrap();
+        assert!(restore_sparse_ram(&mem2, &dir, false).is_err());
+
+        // 4. Truncated ram.zst rejected
+        let zst_bytes = std::fs::read(dir.join("ram.zst")).unwrap();
+        std::fs::write(dir.join("ram.zst"), &zst_bytes[..zst_bytes.len() / 2]).unwrap();
+        assert!(restore_sparse_ram(&mem3, &dir, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

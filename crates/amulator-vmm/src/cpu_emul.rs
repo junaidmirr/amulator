@@ -673,6 +673,12 @@ mod tests {
         fn is_interrupt_window_open(&self) -> amulator_hv::Result<bool> {
             Ok(false)
         }
+        fn save_state(&self) -> amulator_hv::Result<amulator_hv::VcpuSnapshot> {
+            unimplemented!()
+        }
+        fn restore_state(&mut self, _: &amulator_hv::VcpuSnapshot) -> amulator_hv::Result<()> {
+            unimplemented!()
+        }
     }
 
     struct MockMmio(u32);

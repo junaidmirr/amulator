@@ -11,4 +11,11 @@ fn main() {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         }
     }
+    for zstd_dir in ["/usr/local/opt/zstd/lib", "/opt/homebrew/opt/zstd/lib"] {
+        if std::path::Path::new(zstd_dir).exists() {
+            println!("cargo:rustc-link-search=native={zstd_dir}");
+            break;
+        }
+    }
+    println!("cargo:rustc-link-lib=zstd");
 }

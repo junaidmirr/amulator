@@ -7,6 +7,7 @@ pub mod error;
 pub mod event;
 pub mod guest;
 pub mod memory;
+pub mod snapshot;
 pub mod vmm;
 
 pub use amulator_virtio::GpuMode;
