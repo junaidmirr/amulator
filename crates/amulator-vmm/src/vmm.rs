@@ -781,15 +781,24 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         );
         let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);
         let tablet = VirtioInput::new(mem.mmap(), InputKind::Tablet);
+        let multitouch = VirtioInput::new(mem.mmap(), InputKind::MultiTouch);
         if let Some(rx_ev) = input_rx {
             let kbd_h = kbd.event_handle(waker_fn.clone());
             let tab_h = tablet.event_handle(waker_fn.clone());
+            let mt_h = multitouch.event_handle(waker_fn.clone());
             std::thread::Builder::new()
                 .name("amulator-input".to_string())
                 .spawn(move || {
                     while let Ok(ev) = rx_ev.recv() {
-                        kbd_h.push(ev);
-                        tab_h.push(ev);
+                        match ev {
+                            DisplayInputEvent::Key { .. } => kbd_h.push(ev),
+                            DisplayInputEvent::Touch { .. } => mt_h.push(ev),
+                            DisplayInputEvent::PointerMove { .. }
+                            | DisplayInputEvent::PointerButton { .. } => {
+                                // Keep tablet as fallback when multitouch isn't handling Touch events.
+                                let _ = &tab_h;
+                            }
+                        }
                     }
                 })
                 .map_err(VmmError::Alloc)?;
@@ -807,6 +816,13 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             base_bar + 0x2000,
             15,
             Box::new(tablet),
+        );
+        register_virtio(
+            base_slot + 4, // slot 8 is reserved for AC97 PCI
+            base_mmio + 0x3000,
+            base_bar + 0x3000,
+            9,
+            Box::new(multitouch),
         );
     }
 

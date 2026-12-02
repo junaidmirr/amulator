@@ -18,11 +18,17 @@ const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
 const BTN_TOUCH: u16 = 0x14a;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const ABS_MT_PRESSURE: u16 = 0x3a;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {
     Keyboard,
     Tablet,
+    MultiTouch,
 }
 
 /// VirtIO input device (`virtio-input`, device ID 18) for keyboard or absolute pointer (tablet).
@@ -57,6 +63,7 @@ impl VirtioInput {
             kind: self.kind,
             pending: self.pending.clone(),
             waker,
+            mt_active: Arc::new(Mutex::new([false; 2])),
         }
     }
 
@@ -95,6 +102,7 @@ pub struct InputEventHandle {
     kind: InputKind,
     pending: Arc<Mutex<VecDeque<[u8; 8]>>>,
     waker: Arc<dyn Fn() + Send + Sync>,
+    mt_active: Arc<Mutex<[bool; 2]>>,
 }
 
 impl InputEventHandle {
@@ -120,6 +128,45 @@ impl InputEventHandle {
                 q.push_back(encode_ev(EV_SYN, 0, 0));
                 drop(q);
                 (self.waker)();
+            }
+            (
+                InputKind::MultiTouch,
+                DisplayInputEvent::Touch {
+                    slot,
+                    tracking_id,
+                    x_norm,
+                    y_norm,
+                    pressure,
+                    sync,
+                },
+            ) => {
+                let slot_idx = usize::from(slot.min(1));
+                let mut active = self.mt_active.lock().unwrap();
+                let was_any = active[0] || active[1];
+                let is_down = tracking_id >= 0;
+                active[slot_idx] = is_down;
+                let now_any = active[0] || active[1];
+
+                q.push_back(encode_ev(EV_ABS, ABS_MT_SLOT, i32::from(slot_idx as u16)));
+                q.push_back(encode_ev(EV_ABS, ABS_MT_TRACKING_ID, tracking_id));
+                if is_down {
+                    q.push_back(encode_ev(EV_ABS, ABS_MT_POSITION_X, i32::from(x_norm)));
+                    q.push_back(encode_ev(EV_ABS, ABS_MT_POSITION_Y, i32::from(y_norm)));
+                    q.push_back(encode_ev(EV_ABS, ABS_MT_PRESSURE, i32::from(pressure)));
+                }
+                if !was_any && now_any {
+                    q.push_back(encode_ev(EV_KEY, BTN_TOUCH, 1));
+                } else if was_any && !now_any {
+                    q.push_back(encode_ev(EV_KEY, BTN_TOUCH, 0));
+                }
+                if sync {
+                    q.push_back(encode_ev(EV_SYN, 0, 0));
+                }
+                drop(active);
+                drop(q);
+                if sync {
+                    (self.waker)();
+                }
             }
             _ => {}
         }
@@ -164,17 +211,22 @@ impl VirtioDevice for VirtioInput {
                 cfg[2] = name.len() as u8;
                 cfg[8..8 + name.len()].copy_from_slice(name);
             }
+            (0x01, 0, InputKind::MultiTouch) => {
+                let name = b"Amulator MultiTouch";
+                cfg[2] = name.len() as u8;
+                cfg[8..8 + name.len()].copy_from_slice(name);
+            }
             (0x11, 1, InputKind::Keyboard) => {
                 // EV_KEY bitmap: keys 1..=120
                 cfg[2] = 16;
                 cfg[8..24].fill(0xff);
             }
-            (0x10, 0, InputKind::Tablet) => {
+            (0x10, 0, InputKind::Tablet | InputKind::MultiTouch) => {
                 // VIRTIO_INPUT_CFG_PROP_BITS: INPUT_PROP_DIRECT (bit 1 = 0x02)
                 cfg[2] = 1;
                 cfg[8] = 0x02;
             }
-            (0x11, 1, InputKind::Tablet) => {
+            (0x11, 1, InputKind::Tablet | InputKind::MultiTouch) => {
                 // EV_KEY bitmap: BTN_TOUCH (0x14a = 330 => byte 41, bit 2 = 0x04)
                 cfg[2] = 42;
                 cfg[8 + 41] = 0x04;
@@ -184,10 +236,40 @@ impl VirtioDevice for VirtioInput {
                 cfg[2] = 1;
                 cfg[8] = 0x03;
             }
+            (0x11, 3, InputKind::MultiTouch) => {
+                // EV_ABS bitmap: ABS_MT_SLOT(0x2f), ABS_MT_POSITION_X(0x35),
+                // ABS_MT_POSITION_Y(0x36), ABS_MT_TRACKING_ID(0x39), ABS_MT_PRESSURE(0x3a)
+                cfg[2] = 8;
+                cfg[8 + (ABS_MT_SLOT as usize / 8)] |= 1 << (ABS_MT_SLOT % 8);
+                cfg[8 + (ABS_MT_POSITION_X as usize / 8)] |= 1 << (ABS_MT_POSITION_X % 8);
+                cfg[8 + (ABS_MT_POSITION_Y as usize / 8)] |= 1 << (ABS_MT_POSITION_Y % 8);
+                cfg[8 + (ABS_MT_TRACKING_ID as usize / 8)] |= 1 << (ABS_MT_TRACKING_ID % 8);
+                cfg[8 + (ABS_MT_PRESSURE as usize / 8)] |= 1 << (ABS_MT_PRESSURE % 8);
+            }
             (0x12, 0 | 1, InputKind::Tablet) => {
                 // virtio_input_absinfo: min=0, max=32767
                 cfg[2] = 20;
                 cfg[12..16].copy_from_slice(&32767i32.to_le_bytes());
+            }
+            (0x12, 0x2f, InputKind::MultiTouch) => {
+                // ABS_MT_SLOT: min=0, max=1
+                cfg[2] = 20;
+                cfg[12..16].copy_from_slice(&1i32.to_le_bytes());
+            }
+            (0x12, 0x35 | 0x36, InputKind::MultiTouch) => {
+                // ABS_MT_POSITION_X / Y: min=0, max=32767
+                cfg[2] = 20;
+                cfg[12..16].copy_from_slice(&32767i32.to_le_bytes());
+            }
+            (0x12, 0x39, InputKind::MultiTouch) => {
+                // ABS_MT_TRACKING_ID: min=0, max=65535
+                cfg[2] = 20;
+                cfg[12..16].copy_from_slice(&65535i32.to_le_bytes());
+            }
+            (0x12, 0x3a, InputKind::MultiTouch) => {
+                // ABS_MT_PRESSURE: min=0, max=255
+                cfg[2] = 20;
+                cfg[12..16].copy_from_slice(&255i32.to_le_bytes());
             }
             _ => {}
         }

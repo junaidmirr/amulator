@@ -23,9 +23,26 @@ pub trait DisplaySink: Send + Sync {
 /// Input event forwarded from the display window to `virtio-input`.
 #[derive(Debug, Clone, Copy)]
 pub enum DisplayInputEvent {
-    Key { keycode: u16, pressed: bool },
-    PointerMove { x_norm: u16, y_norm: u16 },
-    PointerButton { button: u16, pressed: bool },
+    Key {
+        keycode: u16,
+        pressed: bool,
+    },
+    PointerMove {
+        x_norm: u16,
+        y_norm: u16,
+    },
+    PointerButton {
+        button: u16,
+        pressed: bool,
+    },
+    Touch {
+        slot: u16,
+        tracking_id: i32,
+        x_norm: u16,
+        y_norm: u16,
+        pressure: u16,
+        sync: bool,
+    },
 }
 
 /// Headless sink used by `--headless` and integration tests.
@@ -185,6 +202,11 @@ where
         win_h: height.max(1),
         fps_t0: Instant::now(),
         fps_last_frames: 0,
+        alt_held: false,
+        left_pressed: false,
+        pinch_active: false,
+        cursor_x: 16383,
+        cursor_y: 16383,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
@@ -201,6 +223,11 @@ struct App {
     win_h: u32,
     fps_t0: Instant,
     fps_last_frames: u64,
+    alt_held: bool,
+    left_pressed: bool,
+    pinch_active: bool,
+    cursor_x: u16,
+    cursor_y: u16,
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -255,24 +282,129 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.alt_held = mods.state().alt_key();
+                if !self.alt_held && self.pinch_active {
+                    self.pinch_active = false;
+                    (self.on_input)(DisplayInputEvent::Touch {
+                        slot: 1,
+                        tracking_id: -1,
+                        x_norm: 32767 - self.cursor_x,
+                        y_norm: 32767 - self.cursor_y,
+                        pressure: 0,
+                        sync: true,
+                    });
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let x = ((position.x / f64::from(self.win_w)).clamp(0.0, 1.0) * 32767.0) as u16;
                 let y = ((position.y / f64::from(self.win_h)).clamp(0.0, 1.0) * 32767.0) as u16;
+                self.cursor_x = x;
+                self.cursor_y = y;
                 (self.on_input)(DisplayInputEvent::PointerMove {
                     x_norm: x,
                     y_norm: y,
                 });
+                if self.left_pressed {
+                    if self.alt_held {
+                        self.pinch_active = true;
+                        (self.on_input)(DisplayInputEvent::Touch {
+                            slot: 0,
+                            tracking_id: 1,
+                            x_norm: x,
+                            y_norm: y,
+                            pressure: 128,
+                            sync: false,
+                        });
+                        (self.on_input)(DisplayInputEvent::Touch {
+                            slot: 1,
+                            tracking_id: 2,
+                            x_norm: 32767 - x,
+                            y_norm: 32767 - y,
+                            pressure: 128,
+                            sync: true,
+                        });
+                        if let Some(ref win) = self.window {
+                            win.request_redraw();
+                        }
+                    } else {
+                        (self.on_input)(DisplayInputEvent::Touch {
+                            slot: 0,
+                            tracking_id: 1,
+                            x_norm: x,
+                            y_norm: y,
+                            pressure: 128,
+                            sync: true,
+                        });
+                    }
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
                 let code = match button {
-                    MouseButton::Left => 0x110,   // BTN_LEFT
+                    MouseButton::Left => {
+                        self.left_pressed = pressed;
+                        if pressed {
+                            let pinch = self.alt_held;
+                            self.pinch_active = pinch;
+                            (self.on_input)(DisplayInputEvent::Touch {
+                                slot: 0,
+                                tracking_id: 1,
+                                x_norm: self.cursor_x,
+                                y_norm: self.cursor_y,
+                                pressure: 128,
+                                sync: !pinch,
+                            });
+                            if pinch {
+                                (self.on_input)(DisplayInputEvent::Touch {
+                                    slot: 1,
+                                    tracking_id: 2,
+                                    x_norm: 32767 - self.cursor_x,
+                                    y_norm: 32767 - self.cursor_y,
+                                    pressure: 128,
+                                    sync: true,
+                                });
+                                if let Some(ref win) = self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        } else {
+                            let was_pinch = self.pinch_active;
+                            self.pinch_active = false;
+                            (self.on_input)(DisplayInputEvent::Touch {
+                                slot: 0,
+                                tracking_id: -1,
+                                x_norm: self.cursor_x,
+                                y_norm: self.cursor_y,
+                                pressure: 0,
+                                sync: !was_pinch,
+                            });
+                            if was_pinch {
+                                (self.on_input)(DisplayInputEvent::Touch {
+                                    slot: 1,
+                                    tracking_id: -1,
+                                    x_norm: 32767 - self.cursor_x,
+                                    y_norm: 32767 - self.cursor_y,
+                                    pressure: 0,
+                                    sync: true,
+                                });
+                                if let Some(ref win) = self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        }
+                        0x110 // BTN_LEFT
+                    }
                     MouseButton::Right => 0x111,  // BTN_RIGHT
                     MouseButton::Middle => 0x112, // BTN_MIDDLE
                     _ => return,
                 };
                 (self.on_input)(DisplayInputEvent::PointerButton {
                     button: code,
-                    pressed: state == ElementState::Pressed,
+                    pressed,
                 });
             }
             WindowEvent::RedrawRequested => {
@@ -308,8 +440,16 @@ impl App {
             let iosurface_id = self.sink.fb.lock().unwrap().iosurface_id;
             if let Some(id) = iosurface_id {
                 let clear_sublayers = self.surface.take().is_some();
+                let marker = if self.pinch_active {
+                    Some((
+                        f64::from(32767 - self.cursor_x) / 32767.0,
+                        f64::from(32767 - self.cursor_y) / 32767.0,
+                    ))
+                } else {
+                    None
+                };
                 if let Some(ref win) = self.window {
-                    present_nsview_iosurface(win, id, clear_sublayers);
+                    present_nsview_iosurface(win, id, clear_sublayers, marker);
                 }
                 return;
             }
@@ -353,14 +493,64 @@ impl App {
                 *px = src_row[sx];
             }
         }
+        if self.pinch_active {
+            let mx = (usize::from(32767 - self.cursor_x) * dst_w) / 32768;
+            let my = (usize::from(32767 - self.cursor_y) * dst_h) / 32768;
+            draw_ring(&mut buf, dst_w, dst_h, mx as isize, my as isize);
+        }
         let _ = buf.present();
     }
 }
 
+fn draw_ring(buf: &mut [u32], w: usize, h: usize, cx: isize, cy: isize) {
+    let r_out = 11isize;
+    let r_in = 8isize;
+    for dy in -r_out..=r_out {
+        let py = cy + dy;
+        if py < 0 || py >= h as isize {
+            continue;
+        }
+        for dx in -r_out..=r_out {
+            let px = cx + dx;
+            if px < 0 || px >= w as isize {
+                continue;
+            }
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r_out * r_out && d2 >= r_in * r_in {
+                buf[(py as usize) * w + (px as usize)] = 0x0000_e5ff;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bool) {
+fn present_nsview_iosurface(
+    win: &Window,
+    iosurface_id: u32,
+    clear_sublayers: bool,
+    pinch_marker: Option<(f64, f64)>,
+) {
     use std::ffi::{c_char, c_void};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
 
     #[link(name = "IOSurface", kind = "framework")]
     extern "C" {
@@ -369,6 +559,10 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bo
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRelease(cf: *mut c_void);
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGColorCreateGenericRGB(r: f64, g: f64, b: f64, a: f64) -> *mut c_void;
     }
     #[link(name = "objc")]
     extern "C" {
@@ -395,11 +589,21 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bo
             std::mem::transmute(objc_msgSend as *const ());
         let get_layer: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
-        let set_contents: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
             std::mem::transmute(objc_msgSend as *const ());
         let call_void: extern "C" fn(*mut c_void, *mut c_void) =
             std::mem::transmute(objc_msgSend as *const ());
         let call_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let get_rect: extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
+            std::mem::transmute(objc_msgSend as *const ());
+        let set_rect: extern "C" fn(*mut c_void, *mut c_void, CGRect) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let set_f64: extern "C" fn(*mut c_void, *mut c_void, f64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let count_fn: extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let obj_at: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
 
         let ca_tx = objc_getClass(c"CATransaction".as_ptr());
@@ -414,10 +618,92 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bo
         if !layer.is_null() {
             if clear_sublayers {
                 let sel_sub = sel_registerName(c"setSublayers:".as_ptr());
-                set_contents(layer, sel_sub, std::ptr::null_mut());
+                set_ptr(layer, sel_sub, std::ptr::null_mut());
             }
             let sel_contents = sel_registerName(c"setContents:".as_ptr());
-            set_contents(layer, sel_contents, surface);
+            set_ptr(layer, sel_contents, surface);
+
+            // Show or hide the mirrored pinch-finger marker sublayer.
+            let sublayers = get_layer(layer, sel_registerName(c"sublayers".as_ptr()));
+            let sub_count = if sublayers.is_null() {
+                0
+            } else {
+                count_fn(sublayers, sel_registerName(c"count".as_ptr()))
+            };
+            let marker_layer = if sub_count > 0 {
+                obj_at(sublayers, sel_registerName(c"objectAtIndex:".as_ptr()), 0)
+            } else {
+                std::ptr::null_mut()
+            };
+            match (pinch_marker, marker_layer.is_null()) {
+                (Some((nx, ny)), true) => {
+                    let ca_layer_cls = objc_getClass(c"CALayer".as_ptr());
+                    if !ca_layer_cls.is_null() {
+                        let m = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                        if !m.is_null() {
+                            let bounds = get_rect(layer, sel_registerName(c"bounds".as_ptr()));
+                            let r = 11.0;
+                            let x = nx * bounds.size.width - r;
+                            let y = ny * bounds.size.height - r;
+                            set_rect(
+                                m,
+                                sel_registerName(c"setFrame:".as_ptr()),
+                                CGRect {
+                                    origin: CGPoint { x, y },
+                                    size: CGSize {
+                                        width: r * 2.0,
+                                        height: r * 2.0,
+                                    },
+                                },
+                            );
+                            set_f64(m, sel_registerName(c"setCornerRadius:".as_ptr()), r);
+                            set_f64(m, sel_registerName(c"setBorderWidth:".as_ptr()), 2.5);
+                            let border_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.95);
+                            if !border_col.is_null() {
+                                set_ptr(
+                                    m,
+                                    sel_registerName(c"setBorderColor:".as_ptr()),
+                                    border_col,
+                                );
+                                CFRelease(border_col);
+                            }
+                            let bg_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.25);
+                            if !bg_col.is_null() {
+                                set_ptr(
+                                    m,
+                                    sel_registerName(c"setBackgroundColor:".as_ptr()),
+                                    bg_col,
+                                );
+                                CFRelease(bg_col);
+                            }
+                            set_ptr(layer, sel_registerName(c"addSublayer:".as_ptr()), m);
+                        }
+                    }
+                }
+                (Some((nx, ny)), false) => {
+                    call_bool(marker_layer, sel_registerName(c"setHidden:".as_ptr()), 0);
+                    let bounds = get_rect(layer, sel_registerName(c"bounds".as_ptr()));
+                    let r = 11.0;
+                    set_rect(
+                        marker_layer,
+                        sel_registerName(c"setFrame:".as_ptr()),
+                        CGRect {
+                            origin: CGPoint {
+                                x: nx * bounds.size.width - r,
+                                y: ny * bounds.size.height - r,
+                            },
+                            size: CGSize {
+                                width: r * 2.0,
+                                height: r * 2.0,
+                            },
+                        },
+                    );
+                }
+                (None, false) => {
+                    call_bool(marker_layer, sel_registerName(c"setHidden:".as_ptr()), 1);
+                }
+                (None, true) => {}
+            }
         }
         if !ca_tx.is_null() {
             call_void(ca_tx, sel_registerName(c"commit".as_ptr()));
