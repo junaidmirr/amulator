@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ADB="${ADB:-/Users/xyz/Library/Android/sdk/platform-tools/adb}"
+ADB="${ADB:-$(command -v adb 2>/dev/null || echo "$HOME/Library/Android/sdk/platform-tools/adb")}"
 EMU="${EMU:-$ROOT/target/release/amulator}"
 KERNEL="${KERNEL:-$ROOT/target/android/kernel}"
 INITRD="${INITRD:-$ROOT/target/android/initrd.img}"

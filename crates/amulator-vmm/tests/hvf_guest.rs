@@ -875,14 +875,12 @@ fn android_x86_boots_with_virgl_renderer() {
     let initrd_path = android_dir.join("initrd.img");
     let iso_path = android_dir.join("android-x86_64-9.0-r2.iso");
     let data_src = android_dir.join("data.img");
-    let adb = std::path::PathBuf::from("/Users/xyz/Library/Android/sdk/platform-tools/adb");
-    if !kernel_path.exists()
-        || !initrd_path.exists()
-        || !iso_path.exists()
-        || !data_src.exists()
-        || !adb.exists()
-    {
-        eprintln!("SKIP: Android-x86 VirGL assets or adb not present");
+    let Some(adb) = find_adb_for_test() else {
+        eprintln!("SKIP: adb not present");
+        return;
+    };
+    if !kernel_path.exists() || !initrd_path.exists() || !iso_path.exists() || !data_src.exists() {
+        eprintln!("SKIP: Android-x86 VirGL assets not present");
         return;
     }
 
