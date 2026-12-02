@@ -785,8 +785,7 @@ impl Vcpu for HvfVcpu {
             ffi::VMCS_CTRL_VMENTRY_IRQ_INFO,
             u64::from(state.vmentry_irq_info),
         )?;
-        let offset = state.guest_tsc.wrapping_sub(ffi::tsc_clock()) as i64;
-        ffi::vcpu_set_tsc_relative(self.id, offset)?;
+        ffi::vcpu_write_msr(self.id, 0x0000_0010, state.guest_tsc)?;
         Ok(())
     }
 

@@ -1343,6 +1343,119 @@ fn hvf_snapshot_20_cycles_and_fuzz_reject() {
     let _ = std::fs::remove_file(&sock);
 }
 
+#[test]
+fn hvf_tsc_save_restore_preserves_rdtsc() {
+    use amulator_hv::{MemPerm, Reg, Vcpu, Vm, VmExit};
+
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    // Guest code: rdtsc (0f 31), hlt (f4)
+    let code: [u8; 3] = [0x0f, 0x31, 0xf4];
+
+    let alloc_page = |code: &[u8]| -> *mut u8 {
+        // SAFETY: anonymous private RW mapping of one 16 KiB region.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                0x10000,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        // SAFETY: `p` has 0x10000 bytes; 0x1000 + code.len() is in bounds.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), p.cast::<u8>().add(0x1000), code.len());
+        }
+        p.cast::<u8>()
+    };
+
+    let (snap, rdtsc_before) = {
+        let mut vm = hv.create_vm().unwrap();
+        let mem = alloc_page(&code);
+        // SAFETY: `mem` outlives `vm` in this block and is page-aligned.
+        unsafe {
+            vm.map_memory(
+                mem,
+                0,
+                0x10000,
+                MemPerm::READ | MemPerm::WRITE | MemPerm::EXEC,
+            )
+            .unwrap();
+        }
+        let mut vcpu = vm.create_vcpu().unwrap();
+        vcpu.configure_real_mode().unwrap();
+        vcpu.write_reg(Reg::Rip, 0x1000).unwrap();
+        loop {
+            match vcpu.run().unwrap() {
+                VmExit::Hlt { .. } => break,
+                _ => continue,
+            }
+        }
+        let eax = vcpu.read_reg(Reg::Rax).unwrap() & 0xffff_ffff;
+        let edx = vcpu.read_reg(Reg::Rdx).unwrap() & 0xffff_ffff;
+        let rdtsc = (edx << 32) | eax;
+        let snap = vcpu.save_state().unwrap();
+        drop(vcpu);
+        drop(vm);
+        // SAFETY: `mem` was allocated via `mmap` with size 0x10000.
+        unsafe { libc::munmap(mem.cast(), 0x10000) };
+        (snap, rdtsc)
+    };
+
+    eprintln!(
+        "save: rdtsc_before={} snap.guest_tsc={} diff={}",
+        rdtsc_before,
+        snap.guest_tsc,
+        snap.guest_tsc as i128 - rdtsc_before as i128
+    );
+
+    let mut vm2 = hv.create_vm().unwrap();
+    let mem2 = alloc_page(&code);
+    // SAFETY: `mem2` outlives `vm2` and is page-aligned.
+    unsafe {
+        vm2.map_memory(
+            mem2,
+            0,
+            0x10000,
+            MemPerm::READ | MemPerm::WRITE | MemPerm::EXEC,
+        )
+        .unwrap();
+    }
+    let mut vcpu2 = vm2.create_vcpu().unwrap();
+    vcpu2.configure_real_mode().unwrap();
+    vcpu2.restore_state(&snap).unwrap();
+    vcpu2.write_reg(Reg::Rip, 0x1000).unwrap();
+    loop {
+        match vcpu2.run().unwrap() {
+            VmExit::Hlt { .. } => break,
+            _ => continue,
+        }
+    }
+    let eax = vcpu2.read_reg(Reg::Rax).unwrap() & 0xffff_ffff;
+    let edx = vcpu2.read_reg(Reg::Rdx).unwrap() & 0xffff_ffff;
+    let rdtsc_after = (edx << 32) | eax;
+    drop(vcpu2);
+    drop(vm2);
+    // SAFETY: `mem2` was allocated via `mmap` with size 0x10000.
+    unsafe { libc::munmap(mem2.cast(), 0x10000) };
+    eprintln!(
+        "restore: rdtsc_after={} diff_from_before={}",
+        rdtsc_after,
+        rdtsc_after as i128 - rdtsc_before as i128
+    );
+    assert!(
+        rdtsc_after >= rdtsc_before,
+        "guest rdtsc went backwards: before={rdtsc_before} after={rdtsc_after}"
+    );
+    assert!(
+        rdtsc_after - rdtsc_before < 120_000_000_000,
+        "guest rdtsc jumped too far: before={rdtsc_before} after={rdtsc_after}"
+    );
+}
+
 fn process_cpu_secs() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `usage` is a valid out-pointer for `getrusage(RUSAGE_SELF, ...)`.

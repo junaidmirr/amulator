@@ -157,7 +157,6 @@ extern "C" {
     fn hv_vcpu_read_msr(vcpu: HvVcpuId, msr: u32, value: *mut u64) -> HvReturn;
     fn hv_vcpu_write_msr(vcpu: HvVcpuId, msr: u32, value: u64) -> HvReturn;
     fn hv_tsc_clock() -> u64;
-    fn hv_vcpu_set_tsc_relative(vcpu: HvVcpuId, offset: i64) -> HvReturn;
 }
 
 pub fn vm_create(flags: HvVmOptions) -> Result<()> {
@@ -289,10 +288,4 @@ pub fn vcpu_write_msr(vcpu: HvVcpuId, msr: u32, val: u64) -> Result<()> {
 pub fn tsc_clock() -> u64 {
     // SAFETY: `hv_tsc_clock` takes no arguments and reads the host TSC clock.
     unsafe { hv_tsc_clock() }
-}
-
-pub fn vcpu_set_tsc_relative(vcpu: HvVcpuId, offset: i64) -> Result<()> {
-    // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
-    let rc = unsafe { hv_vcpu_set_tsc_relative(vcpu, offset) };
-    HvError::check_hvf(rc)
 }
