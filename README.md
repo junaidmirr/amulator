@@ -1,102 +1,97 @@
 # Amulator
 
-Fast, lightweight Android emulator in Rust.
+A fast, lightweight Android and Linux emulator written in Rust, targeting macOS on Intel (`x86_64`) via Apple's `Hypervisor.framework` (HVF).
 
-**Current target:** macOS on Intel (`x86_64`) via Apple's `Hypervisor.framework` (HVF). Linux (KVM) and Windows (WHPX) backends will be added behind the `amulator-hv` traits in later phases.
+![Amulator running Android Settings after quick-boot snapshot restore](docs/img/restore.png)
 
-## Build & Run
+## Status
 
-```bash
-# Build release binary and sign with com.apple.security.hypervisor
-cargo build --release -p amulator-cli
-./scripts/codesign.sh target/release/amulator
+| Feature | Status | Notes |
+| --- | --- | --- |
+| `x86_64` HVF hypervisor + SMP (`--cpus 1..N`) | **Works** | Defaults to 4 vCPUs on `>= 4`-core hosts |
+| Linux `bzImage` + Alpine ext4 root boot | **Works** | Serial TTY, `virtio-blk`, `virtio-rng` |
+| Android-x86 9.0-r2 boot & ADB (`amulator run`) | **Works** | Auto-downloads & verifies ISO, creates `data.img`, forwards `5555` |
+| VirGL 3D GPU via ANGLE Metal + `IOSurface` | **Works** | Zero-copy `CALayer` scanout, `0.00%` median Settings scroll jank at 4 vCPUs |
+| Quick-boot snapshots (`--quick`, `snapshot save/restore`) | **Works** | `~112 ms` first frame, `~0.35 s` ADB ready (20-cycle median) with software 2D GPU |
+| Networking (`libslirp` NAT/DHCP/DNS + `--forward`) | **Works** | Outbound TCP/UDP/ICMP + host port forwarding |
+| Keyboard & tablet input (`virtio-input`) | **Works** | Windowed mouse/touch and keyboard events |
+| VirGL 3D GPU snapshots | **Not yet** | Snapshots require `--gpu software`; `--quick` handles this automatically |
+| Apple Silicon (`arm64`), Linux KVM, Windows WHPX | **Not yet** | Trait boundary exists in `amulator-hv`; HVF `x86_64` only today |
 
-# Check host virtualization support, entitlement, ANGLE/virgl libs, images, and snapshots
-./target/release/amulator doctor
+## Quick Start
 
-# One-command Android runner (downloads Android-x86 9.0-r2 ISO, creates data.img, boots with VirGL)
-./target/release/amulator run
-
-# Quick boot mode (~1.1 s resume using software GPU + 'default' snapshot)
-./target/release/amulator run --quick
-
-# Force cold boot or reset snapshot + data disk
-./target/release/amulator run --cold
-./target/release/amulator run --reset --quick
-```
-
-### Manual / Alpine Test Commands
+From a release archive (`amulator-<version>-macos-x86_64.tar.gz`) or a local build (`cargo build --release -p amulator-cli && ./scripts/codesign.sh target/release/amulator`):
 
 ```bash
-# Build all crates
-cargo build --workspace
+# 1. Verify host HVF support, entitlement, and bundled libraries
+amulator doctor
 
-# Sign the CLI binary with com.apple.security.hypervisor
-./scripts/codesign.sh target/debug/amulator
+# 2. Boot Android-x86 9.0-r2 with VirGL 3D (downloads & verifies ISO on first run)
+amulator run
 
-# Check host virtualization support and entitlement
-./target/debug/amulator doctor
-
-# Run the real-mode and 64-bit long-mode hello guests
-./target/debug/amulator run-test --mode both
-
-# Download Alpine Linux test kernel + initramfs (x86_64)
-./scripts/fetch-test-kernel.sh
-
-# Build an ext4 Alpine root disk image + ext4-enabled initramfs (requires brew install e2fsprogs squashfs)
-./scripts/make-test-disk.sh
-
-# Boot Alpine Linux with a real ext4 root disk, networking, port-forward, and 2 vCPUs
-./target/debug/amulator boot \
-  --kernel target/alpine/vmlinuz-virt \
-  --initrd target/alpine/initramfs-ext4 \
-  --disk target/alpine/disk.img \
-  --ram 512M \
-  --cpus 2 \
-  --transport pci \
-  --forward tcp:5555-:5555 \
-  --cmdline "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr root=/dev/vda rootfstype=ext4 rw modules=ext4"
+# 3. Or use quick-boot mode (software GPU + auto-saved 'default' snapshot for sub-second resume)
+amulator run --quick
 ```
 
-### Tests & Benchmark
+Connect ADB on the host:
 
 ```bash
-# Run unit & integration tests (HVF tests skip if HVF or entitlement is missing)
-cargo test --workspace
-
-# Build a tiny Linux test kernel + busybox initrd (requires Docker)
-./scripts/build-test-kernel.sh
-
-# Run the VM create, VM-exit, and boot-to-first-serial benchmark
-cargo build -p amulator-vmm --example bench --release
-./scripts/codesign.sh target/release/examples/bench
-./target/release/examples/bench
+adb connect 127.0.0.1:5555
 ```
 
-## Folder Layout
+## Benchmarks
+
+Measured on macOS Intel (`x86_64`, Intel Core i5-1038NG7 @ 2.00 GHz, 4 cores) running Android-x86 9.0-r2 (`--ram 2G`, `--transport pci`).
+
+### GPU Scroll Performance (5-run warm-boot median, `scripts/bench-settings.sh`, 4 swipes in Settings)
+
+| Mode | `--cpus` | Jank % (median `[min..max]`) | 50th / 90th / 99th Frame Time | Host CPU % |
+| --- | --- | --- | --- | --- |
+| Software (`--gpu software`, `HWACCEL=0`) | `2` | `100.00%` (`105/105`) | `73 / 93 / 121 ms` | — |
+| VirGL ANGLE Metal + IOSurface (`--gpu virgl`) | `2` | `0.00% [0.00% .. 13.91%]` | `5 / 9 / 12 ms` | `109.8%` |
+| VirGL ANGLE Metal + IOSurface (`--gpu virgl`) | `4` | **`0.00% [0.00% .. 2.59%]`** | `6 / 7 / 11 ms` | `108.3%` |
+
+See [`docs/gpu-results.md`](docs/gpu-results.md) for full per-thread CPU, vCPU scaling, and `--gpu-trace` latency breakdowns.
+
+### Quick-Boot Snapshot Restore (`--cpus 4`, `--gpu software`, cached base-image SHA-256)
+
+- **20-cycle Android restore (`hvf_android_20_restore_cycles`):**
+  - Time to first frame (`total_pre_run`): **`112.4 ms` median** (`93.9 ms` min, `132.5 ms` max)
+  - Time to ADB ready: **`0.352 s` median** (`0.307 s` min, `0.635 s` max)
+- **`amulator run --quick` E2E (`hvf_android_run_quick_e2e`):**
+  - Warm restore: `392.9 ms` first frame, `3.442 s` ADB ready
+
+See [`docs/snapshots.md`](docs/snapshots.md) for the snapshot format, `drop_caches` / `MADV_WILLNEED` timings, and VirGL snapshot design options.
+
+## Architecture
 
 ```text
-amulator/
-├── .github/workflows/ci.yml       # macOS fmt, clippy, build, test
-├── entitlements.plist             # com.apple.security.hypervisor
-├── scripts/
-│   ├── codesign.sh                # ad-hoc codesign helper
-│   ├── fetch-test-kernel.sh       # Alpine Linux kernel + initramfs fetcher
-│   ├── make-test-disk.sh          # Alpine ext4 root disk builder (no Docker/root)
-│   └── build-test-kernel.sh       # tiny Linux bzImage + busybox initrd builder
-├── docs/architecture.md           # crate & trait architecture
-└── crates/
-    ├── amulator-hv/               # Hypervisor, Vm, Vcpu traits + HVF FFI backend
-    ├── amulator-devices/          # Device trait, Bus, 8250 UART, 8259 PIC, 8254 PIT, LAPIC
-    ├── amulator-virtio/           # Split virtqueue, VirtioMmio v2, rng, blk, net
-    ├── amulator-vmm/              # GuestMemory, bzImage loader, CPUID/MSR/MMIO, run loop
-    └── amulator-cli/              # `doctor`, `run-test`, and `boot`
+crates/
+├── amulator-hv/       # Hypervisor, Vm, Vcpu traits + macOS Hypervisor.framework backend
+├── amulator-devices/  # Device trait, Bus, 8250 UART, 8259 PIC, 8254 PIT, CMOS/RTC, LAPIC, PCI
+├── amulator-display/  # DisplaySink trait + HeadlessDisplay
+├── amulator-gpu3d/    # Dedicated VirGL render thread, ANGLE Metal EGL, IOSurface scanout
+├── amulator-net/      # NetBackend trait + libslirp NAT/DHCP/DNS + TCP port forwarding
+├── amulator-virtio/   # Split virtqueues, MMIO/PCI transports, rng, blk, net, gpu, input
+├── amulator-vmm/      # GuestMemory, bzImage loader, ACPI, CPUID/MSR, snapshot engine, VMM loop
+└── amulator-cli/      # CLI (`run`, `boot`, `snapshot`, `doctor`, `run-test`) + macOS window
 ```
 
-## Phase Plan
+See [`docs/architecture.md`](docs/architecture.md) for threading and device details.
 
-- **Phase 1 (done):** Workspace setup, `amulator-hv` HVF backend, `mmap` guest memory, real-mode `"hello from guest"`, CLI `doctor`/`run-test`, unit/integration tests, and microbenchmark.
-- **Phase 2 (done):** 64-bit long-mode trampoline, `CPUID`/`MSR`/`CR`/EPT-lookup exit handling, `amulator-devices` (8250 UART, 8259 PIC, 8254 PIT, LAPIC, Bus), Linux `x86_64` `bzImage` loader (`boot_params`, E820, initrd, cmdline), and `amulator boot`.
-- **Phase 3 (done):** `amulator-virtio` (split virtqueue, `virtio-mmio` v2, `virtio-rng`, `virtio-blk` with worker-thread `pread`/`pwrite`, `virtio-net` loopback), PIT ch2 / port `0x61` TSC calibration, raw TTY mode, `scripts/make-test-disk.sh`, and Alpine ext4 root disk boot (`root=/dev/vda`).
-- **Phase 3b (done):** `amulator-net` (`NetBackend` + `libslirp` NAT/DHCP/DNS + `--forward`), `kqueue` event loop + `hv_vcpu_interrupt` wakeup, `PciHostBridge` + `VirtioPci` (`--transport pci|mmio`), ACPI tables (`RSDP`/`XSDT`/`FADT`/`MADT`), per-vCPU `LapicCluster`, and SMP (`--cpus N`).
-- **Phase 4:** Android goldfish/ramdisk boot, ADB over `--forward tcp:5555-:5555`, graphics/display (`virtio-gpu`), and Linux (`KVM`) / Windows (`WHPX`) backends in `amulator-hv`.
+## Known Limits
+
+- **Host OS & CPU:** macOS on Intel (`x86_64`) only. Requires `kern.hv_support=1` and `com.apple.security.hypervisor` entitlement.
+- **Guest OS:** Primarily tested with Android-x86 9.0-r2 (`x86_64`) and Alpine Linux 3.21 (`x86_64`).
+- **VirGL vs. Snapshots:** Snapshots save/restore 2D framebuffer state (`--gpu software`); VirGL 3D GPU state serialization is not yet implemented, so `amulator run --quick` automatically selects `--gpu software` while cold `amulator run` defaults to `--gpu virgl`.
+
+## Roadmap
+
+- VirGL 3D state reset/replay or guest-initiated surface re-creation on snapshot restore
+- Audio (`virtio-snd`) and camera/clipboard integration
+- Linux (`KVM`) and Windows (`WHPX`) backends in `amulator-hv`
+- Apple Silicon (`arm64`) HVF support
+
+## License & Third-Party Notices
+
+Licensed under `MIT OR Apache-2.0` (see [`LICENSE`](LICENSE), [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)). Bundled native dependencies and LGPL replacement instructions are documented in [`THIRD_PARTY.md`](THIRD_PARTY.md).
