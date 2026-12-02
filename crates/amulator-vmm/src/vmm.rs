@@ -603,18 +603,22 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     display_sink: Option<Arc<dyn DisplaySink>>,
     input_rx: Option<mpsc::Receiver<DisplayInputEvent>>,
 ) -> Result<RunStats> {
+    let restore_t0 = std::time::Instant::now();
     let mut effective_config = config.clone();
     let loaded_snap = if let Some(ref snap_dir) = config.restore_from {
         Some(load_snapshot_metadata(snap_dir, &mut effective_config)?)
     } else {
         None
     };
+    let meta_ms = restore_t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut vm = hv.create_vm()?;
     let mut mem = GuestMemory::new(effective_config.ram_size)?;
+    let ram_t0 = std::time::Instant::now();
     if let Some(ref snap) = loaded_snap {
         restore_sparse_ram(&mem, &snap.dir, snap.use_zstd)?;
     }
+    let ram_ms = ram_t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut vcpu = vm.create_vcpu()?;
     // SAFETY: `mem` outlives `vcpu` and is explicitly unmapped before drop.
@@ -790,8 +794,15 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     }
 
     if let Some(ref snap) = loaded_snap {
+        let dev_t0 = std::time::Instant::now();
         apply_loaded_snapshot(&devs, snap)?;
         vcpu.restore_state(&snap.vcpu_snaps[0])?;
+        let dev_ms = dev_t0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = restore_t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[restore] meta={meta_ms:.1}ms (sha256={:.1}ms clone={:.1}ms) ram={ram_ms:.1}ms dev_vcpu={dev_ms:.1}ms total_pre_run={total_ms:.1}ms",
+            snap.sha256_ms, snap.clone_ms
+        );
     }
 
     let print_stats = effective_config.print_stats;
@@ -991,6 +1002,8 @@ impl VmmControl {
 struct LoadedSnapshot {
     dir: PathBuf,
     use_zstd: bool,
+    sha256_ms: f64,
+    clone_ms: f64,
     vcpu_snaps: Vec<VcpuSnapshot>,
     pic_payload: Vec<u8>,
     pit_payload: Vec<u8>,
@@ -1044,6 +1057,8 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
         ))
         .into());
     }
+    let mut sha256_ms = 0.0;
+    let mut clone_ms = 0.0;
     for (idx, (disk, meta)) in config.disks.iter().zip(disk_metas.iter()).enumerate() {
         if disk.read_only != meta.read_only {
             return Err(
@@ -1068,7 +1083,9 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
                 .into());
             }
             if let Some(expected_hash) = meta.sha256 {
+                let ht0 = std::time::Instant::now();
                 let actual_hash = sha256_file(&disk.path)?;
+                sha256_ms += ht0.elapsed().as_secs_f64() * 1000.0;
                 if actual_hash != expected_hash {
                     return Err(SnapshotError::InvalidData(format!(
                         "base disk {} SHA-256 mismatch (snapshot does not match current image)",
@@ -1078,8 +1095,10 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
                 }
             }
         } else {
+            let ct0 = std::time::Instant::now();
             let src_clone = dir.join(format!("disk-{idx}.img"));
             clone_or_copy_disk(&src_clone, &disk.path)?;
+            clone_ms += ct0.elapsed().as_secs_f64() * 1000.0;
         }
     }
 
@@ -1091,6 +1110,8 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
     Ok(LoadedSnapshot {
         dir: dir.to_path_buf(),
         use_zstd,
+        sha256_ms,
+        clone_ms,
         vcpu_snaps,
         pic_payload: dec.find(*b"PIC0")?.payload.to_vec(),
         pit_payload: dec.find(*b"PIT0")?.payload.to_vec(),

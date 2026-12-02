@@ -116,6 +116,9 @@ enum SnapshotAction {
         /// Compress guest RAM with zstd (smaller file, slower restore).
         #[arg(long)]
         zstd: bool,
+        /// Skip asking the guest to drop page caches (`sync && echo 3 > /proc/sys/vm/drop_caches`) before saving.
+        #[arg(long)]
+        no_drop_caches: bool,
     },
 }
 
@@ -164,6 +167,38 @@ fn resolve_snapshot_dir(name: &Path) -> PathBuf {
     }
 }
 
+fn find_adb_binary() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        let sdk = PathBuf::from(home).join("Library/Android/sdk/platform-tools/adb");
+        if sdk.exists() {
+            return Some(sdk);
+        }
+    }
+    Command::new("adb")
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|_| PathBuf::from("adb"))
+}
+
+fn drop_guest_caches() {
+    let Some(adb) = find_adb_binary() else {
+        return;
+    };
+    let _ = Command::new(&adb)
+        .args(["connect", "127.0.0.1:5555"])
+        .output();
+    let _ = Command::new(&adb)
+        .args([
+            "-s",
+            "127.0.0.1:5555",
+            "shell",
+            "sync && echo 3 > /proc/sys/vm/drop_caches",
+        ])
+        .output();
+}
+
 fn run_snapshot(action: SnapshotAction) -> Result<()> {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
@@ -172,7 +207,11 @@ fn run_snapshot(action: SnapshotAction) -> Result<()> {
             name,
             control,
             zstd,
+            no_drop_caches,
         } => {
+            if !no_drop_caches {
+                drop_guest_caches();
+            }
             let dir = resolve_snapshot_dir(Path::new(&name));
             let mut stream = UnixStream::connect(&control).with_context(|| {
                 format!("failed to connect to control socket {}", control.display())
