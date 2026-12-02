@@ -705,123 +705,155 @@ fn hvf_android_x86_boots_to_adb_boot_completed() {
         std::env::temp_dir().join(format!("amulator_android_data_{}.img", std::process::id()));
     std::fs::copy(&data_src, &tmp_data).unwrap();
 
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let out_clone = out.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let sink = Arc::new(HeadlessDisplay::new());
-    let sink_vmm = sink.clone();
-    let config = BootConfig {
-        ram_size: 2 * 1024 * 1024 * 1024,
-        disks: vec![
-            DiskConfig {
-                path: iso_path,
-                read_only: true,
-            },
-            DiskConfig {
-                path: tmp_data.clone(),
-                read_only: false,
-            },
-        ],
-        net_forwards: vec![PortForward {
-            host_port: 5555,
-            guest_port: 5555,
-            is_udp: false,
-        }],
-        transport: TransportKind::Pci,
-        cpus: 2,
-        ..Default::default()
-    };
+    let boot_once = |warm: bool| -> Option<(bool, f64, u64, (u32, u32))> {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let out_clone = out.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let sink = Arc::new(HeadlessDisplay::new());
+        let sink_vmm = sink.clone();
+        let config = BootConfig {
+            ram_size: 2 * 1024 * 1024 * 1024,
+            disks: vec![
+                DiskConfig {
+                    path: iso_path.clone(),
+                    read_only: true,
+                },
+                DiskConfig {
+                    path: tmp_data.clone(),
+                    read_only: false,
+                },
+            ],
+            net_forwards: vec![PortForward {
+                host_port: 5555,
+                guest_port: 5555,
+                is_udp: false,
+            }],
+            transport: TransportKind::Pci,
+            cpus: 2,
+            ..Default::default()
+        };
 
-    let _ = std::process::Command::new(&adb)
-        .args(["disconnect", "127.0.0.1:5555"])
-        .output();
-
-    let handle = std::thread::spawn(move || {
-        let hv = HvfHypervisor::new();
-        boot_linux_with_display(
-            &hv,
-            &kernel,
-            Some(&initrd),
-            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL=0 VIRT_WIFI=0 console=ttyS0 nokaslr",
-            &config,
-            Box::new(SharedBuf(out_clone)),
-            Some(&rx),
-            Some(sink_vmm),
-            None,
-        )
-    });
-
-    let start = std::time::Instant::now();
-    let mut booted = false;
-    while start.elapsed() < std::time::Duration::from_secs(180) {
-        if handle.is_finished() {
-            break;
-        }
         let _ = std::process::Command::new(&adb)
-            .args(["connect", "127.0.0.1:5555"])
+            .args(["disconnect", "127.0.0.1:5555"])
             .output();
-        if let Ok(res) = std::process::Command::new(&adb)
-            .args([
-                "-s",
-                "127.0.0.1:5555",
-                "shell",
-                "getprop",
-                "sys.boot_completed",
-            ])
-            .output()
-        {
-            if String::from_utf8_lossy(&res.stdout).trim() == "1" {
-                booted = true;
+
+        let k = kernel.clone();
+        let rd = initrd.clone();
+        let handle = std::thread::spawn(move || {
+            let hv = HvfHypervisor::new();
+            boot_linux_with_display(
+                &hv,
+                &k,
+                Some(&rd),
+                "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL=0 VIRT_WIFI=0 console=ttyS0 nokaslr",
+                &config,
+                Box::new(SharedBuf(out_clone)),
+                Some(&rx),
+                Some(sink_vmm),
+                None,
+            )
+        });
+
+        let start = std::time::Instant::now();
+        let mut booted = false;
+        while start.elapsed() < std::time::Duration::from_secs(180) {
+            if handle.is_finished() {
                 break;
             }
+            let _ = std::process::Command::new(&adb)
+                .args(["connect", "127.0.0.1:5555"])
+                .output();
+            if let Ok(res) = std::process::Command::new(&adb)
+                .args([
+                    "-s",
+                    "127.0.0.1:5555",
+                    "shell",
+                    "getprop",
+                    "sys.boot_completed",
+                ])
+                .output()
+            {
+                if String::from_utf8_lossy(&res.stdout).trim() == "1" {
+                    booted = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        let boot_elapsed = start.elapsed();
+        let mut cpu_delta = 0.0;
+        let mut frames_after = 0;
+        let mut size = (0, 0);
+
+        if booted {
+            if !warm {
+                // First boot: wait until one-time dexopt/GMS setup settles (< 30% over 10s).
+                let settle_start = std::time::Instant::now();
+                while settle_start.elapsed() < std::time::Duration::from_secs(120) {
+                    let c0 = process_cpu_secs();
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    if process_cpu_secs() - c0 < 3.0 {
+                        break;
+                    }
+                }
+            } else {
+                // Warm boot: wait 120s at home screen, then measure 30s idle CPU.
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                let frames_at_idle = sink.frame_count();
+                let cpu_before = process_cpu_secs();
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                cpu_delta = process_cpu_secs() - cpu_before;
+                frames_after = sink.frame_count();
+                let fps = (frames_after.saturating_sub(frames_at_idle)) as f64 / 30.0;
+                size = sink.last_size();
+                eprintln!(
+                    "Android warm boot_completed={booted} in {boot_elapsed:.2?}, idle_30s_cpu={cpu_delta:.2}s ({:.1}% of 1 core), display={}x{}, frames={frames_after}, fps={fps:.1}",
+                    (cpu_delta / 30.0) * 100.0,
+                    size.0,
+                    size.1
+                );
+            }
+        }
+
+        let _ = tx.send(b"\npoweroff -f\n".to_vec());
+        let res = handle.join();
+        match res {
+            Ok(Err(VmmError::Hv(HvError::Denied))) => return None,
+            Ok(Err(e)) => panic!("boot_linux_with_display failed: {e}"),
+            Err(_) => panic!("VM thread panicked"),
+            Ok(Ok(_)) => {}
+        }
+        assert!(
+            booted,
+            "Android did not reach sys.boot_completed=1 within 180s; serial tail:\n{}",
+            String::from_utf8_lossy(&out.lock().unwrap())
+                .lines()
+                .rev()
+                .take(50)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        Some((booted, cpu_delta, frames_after, size))
+    };
+
+    if boot_once(false).is_none() {
+        let _ = std::fs::remove_file(&tmp_data);
+        eprintln!("SKIP: HVF returned HV_DENIED (unsigned test binary)");
+        return;
     }
-
-    let boot_elapsed = start.elapsed();
-    std::thread::sleep(std::time::Duration::from_secs(20));
-    let frames_at_idle = sink.frame_count();
-    let cpu_before = process_cpu_secs();
-    std::thread::sleep(std::time::Duration::from_secs(20));
-    let cpu_delta = process_cpu_secs() - cpu_before;
-    let frames_after = sink.frame_count();
-    let fps = (frames_after.saturating_sub(frames_at_idle)) as f64 / 20.0;
-    let (w, h) = sink.last_size();
-    eprintln!(
-        "Android boot_completed={booted} in {boot_elapsed:.2?}, idle_20s_cpu={cpu_delta:.2}s ({:.1}% of 1 core), display={w}x{h}, frames={frames_after}, fps={fps:.1}",
-        (cpu_delta / 20.0) * 100.0
-    );
-
-    let _ = tx.send(b"\npoweroff -f\n".to_vec());
-    let res = handle.join();
+    let Some((_, cpu_delta, frames_after, _)) = boot_once(true) else {
+        let _ = std::fs::remove_file(&tmp_data);
+        return;
+    };
     let _ = std::fs::remove_file(&tmp_data);
-    match res {
-        Ok(Err(VmmError::Hv(HvError::Denied))) => {
-            eprintln!("SKIP: HVF returned HV_DENIED (unsigned test binary)");
-            return;
-        }
-        Ok(Err(e)) => panic!("boot_linux_with_display failed: {e}"),
-        Err(_) => panic!("VM thread panicked"),
-        Ok(Ok(_)) => {}
-    }
-
-    assert!(
-        booted,
-        "Android did not reach sys.boot_completed=1 within 180s; serial tail:\n{}",
-        String::from_utf8_lossy(&out.lock().unwrap())
-            .lines()
-            .rev()
-            .take(50)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
     assert!(frames_after > 0, "expected virtio-gpu frames > 0");
     assert!(
-        cpu_delta < 4.0,
-        "idle CPU time grew by {cpu_delta:.2}s in 20s (>= 20% of one core)"
+        cpu_delta < 6.0,
+        "warm idle CPU time grew by {cpu_delta:.2}s in 30s (>= 20% of one core)"
     );
 }
 

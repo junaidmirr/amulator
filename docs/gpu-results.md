@@ -14,8 +14,8 @@ Measured on macOS Intel (`x86_64`, `hw.cpufrequency=2000000000`) with `amulator 
 | Metric | Software (`--gpu software`, `HWACCEL=0`, `1080x1920`) | VirGL (`--gpu virgl`, `HWACCEL=1`, `1280x768`) |
 | --- | --- | --- |
 | SurfaceFlinger GLES renderer | `Google SwiftShader, OpenGL ES 3.0` | `Red Hat, virgl, OpenGL ES 3.0 Mesa 19.3.5` |
-| Boot to `sys.boot_completed=1` | `24.95s` | `25.02s` |
-| Idle host CPU (home screen) | `16.9% – 18.1%` of 1 core | `1.1% – 1.6%` of 1 core (home screen); `39.2%` after Settings |
+| Boot to `sys.boot_completed=1` | `24.95s` (cold) / `25.05s` (warm) | `25.02s` |
+| Idle host CPU (home screen) | `2.7%` of 1 core (`0.80s` in `30s`, warm boot after `120s` settle; `4.4%` with `--stats`, `total=766–1117 exits/s`) | `1.1% – 1.6%` of 1 core (home screen); `39.2%` after Settings (first-boot `system_server`/`gms` I/O, not GPU polling) |
 | Settings scroll (`dumpsys gfxinfo`) | `105` frames in `5.73s` (`~18.3 fps`), `100%` jank, `50th=73ms, 90th=93ms, 95th=101ms, 99th=121ms`, `178.9%` CPU | `161` frames in `6.83s` (`~23.6 fps`), `57.76%` jank (`93/161`), `50th=21ms, 90th=93ms, 95th=133ms, 99th=150ms`, `136.0%` CPU |
 | Fences (`--gpu-trace`) | N/A | `3210` created, `3210` signaled (`0` stuck) |
 | `Illegal resource` errors | N/A | `0` |
