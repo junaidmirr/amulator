@@ -807,10 +807,12 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                                 // Keep tablet as fallback when multitouch isn't handling Touch events.
                                 let _ = &tab_h;
                             }
-                            DisplayInputEvent::Recents
+                            DisplayInputEvent::Power
+                            | DisplayInputEvent::Recents
                             | DisplayInputEvent::PasteClipboard
                             | DisplayInputEvent::DropFile(_)
-                            | DisplayInputEvent::SaveSettings(_) => {}
+                            | DisplayInputEvent::SaveSettings(_)
+                            | DisplayInputEvent::RestartEmulator => {}
                         }
                     }
                 })

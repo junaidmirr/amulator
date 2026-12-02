@@ -76,7 +76,6 @@ extern "C" {
 
 struct UiShared {
     proxy: EventLoopProxy<UserEvent>,
-    parent_win: usize,
     muted: bool,
     mute_btn: usize,
     settings_win: usize,
@@ -112,7 +111,7 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
     };
     match tag {
         1 => {
-            let _ = st.proxy.send_event(UserEvent::KeyTap(116)); // KEY_POWER
+            let _ = st.proxy.send_event(UserEvent::Power);
         }
         2 => {
             st.muted = !st.muted;
@@ -171,40 +170,8 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
                 }
             }
         }
-        12 => {
-            // Apply & Save settings.
-            // SAFETY: popup/checkbox pointers are live AppKit controls on the main thread.
-            let new_settings = unsafe {
-                let gpu_idx = popup_index(st.gpu_popup as *mut c_void);
-                let res_idx = popup_index(st.res_popup as *mut c_void);
-                let scale_idx = popup_index(st.scale_popup as *mut c_void);
-                let cpu_idx = popup_index(st.cpu_popup as *mut c_void);
-                let ram_idx = popup_index(st.ram_popup as *mut c_void);
-                let mic_on = checkbox_state(st.mic_check as *mut c_void) != 0;
-
-                let gpu = if gpu_idx == 1 { "software" } else { "virgl" };
-                let display = match res_idx {
-                    1 => "720x1280",
-                    2 => "1920x1080",
-                    3 => "1280x768",
-                    _ => "1080x1920",
-                };
-                let scale = match scale_idx {
-                    1 => 0.75,
-                    2 => 1.0,
-                    _ => 0.5,
-                };
-                let cpus = if cpu_idx == 0 { 2 } else { 4 };
-                let ram = if ram_idx == 1 { "4G" } else { "2G" };
-                EmulatorSettings {
-                    gpu: gpu.to_string(),
-                    display: display.to_string(),
-                    scale,
-                    cpus,
-                    ram: ram.to_string(),
-                    mic: mic_on,
-                }
-            };
+        12 | 14 => {
+            let new_settings = read_settings_from_controls(st);
             let swin = st.settings_win as *mut c_void;
             if !swin.is_null() {
                 // SAFETY: `swin` is a valid `NSPanel*`.
@@ -218,24 +185,52 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
                     );
                 }
             }
-            let _ = st.proxy.send_event(UserEvent::ApplySettings(new_settings));
+            let ev = if tag == 14 {
+                UserEvent::SaveAndRestart(new_settings)
+            } else {
+                UserEvent::ApplySettings(new_settings)
+            };
+            let _ = st.proxy.send_event(ev);
         }
         13 => {
-            let pwin = st.parent_win as *mut c_void;
-            if !pwin.is_null() {
-                // SAFETY: `pwin` is the main `NSWindow*` on the main thread; `toggleFullScreen:` is standard Cocoa.
-                unsafe {
-                    let call_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    call_ptr(
-                        pwin,
-                        sel_registerName(c"toggleFullScreen:".as_ptr()),
-                        std::ptr::null_mut(),
-                    );
-                }
-            }
+            let _ = st.proxy.send_event(UserEvent::ToggleFullscreen);
         }
         _ => {}
+    }
+}
+
+fn read_settings_from_controls(st: &UiShared) -> EmulatorSettings {
+    // SAFETY: popup/checkbox pointers are live AppKit controls on the main thread.
+    unsafe {
+        let gpu_idx = popup_index(st.gpu_popup as *mut c_void);
+        let res_idx = popup_index(st.res_popup as *mut c_void);
+        let scale_idx = popup_index(st.scale_popup as *mut c_void);
+        let cpu_idx = popup_index(st.cpu_popup as *mut c_void);
+        let ram_idx = popup_index(st.ram_popup as *mut c_void);
+        let mic_on = checkbox_state(st.mic_check as *mut c_void) != 0;
+
+        let gpu = if gpu_idx == 1 { "software" } else { "virgl" };
+        let display = match res_idx {
+            1 => "720x1280",
+            2 => "1920x1080",
+            3 => "1280x768",
+            _ => "1080x1920",
+        };
+        let scale = match scale_idx {
+            1 => 0.75,
+            2 => 1.0,
+            _ => 0.5,
+        };
+        let cpus = if cpu_idx == 0 { 2 } else { 4 };
+        let ram = if ram_idx == 1 { "4G" } else { "2G" };
+        EmulatorSettings {
+            gpu: gpu.to_string(),
+            display: display.to_string(),
+            scale,
+            cpus,
+            ram: ram.to_string(),
+            mic: mic_on,
+        }
     }
 }
 
@@ -324,7 +319,6 @@ impl MacToolbar {
 
             *ui_state().lock().unwrap() = Some(UiShared {
                 proxy,
-                parent_win: parent_win as usize,
                 muted: false,
                 mute_btn: mute_btn_ptr as usize,
                 settings_win: settings_win as usize,
@@ -452,10 +446,6 @@ fn ns_window_from_winit(win: &Window) -> Option<*mut c_void> {
         get_ptr(ns_view, sel_registerName(c"window".as_ptr()))
     };
     (!ns_win.is_null()).then_some(ns_win)
-}
-
-pub(crate) fn is_winit_window_fullscreen(win: &Window) -> bool {
-    ns_window_from_winit(win).is_some_and(is_nswindow_fullscreen)
 }
 
 fn is_nswindow_fullscreen(ns_win: *mut c_void) -> bool {
@@ -701,8 +691,8 @@ unsafe fn build_settings_panel(
         CGRect {
             origin: CGPoint { x: 240.0, y: 240.0 },
             size: CGSize {
-                width: 340.0,
-                height: 270.0,
+                width: 360.0,
+                height: 300.0,
             },
         },
         NS_WINDOW_STYLE_TITLED | NS_WINDOW_STYLE_CLOSABLE,
@@ -740,18 +730,18 @@ unsafe fn build_settings_panel(
     let view = content_view(panel);
 
     let rows: &[(&str, f64)] = &[
-        ("Graphics:", 226.0),
-        ("Resolution:", 192.0),
-        ("Window Scale:", 158.0),
-        ("vCPUs:", 124.0),
-        ("RAM:", 90.0),
+        ("Graphics *:", 256.0),
+        ("Resolution *:", 222.0),
+        ("Window Scale:", 188.0),
+        ("vCPUs *:", 154.0),
+        ("RAM *:", 120.0),
     ];
     for &(lbl, y) in rows {
         let l = make_label(
             CGRect {
                 origin: CGPoint { x: 18.0, y },
                 size: CGSize {
-                    width: 110.0,
+                    width: 112.0,
                     height: 20.0,
                 },
             },
@@ -765,9 +755,9 @@ unsafe fn build_settings_panel(
     let gpu_sel = usize::from(settings.gpu == "software");
     let gpu_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 132.0, y: 222.0 },
+            origin: CGPoint { x: 136.0, y: 252.0 },
             size: CGSize {
-                width: 188.0,
+                width: 204.0,
                 height: 26.0,
             },
         },
@@ -784,17 +774,17 @@ unsafe fn build_settings_panel(
     };
     let res_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 132.0, y: 188.0 },
+            origin: CGPoint { x: 136.0, y: 218.0 },
             size: CGSize {
-                width: 188.0,
+                width: 204.0,
                 height: 26.0,
             },
         },
         &[
-            "1080x1920 (Phone)",
-            "720x1280 (Compact)",
-            "1920x1080 (Landscape)",
-            "1280x768 (Tablet)",
+            "1080x1920 (Phone Portrait)",
+            "720x1280 (Compact Portrait)",
+            "1920x1080 (Tablet Landscape)",
+            "1280x768 (Compact Landscape)",
         ],
         res_sel,
     );
@@ -809,9 +799,9 @@ unsafe fn build_settings_panel(
     };
     let scale_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 132.0, y: 154.0 },
+            origin: CGPoint { x: 136.0, y: 184.0 },
             size: CGSize {
-                width: 188.0,
+                width: 204.0,
                 height: 26.0,
             },
         },
@@ -823,9 +813,9 @@ unsafe fn build_settings_panel(
     let cpu_sel = usize::from(settings.cpus > 2);
     let cpu_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 132.0, y: 120.0 },
+            origin: CGPoint { x: 136.0, y: 150.0 },
             size: CGSize {
-                width: 188.0,
+                width: 204.0,
                 height: 26.0,
             },
         },
@@ -837,9 +827,9 @@ unsafe fn build_settings_panel(
     let ram_sel = usize::from(settings.ram == "4G");
     let ram_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 132.0, y: 86.0 },
+            origin: CGPoint { x: 136.0, y: 116.0 },
             size: CGSize {
-                width: 188.0,
+                width: 204.0,
                 height: 26.0,
             },
         },
@@ -850,13 +840,13 @@ unsafe fn build_settings_panel(
 
     let mic_check = make_button(
         CGRect {
-            origin: CGPoint { x: 132.0, y: 54.0 },
+            origin: CGPoint { x: 136.0, y: 84.0 },
             size: CGSize {
-                width: 188.0,
+                width: 204.0,
                 height: 22.0,
             },
         },
-        "Enable Host Mic (--mic)",
+        "Enable Host Mic * (--mic)",
         "Capture host microphone into guest AC97 mic-in",
         0,
         std::ptr::null_mut(),
@@ -876,22 +866,54 @@ unsafe fn build_settings_panel(
         add_subview(view, mic_check);
     }
 
+    let note = make_label(
+        CGRect {
+            origin: CGPoint { x: 18.0, y: 54.0 },
+            size: CGSize {
+                width: 324.0,
+                height: 18.0,
+            },
+        },
+        "* Options marked with * require restarting the emulator.",
+    );
+    if !note.is_null() {
+        add_subview(view, note);
+    }
+
     let apply_btn = make_button(
         CGRect {
-            origin: CGPoint { x: 196.0, y: 14.0 },
+            origin: CGPoint { x: 84.0, y: 14.0 },
             size: CGSize {
-                width: 124.0,
+                width: 118.0,
                 height: 30.0,
             },
         },
         "Apply & Save",
-        "Apply scale immediately and save settings for next launch",
+        "Apply scale immediately and save settings",
         12,
         target,
         action_sel,
     );
     if !apply_btn.is_null() {
         add_subview(view, apply_btn);
+    }
+
+    let restart_btn = make_button(
+        CGRect {
+            origin: CGPoint { x: 210.0, y: 14.0 },
+            size: CGSize {
+                width: 130.0,
+                height: 30.0,
+            },
+        },
+        "Save & Restart",
+        "Save settings and restart the emulator now",
+        14,
+        target,
+        action_sel,
+    );
+    if !restart_btn.is_null() {
+        add_subview(view, restart_btn);
     }
 
     (

@@ -898,6 +898,9 @@ fn run_boot(args: BootArgs) -> Result<()> {
         })?;
 
     let banner_sink = sink.clone();
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    let restart_flag = restart_requested.clone();
+    let restart_sock = args.control.clone();
     let mut settings = EmulatorSettings::load_or_default();
     if let Some(s) = args.scale {
         settings.scale = s;
@@ -927,14 +930,26 @@ fn run_boot(args: BootArgs) -> Result<()> {
                 let b = banner_sink.clone();
                 std::thread::spawn(move || handle_clipboard_paste(&b));
             }
+            DisplayInputEvent::Power => {
+                std::thread::spawn(|| send_adb_keyevent("26"));
+            }
             DisplayInputEvent::Recents => {
-                std::thread::spawn(handle_recents_key);
+                std::thread::spawn(|| send_adb_keyevent("KEYCODE_APP_SWITCH"));
             }
             DisplayInputEvent::DropFile(path) => {
                 let b = banner_sink.clone();
                 std::thread::spawn(move || handle_dropped_file(&path, &b));
             }
             DisplayInputEvent::SaveSettings(_) => {}
+            DisplayInputEvent::RestartEmulator => {
+                restart_flag.store(true, Ordering::Release);
+                if let Some(ref sock) = restart_sock {
+                    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) {
+                        let _ = stream.write_all(b"quit\n");
+                    }
+                }
+                banner_sink.request_quit();
+            }
             other => {
                 let _ = input_tx.send(other);
             }
@@ -951,6 +966,13 @@ fn run_boot(args: BootArgs) -> Result<()> {
             sink.iosurface_frame_count(),
             sink.xrgb_frame_count()
         );
+    }
+    if restart_requested.load(Ordering::Acquire) {
+        if let Ok(exe) = std::env::current_exe() {
+            use std::os::unix::process::CommandExt;
+            let err = Command::new(exe).args(std::env::args_os().skip(1)).exec();
+            eprintln!("[amulator] restart failed: {err}");
+        }
     }
     Ok(())
 }
@@ -1135,7 +1157,7 @@ fn escape_adb_input_text(raw: &str) -> String {
     out
 }
 
-fn handle_recents_key() {
+fn send_adb_keyevent(keycode: &str) {
     let Some(adb) = find_adb_binary() else {
         return;
     };
@@ -1149,7 +1171,7 @@ fn handle_recents_key() {
             "shell",
             "input",
             "keyevent",
-            "KEYCODE_APP_SWITCH",
+            keycode,
         ])
         .output();
 }
