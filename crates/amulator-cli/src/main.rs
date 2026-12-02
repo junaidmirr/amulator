@@ -86,6 +86,9 @@ struct BootArgs {
     /// Quick mode: use software GPU + snapshot restore/save for sub-2s resume.
     #[arg(long)]
     quick: bool,
+    /// Force full SHA-256 verification of base disk images (bypassing the sidecar cache).
+    #[arg(long)]
+    verify_images: bool,
 }
 
 #[derive(clap::Args)]
@@ -120,6 +123,9 @@ struct RunArgs {
     /// Host-to-guest port forward(s) (defaults to tcp:5555-:5555).
     #[arg(long = "forward")]
     forwards: Vec<String>,
+    /// Force full SHA-256 verification of base disk images (bypassing the sidecar cache).
+    #[arg(long)]
+    verify_images: bool,
 }
 
 #[derive(Subcommand)]
@@ -541,6 +547,7 @@ fn run_android(args: RunArgs) -> Result<()> {
             control: Some(args.control),
             restore: Some(default_snap),
             quick: args.quick,
+            verify_images: args.verify_images,
         });
     }
 
@@ -621,6 +628,7 @@ fn run_android(args: RunArgs) -> Result<()> {
         control: Some(args.control),
         restore: None,
         quick: args.quick,
+        verify_images: args.verify_images,
     });
     stop_saver.store(true, Ordering::Release);
     if let Some(h) = saver_handle {
@@ -774,6 +782,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
         print_stats: args.stats,
         control_socket: args.control.clone(),
         restore_from,
+        verify_images: args.verify_images,
     };
 
     let exec_script = if let Some(ref p) = args.script {

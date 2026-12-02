@@ -37,7 +37,7 @@ use crate::memory::GuestMemory;
 use crate::snapshot::{
     clone_or_copy_disk, decode_disk_meta, decode_net_meta, decode_vcpus, decode_vmm_meta,
     encode_disk_meta, encode_net_meta, encode_vcpus, encode_vmm_meta, restore_sparse_ram,
-    save_sparse_ram, sha256_file, DiskSnapMeta, VmmSnapMeta,
+    save_sparse_ram, sha256_file_cached, DiskSnapMeta, VmmSnapMeta,
 };
 
 pub const DEFAULT_LINUX_RAM_SIZE: usize = 256 * 1024 * 1024;
@@ -98,6 +98,7 @@ pub struct BootConfig {
     pub print_stats: bool,
     pub control_socket: Option<PathBuf>,
     pub restore_from: Option<PathBuf>,
+    pub verify_images: bool,
 }
 
 impl Default for BootConfig {
@@ -115,6 +116,7 @@ impl Default for BootConfig {
             print_stats: false,
             control_socket: None,
             restore_from: None,
+            verify_images: false,
         }
     }
 }
@@ -1084,7 +1086,7 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
             }
             if let Some(expected_hash) = meta.sha256 {
                 let ht0 = std::time::Instant::now();
-                let actual_hash = sha256_file(&disk.path)?;
+                let actual_hash = sha256_file_cached(&disk.path, config.verify_images)?;
                 sha256_ms += ht0.elapsed().as_secs_f64() * 1000.0;
                 if actual_hash != expected_hash {
                     return Err(SnapshotError::InvalidData(format!(
@@ -1193,7 +1195,7 @@ fn save_vm_snapshot(
             .map_err(|e| format!("stat {}: {e}", disk.path.display()))?
             .len();
         let sha256 = if disk.read_only {
-            Some(sha256_file(&disk.path).map_err(|e| e.to_string())?)
+            Some(sha256_file_cached(&disk.path, config.verify_images).map_err(|e| e.to_string())?)
         } else {
             clone_or_copy_disk(&disk.path, &dir.join(format!("disk-{idx}.img")))
                 .map_err(|e| e.to_string())?;

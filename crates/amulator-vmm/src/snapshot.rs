@@ -98,6 +98,77 @@ pub fn sha256_file(path: &Path) -> SnapResult<[u8; 32]> {
     Ok(digest)
 }
 
+fn sha256_sidecar_path(path: &Path) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".amulator-sha256");
+    std::path::PathBuf::from(os)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Returns the SHA-256 digest of `path`, using a sidecar cache keyed by canonical path,
+/// byte length, and modification time unless `force_verify` is `true`.
+pub fn sha256_file_cached(path: &Path, force_verify: bool) -> SnapResult<[u8; 32]> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| SnapshotError::InvalidData(format!("stat {} failed: {e}", path.display())))?;
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+    let key_path = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let sidecar = sha256_sidecar_path(path);
+
+    if !force_verify {
+        if let Ok(text) = std::fs::read_to_string(&sidecar) {
+            let mut lines = text.lines();
+            if let (Some(l_size), Some(l_mtime), Some(l_hash), Some(l_path)) =
+                (lines.next(), lines.next(), lines.next(), lines.next())
+            {
+                if l_size.parse::<u64>().ok() == Some(size)
+                    && l_mtime.parse::<u128>().ok() == Some(mtime_ns)
+                    && l_path == key_path
+                {
+                    if let Some(digest) = decode_hex_32(l_hash) {
+                        return Ok(digest);
+                    }
+                }
+            }
+        }
+    }
+
+    let digest = sha256_file(path)?;
+    let content = format!("{size}\n{mtime_ns}\n{}\n{key_path}\n", encode_hex(&digest));
+    let _ = std::fs::write(&sidecar, content);
+    Ok(digest)
+}
+
 fn sha256_range(file: &File, start: u64, len: u64) -> SnapResult<[u8; 32]> {
     use std::os::unix::fs::FileExt;
     let mut ctx = std::mem::MaybeUninit::<CCSha256Ctx>::uninit();
@@ -710,6 +781,33 @@ mod tests {
         let zst_bytes = std::fs::read(dir.join("ram.zst")).unwrap();
         std::fs::write(dir.join("ram.zst"), &zst_bytes[..zst_bytes.len() / 2]).unwrap();
         assert!(restore_sparse_ram(&mem3, &dir, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_sidecar_cache_hits_and_force_verifies() {
+        let dir = std::env::temp_dir().join(format!("amulator_sha_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("base.img");
+        std::fs::write(&img, b"android-base-image-bytes").unwrap();
+
+        let h1 = sha256_file_cached(&img, false).unwrap();
+        assert_eq!(h1, sha256_file(&img).unwrap());
+        let sidecar = sha256_sidecar_path(&img);
+        assert!(sidecar.exists());
+
+        // Tamper sidecar hash while keeping metadata lines identical -> cache hit uses sidecar.
+        let orig = std::fs::read_to_string(&sidecar).unwrap();
+        let mut lines: Vec<&str> = orig.lines().collect();
+        lines[2] = "0000000000000000000000000000000000000000000000000000000000000000";
+        std::fs::write(&sidecar, format!("{}\n", lines.join("\n"))).unwrap();
+        assert_eq!(sha256_file_cached(&img, false).unwrap(), [0u8; 32]);
+
+        // force_verify=true recomputes real hash and refreshes sidecar.
+        assert_eq!(sha256_file_cached(&img, true).unwrap(), h1);
+        assert_eq!(sha256_file_cached(&img, false).unwrap(), h1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
