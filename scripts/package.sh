@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds release `amulator`, bundles runtime dylibs into `lib/` using `@executable_path/../lib`,
+# ad-hoc signs with `entitlements.plist`, verifies `otool -L`, and creates a tarball + `.sha256`.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+PKG_NAME="amulator-${VERSION}-macos-x86_64"
+STAGE_DIR="${REPO_ROOT}/dist/${PKG_NAME}"
+BIN_DIR="${STAGE_DIR}/bin"
+LIB_DIR="${STAGE_DIR}/lib"
+TARBALL="${REPO_ROOT}/dist/${PKG_NAME}.tar.gz"
+SHA_FILE="${TARBALL}.sha256"
+
+echo "==> Building release binary..."
+cargo build --release -p amulator-cli
+
+rm -rf "${STAGE_DIR}"
+mkdir -p "${BIN_DIR}" "${LIB_DIR}"
+
+cp target/release/amulator "${BIN_DIR}/amulator"
+chmod 755 "${BIN_DIR}/amulator"
+
+copy_dylib() {
+    local src="$1"
+    local name
+    name="$(basename "${src}")"
+    if [[ ! -f "${src}" ]]; then
+        echo "ERROR: missing required dylib: ${src}" >&2
+        exit 1
+    fi
+    cp -L "${src}" "${LIB_DIR}/${name}"
+    chmod 755 "${LIB_DIR}/${name}"
+}
+
+ANGLE_DIR="${ANGLE_LIB_DIR:-${REPO_ROOT}/target/angle-dist}"
+VIRGL_DIR="${VIRGLRENDERER_LIB_DIR:-${REPO_ROOT}/target/virglrenderer-dist/lib}"
+HOMEBREW_PREFIX="$(brew --prefix 2>/dev/null || echo /usr/local)"
+
+copy_dylib "${ANGLE_DIR}/libEGL.dylib"
+copy_dylib "${ANGLE_DIR}/libGLESv2.dylib"
+copy_dylib "${VIRGL_DIR}/libvirglrenderer.1.dylib"
+copy_dylib "${VIRGL_DIR}/libepoxy.0.dylib"
+copy_dylib "${HOMEBREW_PREFIX}/opt/libslirp/lib/libslirp.0.dylib"
+copy_dylib "${HOMEBREW_PREFIX}/opt/glib/lib/libglib-2.0.0.dylib"
+copy_dylib "${HOMEBREW_PREFIX}/opt/gettext/lib/libintl.8.dylib"
+copy_dylib "${HOMEBREW_PREFIX}/opt/pcre2/lib/libpcre2-8.0.dylib"
+copy_dylib "${HOMEBREW_PREFIX}/opt/zstd/lib/libzstd.1.dylib"
+
+rewrite_deps() {
+    local target="$1"
+    while IFS= read -r dep; do
+        [[ -z "${dep}" ]] && continue
+        case "${dep}" in
+            /System/*|/usr/lib/*|@executable_path/*|@rpath/*|@loader_path/*) continue ;;
+        esac
+        local base
+        base="$(basename "${dep}")"
+        if [[ -f "${LIB_DIR}/${base}" ]]; then
+            install_name_tool -change "${dep}" "@executable_path/../lib/${base}" "${target}"
+        else
+            echo "ERROR: unbundled non-system dependency '${dep}' in ${target}" >&2
+            exit 1
+        fi
+    done < <(otool -L "${target}" | tail -n +2 | awk '{print $1}')
+}
+
+echo "==> Rewriting install names to @executable_path/../lib..."
+for dylib in "${LIB_DIR}"/*.dylib; do
+    base="$(basename "${dylib}")"
+    cur_id="$(otool -D "${dylib}" | tail -n 1)"
+    if [[ "${cur_id}" != @rpath/* && "${cur_id}" != @executable_path/* ]]; then
+        install_name_tool -id "@executable_path/../lib/${base}" "${dylib}"
+    fi
+    rewrite_deps "${dylib}"
+    codesign --force -s - "${dylib}"
+done
+
+# Remove build-time absolute rpaths from binary and ensure @executable_path/../lib is present.
+while IFS= read -r rpath; do
+    [[ -z "${rpath}" ]] && continue
+    if [[ "${rpath}" != "@executable_path/../lib" ]]; then
+        install_name_tool -delete_rpath "${rpath}" "${BIN_DIR}/amulator"
+    fi
+done < <(otool -l "${BIN_DIR}/amulator" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+
+if ! otool -l "${BIN_DIR}/amulator" | grep -q "@executable_path/../lib"; then
+    install_name_tool -add_rpath "@executable_path/../lib" "${BIN_DIR}/amulator"
+fi
+
+rewrite_deps "${BIN_DIR}/amulator"
+codesign --entitlements "${REPO_ROOT}/entitlements.plist" --force -s - "${BIN_DIR}/amulator"
+
+echo "==> Verifying otool -L..."
+for item in "${BIN_DIR}/amulator" "${LIB_DIR}"/*.dylib; do
+    if otool -L "${item}" | tail -n +2 | grep -E "(/usr/local|/opt/homebrew|/Users/|target/)"; then
+        echo "ERROR: forbidden absolute path in ${item}" >&2
+        exit 1
+    fi
+done
+
+for doc in README.md LICENSE LICENSE-MIT LICENSE-APACHE THIRD_PARTY.md CHECKSUMS.sha256; do
+    if [[ -f "${REPO_ROOT}/${doc}" ]]; then
+        cp "${REPO_ROOT}/${doc}" "${STAGE_DIR}/${doc}"
+    fi
+done
+
+mkdir -p "${REPO_ROOT}/dist"
+tar -C "${REPO_ROOT}/dist" -czf "${TARBALL}" "${PKG_NAME}"
+(cd "${REPO_ROOT}/dist" && shasum -a 256 "$(basename "${TARBALL}")" > "$(basename "${SHA_FILE}")")
+
+echo "==> Created ${TARBALL}"
+cat "${SHA_FILE}"

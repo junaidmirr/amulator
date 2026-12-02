@@ -1,0 +1,14 @@
+# Pinned SHA-256 checksums for Amulator external downloads and prebuilt graphics binaries.
+# Format: <sha256>  <artifact-name>  # <source-url>
+
+# Android-x86 9.0-r2 (x86_64)
+f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e  android-x86_64-9.0-r2.iso  # https://sourceforge.net/projects/android-x86/files/Release%209.0/android-x86_64-9.0-r2.iso/download
+
+# ANGLE Metal (macOS x86_64, Google Chrome 123.0.6312.107 prebuilt)
+fd06e44f8a34b337087f2c6c84bbe4eeec259137adcd39867fc44bdd04eef4cf  libEGL.dylib
+dec6c79cd9fe47818ba1316aec3975c4279c6bdb65caa0acd2a40719fc406912  libGLESv2.dylib
+
+# Alpine Linux 3.21 (x86_64, test guest)
+65d640f2b04cfe36a714240a966071596b19fa60a0a9652ec76ab3a67993a823  vmlinuz-virt  # https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/netboot/vmlinuz-virt
+c412a2a81a042b0ca1f9bda0b4dd8c1c0073a3cab8c57a15c9efa31dc632367d  initramfs-virt  # https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/netboot/initramfs-virt
+d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa  alpine-minirootfs-3.21.10-x86_64.tar.gz  # https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
