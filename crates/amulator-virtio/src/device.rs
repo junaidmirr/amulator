@@ -31,6 +31,11 @@ pub trait VirtioDevice: Send {
         false
     }
 
+    /// Polls for a device configuration change interrupt.
+    fn poll_config_irq(&mut self) -> bool {
+        false
+    }
+
     /// Resets device state to power-on defaults.
     fn reset(&mut self) {}
 

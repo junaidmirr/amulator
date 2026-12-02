@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use amulator_display::{
-    run_window_loop, DisplayInputEvent, DisplaySink, HeadlessDisplay, WindowDisplaySink,
+    run_window_loop_with_scale, DisplayInputEvent, DisplaySink, HeadlessDisplay, WindowDisplaySink,
 };
 use amulator_hv::{HvfHypervisor, Hypervisor};
 use amulator_net::PortForward;
@@ -92,6 +92,9 @@ struct BootArgs {
     /// Enable host microphone capture (prompts for macOS Microphone permission).
     #[arg(long)]
     mic: bool,
+    /// Initial window scale factor (e.g. 0.5 or 1.0).
+    #[arg(long)]
+    scale: Option<f32>,
 }
 
 #[derive(clap::Args)]
@@ -132,6 +135,9 @@ struct RunArgs {
     /// Enable host microphone capture (prompts for macOS Microphone permission).
     #[arg(long)]
     mic: bool,
+    /// Initial window scale factor (e.g. 0.5 or 1.0).
+    #[arg(long)]
+    scale: Option<f32>,
 }
 
 #[derive(Subcommand)]
@@ -555,6 +561,7 @@ fn run_android(args: RunArgs) -> Result<()> {
             quick: args.quick,
             verify_images: args.verify_images,
             mic: args.mic,
+            scale: args.scale,
         });
     }
 
@@ -637,6 +644,7 @@ fn run_android(args: RunArgs) -> Result<()> {
         quick: args.quick,
         verify_images: args.verify_images,
         mic: args.mic,
+        scale: args.scale,
     });
     stop_saver.store(true, Ordering::Release);
     if let Some(h) = saver_handle {
@@ -877,10 +885,11 @@ fn run_boot(args: BootArgs) -> Result<()> {
             res
         })?;
 
-    run_window_loop(
+    run_window_loop_with_scale(
         "Amulator",
         display_width,
         display_height,
+        args.scale,
         sink.clone(),
         move |ev| {
             let _ = input_tx.send(ev);

@@ -43,6 +43,9 @@ pub enum DisplayInputEvent {
         pressure: u16,
         sync: bool,
     },
+    Rotate {
+        clockwise: bool,
+    },
 }
 
 /// Headless sink used by `--headless` and integration tests.
@@ -185,6 +188,21 @@ pub fn run_window_loop<F>(
 where
     F: Fn(DisplayInputEvent) + Send + 'static,
 {
+    run_window_loop_with_scale(title, width, height, None, sink, on_input)
+}
+
+/// Runs the display window event loop with an optional initial window scale factor.
+pub fn run_window_loop_with_scale<F>(
+    title: &str,
+    width: u32,
+    height: u32,
+    scale: Option<f32>,
+    sink: Arc<WindowDisplaySink>,
+    on_input: F,
+) -> Result<(), String>
+where
+    F: Fn(DisplayInputEvent) + Send + 'static,
+{
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
@@ -194,15 +212,19 @@ where
         title: title.to_string(),
         init_w: width,
         init_h: height,
+        scale,
         sink,
         on_input: Box::new(on_input),
         window: None,
         surface: None,
         win_w: width.max(1),
         win_h: height.max(1),
+        guest_w: width.max(1),
+        guest_h: height.max(1),
         fps_t0: Instant::now(),
         fps_last_frames: 0,
         alt_held: false,
+        super_held: false,
         left_pressed: false,
         pinch_active: false,
         cursor_x: 16383,
@@ -215,19 +237,53 @@ struct App {
     title: String,
     init_w: u32,
     init_h: u32,
+    scale: Option<f32>,
     sink: Arc<WindowDisplaySink>,
     on_input: Box<dyn Fn(DisplayInputEvent) + Send>,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     win_w: u32,
     win_h: u32,
+    guest_w: u32,
+    guest_h: u32,
     fps_t0: Instant,
     fps_last_frames: u64,
     alt_held: bool,
+    super_held: bool,
     left_pressed: bool,
     pinch_active: bool,
     cursor_x: u16,
     cursor_y: u16,
+}
+
+/// Computes `(ox, oy, rw, rh)` to fit `guest_w x guest_h` inside `win_w x win_h` preserving aspect ratio.
+pub fn aspect_rect(win_w: u32, win_h: u32, guest_w: u32, guest_h: u32) -> (u32, u32, u32, u32) {
+    let ww = win_w.max(1) as u64;
+    let wh = win_h.max(1) as u64;
+    let gw = guest_w.max(1) as u64;
+    let gh = guest_h.max(1) as u64;
+    let (rw, rh) = if ww * gh <= wh * gw {
+        (ww, ((ww * gh) / gw).max(1))
+    } else {
+        (((wh * gw) / gh).max(1), wh)
+    };
+    let ox = (ww.saturating_sub(rw)) / 2;
+    let oy = (wh.saturating_sub(rh)) / 2;
+    (ox as u32, oy as u32, rw as u32, rh as u32)
+}
+
+fn map_cursor_to_guest(
+    px: f64,
+    py: f64,
+    win_w: u32,
+    win_h: u32,
+    guest_w: u32,
+    guest_h: u32,
+) -> (u16, u16) {
+    let (ox, oy, rw, rh) = aspect_rect(win_w, win_h, guest_w, guest_h);
+    let nx = ((px - f64::from(ox)) / f64::from(rw.max(1))).clamp(0.0, 1.0);
+    let ny = ((py - f64::from(oy)) / f64::from(rh.max(1))).clamp(0.0, 1.0);
+    ((nx * 32767.0) as u16, (ny * 32767.0) as u16)
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -235,14 +291,20 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        // Scale down initial window if portrait 1080x1920 exceeds typical laptop screen.
-        let scale = if self.init_h > 960 { 2 } else { 1 };
+        let (logical_w, logical_h) = if let Some(s) = self.scale {
+            let s = s.clamp(0.25, 4.0);
+            (
+                ((self.init_w as f32) * s).round().max(160.0) as u32,
+                ((self.init_h as f32) * s).round().max(160.0) as u32,
+            )
+        } else {
+            // Scale down initial window if portrait 1080x1920 exceeds typical laptop screen.
+            let div = if self.init_h > 960 { 2 } else { 1 };
+            (self.init_w / div, self.init_h / div)
+        };
         let attrs = WindowAttributes::default()
             .with_title(self.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                self.init_w / scale,
-                self.init_h / scale,
-            ));
+            .with_inner_size(winit::dpi::LogicalSize::new(logical_w, logical_h));
         let Ok(win) = event_loop.create_window(attrs) else {
             event_loop.exit();
             return;
@@ -274,6 +336,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && self.super_held
+                        && matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
+                    {
+                        let clockwise = code == KeyCode::ArrowRight;
+                        std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                        if let Some(ref win) = self.window {
+                            let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                            let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+                                logical.height,
+                                logical.width,
+                            ));
+                        }
+                        (self.on_input)(DisplayInputEvent::Rotate { clockwise });
+                        return;
+                    }
                     if let Some(evdev) = map_keycode(code) {
                         (self.on_input)(DisplayInputEvent::Key {
                             keycode: evdev,
@@ -284,6 +363,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.alt_held = mods.state().alt_key();
+                self.super_held = mods.state().super_key();
                 if !self.alt_held && self.pinch_active {
                     self.pinch_active = false;
                     (self.on_input)(DisplayInputEvent::Touch {
@@ -300,8 +380,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let x = ((position.x / f64::from(self.win_w)).clamp(0.0, 1.0) * 32767.0) as u16;
-                let y = ((position.y / f64::from(self.win_h)).clamp(0.0, 1.0) * 32767.0) as u16;
+                let (x, y) = map_cursor_to_guest(
+                    position.x,
+                    position.y,
+                    self.win_w,
+                    self.win_h,
+                    self.guest_w,
+                    self.guest_h,
+                );
                 self.cursor_x = x;
                 self.cursor_y = y;
                 (self.on_input)(DisplayInputEvent::PointerMove {
@@ -437,7 +523,14 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         {
-            let iosurface_id = self.sink.fb.lock().unwrap().iosurface_id;
+            let (fb_w, fb_h, iosurface_id) = {
+                let fb = self.sink.fb.lock().unwrap();
+                (fb.width, fb.height, fb.iosurface_id)
+            };
+            if fb_w > 0 && fb_h > 0 {
+                self.guest_w = fb_w;
+                self.guest_h = fb_h;
+            }
             if let Some(id) = iosurface_id {
                 let clear_sublayers = self.surface.take().is_some();
                 let marker = if self.pinch_active {
@@ -449,7 +542,14 @@ impl App {
                     None
                 };
                 if let Some(ref win) = self.window {
-                    present_nsview_iosurface(win, id, clear_sublayers, marker);
+                    present_nsview_iosurface(
+                        win,
+                        id,
+                        clear_sublayers,
+                        marker,
+                        self.guest_w,
+                        self.guest_h,
+                    );
                 }
                 return;
             }
@@ -458,6 +558,8 @@ impl App {
         if fb.width == 0 || fb.height == 0 || fb.pixels.is_empty() {
             return;
         }
+        self.guest_w = fb.width;
+        self.guest_h = fb.height;
         if self.surface.is_none() {
             if let Some(ref win) = self.window {
                 if let Ok(ctx) = softbuffer::Context::new(win.clone()) {
@@ -479,23 +581,26 @@ impl App {
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
         };
-        // Nearest-neighbor blit from guest framebuffer to window surface.
+        // Nearest-neighbor aspect-fit blit from guest framebuffer to window surface (black letterbox bars).
+        buf.fill(0);
         let dst_w = self.win_w as usize;
         let dst_h = self.win_h as usize;
         let src_w = fb.width as usize;
         let src_h = fb.height as usize;
-        for dy in 0..dst_h {
-            let sy = (dy * src_h) / dst_h;
+        let (ox, oy, rw, rh) = aspect_rect(self.win_w, self.win_h, fb.width, fb.height);
+        let (ox, oy, rw, rh) = (ox as usize, oy as usize, rw as usize, rh as usize);
+        for dy in 0..rh {
+            let sy = (dy * src_h) / rh;
             let src_row = &fb.pixels[sy * src_w..(sy + 1) * src_w];
-            let dst_row = &mut buf[dy * dst_w..(dy + 1) * dst_w];
+            let dst_row = &mut buf[(oy + dy) * dst_w + ox..(oy + dy) * dst_w + ox + rw];
             for (dx, px) in dst_row.iter_mut().enumerate() {
-                let sx = (dx * src_w) / dst_w;
+                let sx = (dx * src_w) / rw;
                 *px = src_row[sx];
             }
         }
         if self.pinch_active {
-            let mx = (usize::from(32767 - self.cursor_x) * dst_w) / 32768;
-            let my = (usize::from(32767 - self.cursor_y) * dst_h) / 32768;
+            let mx = ox + (usize::from(32767 - self.cursor_x) * rw) / 32768;
+            let my = oy + (usize::from(32767 - self.cursor_y) * rh) / 32768;
             draw_ring(&mut buf, dst_w, dst_h, mx as isize, my as isize);
         }
         let _ = buf.present();
@@ -529,6 +634,8 @@ fn present_nsview_iosurface(
     iosurface_id: u32,
     clear_sublayers: bool,
     pinch_marker: Option<(f64, f64)>,
+    guest_w: u32,
+    guest_h: u32,
 ) {
     use std::ffi::{c_char, c_void};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -586,6 +693,13 @@ fn present_nsview_iosurface(
     let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
     let view_w = logical.width.max(1.0);
     let view_h = logical.height.max(1.0);
+    let (ox, oy, rw, rh) = aspect_rect(
+        view_w.round() as u32,
+        view_h.round() as u32,
+        guest_w,
+        guest_h,
+    );
+    let (ox, oy, rw, rh) = (f64::from(ox), f64::from(oy), f64::from(rw), f64::from(rh));
     // SAFETY: `ns_view` is a valid AppKit `NSView*` on the main thread; selectors are standard Cocoa/QuartzCore methods.
     // Note: never call `objc_msgSend` with a >16-byte struct return (e.g. CGRect) on x86_64; pass `view_w`/`view_h` from winit instead.
     unsafe {
@@ -594,6 +708,8 @@ fn present_nsview_iosurface(
         let get_layer: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
         let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let ns_str: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
         let call_void: extern "C" fn(*mut c_void, *mut c_void) =
             std::mem::transmute(objc_msgSend as *const ());
@@ -622,6 +738,40 @@ fn present_nsview_iosurface(
                 let sel_sub = sel_registerName(c"setSublayers:".as_ptr());
                 set_ptr(layer, sel_sub, std::ptr::null_mut());
             }
+            let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+            if !ns_string_cls.is_null() {
+                let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let gravity = ns_str(ns_string_cls, sel_utf8, c"resizeAspect".as_ptr());
+                if !gravity.is_null() {
+                    set_ptr(
+                        layer,
+                        sel_registerName(c"setContentsGravity:".as_ptr()),
+                        gravity,
+                    );
+                }
+                let filter = ns_str(ns_string_cls, sel_utf8, c"nearest".as_ptr());
+                if !filter.is_null() {
+                    set_ptr(
+                        layer,
+                        sel_registerName(c"setMagnificationFilter:".as_ptr()),
+                        filter,
+                    );
+                }
+            }
+            set_f64(
+                layer,
+                sel_registerName(c"setContentsScale:".as_ptr()),
+                win.scale_factor(),
+            );
+            let black_col = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
+            if !black_col.is_null() {
+                set_ptr(
+                    layer,
+                    sel_registerName(c"setBackgroundColor:".as_ptr()),
+                    black_col,
+                );
+                CFRelease(black_col);
+            }
             let sel_contents = sel_registerName(c"setContents:".as_ptr());
             set_ptr(layer, sel_contents, surface);
 
@@ -644,8 +794,8 @@ fn present_nsview_iosurface(
                         let m = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
                         if !m.is_null() {
                             let r = 11.0;
-                            let x = nx * view_w - r;
-                            let y = ny * view_h - r;
+                            let x = ox + nx * rw - r;
+                            let y = oy + ny * rh - r;
                             set_rect(
                                 m,
                                 sel_registerName(c"setFrame:".as_ptr()),
@@ -689,8 +839,8 @@ fn present_nsview_iosurface(
                         sel_registerName(c"setFrame:".as_ptr()),
                         CGRect {
                             origin: CGPoint {
-                                x: nx * view_w - r,
-                                y: ny * view_h - r,
+                                x: ox + nx * rw - r,
+                                y: oy + ny * rh - r,
                             },
                             size: CGSize {
                                 width: r * 2.0,
@@ -770,4 +920,36 @@ const fn map_keycode(code: KeyCode) -> Option<u16> {
         KeyCode::ArrowDown => 108,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_rect_letterbox_and_pillarbox() {
+        // Portrait 1080x1920 in 1000x1000 square -> pillarboxed (height=1000, width=562, ox=219)
+        let (ox, oy, rw, rh) = aspect_rect(1000, 1000, 1080, 1920);
+        assert_eq!((ox, oy, rw, rh), (219, 0, 562, 1000));
+
+        // Landscape 1920x1080 in 1000x1000 square -> letterboxed (width=1000, height=562, oy=219)
+        let (ox, oy, rw, rh) = aspect_rect(1000, 1000, 1920, 1080);
+        assert_eq!((ox, oy, rw, rh), (0, 219, 1000, 562));
+
+        // Exact fit
+        assert_eq!(aspect_rect(540, 960, 1080, 1920), (0, 0, 540, 960));
+    }
+
+    #[test]
+    fn cursor_mapping_clamps_inside_letterbox() {
+        // 1000x1000 window, 1080x1920 guest -> active rect x=[219..781), y=[0..1000)
+        assert_eq!(
+            map_cursor_to_guest(100.0, 500.0, 1000, 1000, 1080, 1920),
+            (0, 16383)
+        );
+        assert_eq!(
+            map_cursor_to_guest(900.0, 500.0, 1000, 1000, 1080, 1920),
+            (32767, 16383)
+        );
+    }
 }

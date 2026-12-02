@@ -764,21 +764,17 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         let base_slot = 3 + effective_config.disks.len() as u8;
         let base_mmio = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
         let base_bar = VIRTIO_PCI_BAR_BASE + (effective_config.disks.len() as u32 + 2) * 0x1000;
-        register_virtio(
-            base_slot,
-            base_mmio,
-            base_bar,
-            12,
-            Box::new(VirtioGpu::new_with_options(
-                mem.mmap(),
-                effective_config.display_width,
-                effective_config.display_height,
-                sink,
-                effective_config.gpu_mode,
-                Some(waker_fn.clone()),
-                effective_config.gpu_trace.as_deref(),
-            )),
+        let gpu = VirtioGpu::new_with_options(
+            mem.mmap(),
+            effective_config.display_width,
+            effective_config.display_height,
+            sink,
+            effective_config.gpu_mode,
+            Some(waker_fn.clone()),
+            effective_config.gpu_trace.as_deref(),
         );
+        let gpu_rotate = gpu.rotate_handle();
+        register_virtio(base_slot, base_mmio, base_bar, 12, Box::new(gpu));
         let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);
         let tablet = VirtioInput::new(mem.mmap(), InputKind::Tablet);
         let multitouch = VirtioInput::new(mem.mmap(), InputKind::MultiTouch);
@@ -793,6 +789,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                         match ev {
                             DisplayInputEvent::Key { .. } => kbd_h.push(ev),
                             DisplayInputEvent::Touch { .. } => mt_h.push(ev),
+                            DisplayInputEvent::Rotate { .. } => gpu_rotate.trigger(),
                             DisplayInputEvent::PointerMove { .. }
                             | DisplayInputEvent::PointerButton { .. } => {
                                 // Keep tablet as fallback when multitouch isn't handling Touch events.
