@@ -1456,6 +1456,279 @@ fn hvf_tsc_save_restore_preserves_rdtsc() {
     );
 }
 
+fn find_signed_amulator_bin() -> Option<std::path::PathBuf> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../../target/release/amulator",
+        "../../target/debug/amulator",
+    ] {
+        let p = manifest.join(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_adb_for_test() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Library/Android/sdk/platform-tools/adb"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::process::Command::new("adb")
+                .arg("version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|_| std::path::PathBuf::from("adb"))
+        })
+}
+
+fn parse_restore_total_ms(stderr: &str) -> Option<f64> {
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("total_pre_run=") {
+            let rest = &line[pos + "total_pre_run=".len()..];
+            if let Some(end) = rest.find("ms") {
+                if let Ok(v) = rest[..end].parse::<f64>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn hvf_android_run_quick_e2e() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let Some(bin) = find_signed_amulator_bin() else {
+        eprintln!("SKIP: build and sign target/release/amulator first");
+        return;
+    };
+    let Some(adb) = find_adb_for_test() else {
+        eprintln!("SKIP: adb not found");
+        return;
+    };
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let android_dir = manifest.join("../../target/android");
+    for f in [
+        "kernel",
+        "initrd.img",
+        "android-x86_64-9.0-r2.iso",
+        "data.img",
+    ] {
+        if !android_dir.join(f).exists() {
+            eprintln!("SKIP: missing target/android/{f}");
+            return;
+        }
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!("amulator_run_quick_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let tmp_assets = tmp_root.join("android");
+    let tmp_home = tmp_root.join("home");
+    std::fs::create_dir_all(&tmp_assets).unwrap();
+    std::fs::create_dir_all(&tmp_home).unwrap();
+    for f in ["kernel", "initrd.img", "android-x86_64-9.0-r2.iso"] {
+        std::os::unix::fs::symlink(
+            std::fs::canonicalize(android_dir.join(f)).unwrap(),
+            tmp_assets.join(f),
+        )
+        .unwrap();
+    }
+    std::fs::copy(android_dir.join("data.img"), tmp_assets.join("data.img")).unwrap();
+
+    let sock = tmp_root.join("ctrl.sock");
+    let adb_dir = adb.parent().map(|p| p.to_path_buf());
+    let path_env = match (adb_dir, std::env::var_os("PATH")) {
+        (Some(d), Some(p)) => format!("{}:{}", d.display(), p.to_string_lossy()),
+        (Some(d), None) => d.display().to_string(),
+        (None, Some(p)) => p.to_string_lossy().into_owned(),
+        (None, None) => String::new(),
+    };
+
+    // Run 1: cold boot with --quick -> auto-saves default snapshot.
+    let mut child1 = std::process::Command::new(&bin)
+        .args([
+            "run",
+            "--quick",
+            "--headless",
+            "--dir",
+            tmp_assets.to_str().unwrap(),
+            "--control",
+            sock.to_str().unwrap(),
+        ])
+        .env("HOME", &tmp_home)
+        .env("PATH", &path_env)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn amulator run (cold)");
+
+    let snap_state = tmp_home.join(".amulator/snapshots/default/state.amsnap");
+    let t0 = std::time::Instant::now();
+    while !snap_state.exists() && t0.elapsed().as_secs() < 150 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(
+        snap_state.exists(),
+        "amulator run --quick did not auto-save default snapshot within 150s"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&sock) {
+        let _ = writeln!(s, "quit");
+    }
+    let _ = child1.kill();
+    let _ = child1.wait();
+
+    // Run 2: warm restore via `amulator run --quick`.
+    let t_restore = std::time::Instant::now();
+    let mut child2 = std::process::Command::new(&bin)
+        .args([
+            "run",
+            "--quick",
+            "--headless",
+            "--dir",
+            tmp_assets.to_str().unwrap(),
+            "--control",
+            sock.to_str().unwrap(),
+        ])
+        .env("HOME", &tmp_home)
+        .env("PATH", &path_env)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn amulator run (restore)");
+
+    let mut adb_ready_s = None;
+    while t_restore.elapsed().as_secs() < 15 {
+        let _ = std::process::Command::new(&adb)
+            .args(["connect", "127.0.0.1:5555"])
+            .output();
+        let ok = std::process::Command::new(&adb)
+            .args(["-s", "127.0.0.1:5555", "shell", "echo", "ok"])
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok");
+        if ok {
+            adb_ready_s = Some(t_restore.elapsed().as_secs_f64());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child2.kill();
+    let out2 = child2.wait_with_output().unwrap();
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    let pre_ms = parse_restore_total_ms(&stderr2).unwrap_or(0.0);
+    let adb_s = adb_ready_s.expect("amulator run --quick restore did not reach ADB within 15s");
+    eprintln!(
+        "hvf_android_run_quick_e2e: first_frame(total_pre_run)={pre_ms:.1}ms adb_ready={adb_s:.3}s"
+    );
+    assert!(adb_s < 5.0, "ADB restore took too long: {adb_s:.3}s");
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn hvf_android_20_restore_cycles() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let Some(bin) = find_signed_amulator_bin() else {
+        eprintln!("SKIP: build and sign target/release/amulator first");
+        return;
+    };
+    let Some(adb) = find_adb_for_test() else {
+        eprintln!("SKIP: adb not found");
+        return;
+    };
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let snap_dir = manifest.join("../../target/bench/snap-fast");
+    let iso_path = manifest.join("../../target/android/android-x86_64-9.0-r2.iso");
+    if !snap_dir.join("state.amsnap").exists() || !iso_path.exists() {
+        eprintln!(
+            "SKIP: target/bench/snap-fast or target/android/android-x86_64-9.0-r2.iso missing"
+        );
+        return;
+    }
+
+    let tmp_data = std::env::temp_dir().join(format!(
+        "amulator_20_cycles_data_{}.img",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_data);
+    let mut pre_ms_all = Vec::with_capacity(20);
+    let mut adb_s_all = Vec::with_capacity(20);
+
+    for cycle in 1..=20 {
+        let t0 = std::time::Instant::now();
+        let mut child = std::process::Command::new(&bin)
+            .args([
+                "boot",
+                "--restore",
+                snap_dir.to_str().unwrap(),
+                "--headless",
+                "--disk",
+                &format!("{}:ro", iso_path.display()),
+                "--disk",
+                tmp_data.to_str().unwrap(),
+                "--forward",
+                "tcp:5558-:5555",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn amulator boot --restore");
+
+        let mut adb_s = None;
+        while t0.elapsed().as_secs() < 15 {
+            let _ = std::process::Command::new(&adb)
+                .args(["connect", "127.0.0.1:5558"])
+                .output();
+            let ok = std::process::Command::new(&adb)
+                .args(["-s", "127.0.0.1:5558", "shell", "echo", "ok"])
+                .output()
+                .ok()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok");
+            if ok {
+                adb_s = Some(t0.elapsed().as_secs_f64());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let pre_ms = parse_restore_total_ms(&stderr).unwrap_or(0.0);
+        let adb_ready = adb_s.unwrap_or_else(|| {
+            panic!("cycle {cycle} did not reach ADB within 15s; stderr={stderr}")
+        });
+        pre_ms_all.push(pre_ms);
+        adb_s_all.push(adb_ready);
+    }
+
+    pre_ms_all.sort_by(f64::total_cmp);
+    adb_s_all.sort_by(f64::total_cmp);
+    eprintln!(
+        "hvf_android_20_restore_cycles: first_frame min={:.1}ms median={:.1}ms max={:.1}ms | adb min={:.3}s median={:.3}s max={:.3}s",
+        pre_ms_all[0],
+        pre_ms_all[10],
+        pre_ms_all[19],
+        adb_s_all[0],
+        adb_s_all[10],
+        adb_s_all[19],
+    );
+    let _ = std::fs::remove_file(&tmp_data);
+}
+
 fn process_cpu_secs() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `usage` is a valid out-pointer for `getrusage(RUSAGE_SELF, ...)`.
