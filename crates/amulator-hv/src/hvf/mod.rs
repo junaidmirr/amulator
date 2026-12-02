@@ -438,44 +438,7 @@ impl Vcpu for HvfVcpu {
     }
 
     fn set_segment(&mut self, seg: Segment, val: SegmentReg) -> Result<()> {
-        let (sel_reg, base_field, limit_field, ar_field) = match seg {
-            Segment::Cs => (
-                ffi::HV_X86_CS,
-                ffi::VMCS_GUEST_CS_BASE,
-                ffi::VMCS_GUEST_CS_LIMIT,
-                ffi::VMCS_GUEST_CS_AR,
-            ),
-            Segment::Ss => (
-                ffi::HV_X86_SS,
-                ffi::VMCS_GUEST_SS_BASE,
-                ffi::VMCS_GUEST_SS_LIMIT,
-                ffi::VMCS_GUEST_SS_AR,
-            ),
-            Segment::Ds => (
-                ffi::HV_X86_DS,
-                ffi::VMCS_GUEST_DS_BASE,
-                ffi::VMCS_GUEST_DS_LIMIT,
-                ffi::VMCS_GUEST_DS_AR,
-            ),
-            Segment::Es => (
-                ffi::HV_X86_ES,
-                ffi::VMCS_GUEST_ES_BASE,
-                ffi::VMCS_GUEST_ES_LIMIT,
-                ffi::VMCS_GUEST_ES_AR,
-            ),
-            Segment::Fs => (
-                ffi::HV_X86_FS,
-                ffi::VMCS_GUEST_FS_BASE,
-                ffi::VMCS_GUEST_FS_LIMIT,
-                ffi::VMCS_GUEST_FS_AR,
-            ),
-            Segment::Gs => (
-                ffi::HV_X86_GS,
-                ffi::VMCS_GUEST_GS_BASE,
-                ffi::VMCS_GUEST_GS_LIMIT,
-                ffi::VMCS_GUEST_GS_AR,
-            ),
-        };
+        let (sel_reg, base_field, limit_field, ar_field) = seg_fields(seg);
         ffi::vcpu_write_register(self.id, sel_reg, u64::from(val.selector))?;
         ffi::vmx_write_vmcs(self.id, base_field, val.base)?;
         ffi::vmx_write_vmcs(self.id, limit_field, u64::from(val.limit))?;
@@ -617,6 +580,271 @@ impl Vcpu for HvfVcpu {
     fn interrupt_handle(&self) -> std::sync::Arc<dyn VcpuInterruptHandle> {
         std::sync::Arc::new(HvfVcpuHandle { id: self.id })
     }
+
+    fn save_state(&self) -> Result<crate::traits::VcpuSnapshot> {
+        const GPR_ORDER: [Reg; 18] = [
+            Reg::Rip,
+            Reg::Rflags,
+            Reg::Rax,
+            Reg::Rcx,
+            Reg::Rdx,
+            Reg::Rbx,
+            Reg::Rsp,
+            Reg::Rbp,
+            Reg::Rsi,
+            Reg::Rdi,
+            Reg::R8,
+            Reg::R9,
+            Reg::R10,
+            Reg::R11,
+            Reg::R12,
+            Reg::R13,
+            Reg::R14,
+            Reg::R15,
+        ];
+        const SEG_ORDER: [Segment; 8] = [
+            Segment::Cs,
+            Segment::Ss,
+            Segment::Ds,
+            Segment::Es,
+            Segment::Fs,
+            Segment::Gs,
+            Segment::Tr,
+            Segment::Ldtr,
+        ];
+        const MSR_IDS: [u32; 12] = [
+            0x0000_0174, // IA32_SYSENTER_CS
+            0x0000_0175, // IA32_SYSENTER_ESP
+            0x0000_0176, // IA32_SYSENTER_EIP
+            0x0000_0277, // IA32_PAT
+            0xc000_0081, // IA32_STAR
+            0xc000_0082, // IA32_LSTAR
+            0xc000_0083, // IA32_CSTAR
+            0xc000_0084, // IA32_SFMASK
+            0xc000_0100, // IA32_FS_BASE
+            0xc000_0101, // IA32_GS_BASE
+            0xc000_0102, // IA32_KERNEL_GS_BASE
+            0xc000_0103, // IA32_TSC_AUX
+        ];
+
+        let mut gprs = [0u64; 18];
+        for (dst, reg) in gprs.iter_mut().zip(GPR_ORDER) {
+            *dst = self.read_reg(reg)?;
+        }
+        let cr0 = self.read_reg(Reg::Cr0)?;
+        let cr2 = self.read_reg(Reg::Cr2)?;
+        let cr3 = self.read_reg(Reg::Cr3)?;
+        let cr4 = self.read_reg(Reg::Cr4)?;
+        let cr8 = self.read_reg(Reg::Cr8)?;
+        let xcr0 = self.read_reg(Reg::Xcr0).unwrap_or(1);
+        let efer = self.read_efer()?;
+        let vmentry_controls = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_CONTROLS)? as u32;
+        let idt_base = self.read_reg(Reg::IdtBase)?;
+        let idt_limit = self.read_reg(Reg::IdtLimit)? as u32;
+        let gdt_base = self.read_reg(Reg::GdtBase)?;
+        let gdt_limit = self.read_reg(Reg::GdtLimit)? as u32;
+
+        let mut segments = [SegmentReg {
+            selector: 0,
+            base: 0,
+            limit: 0,
+            access_rights: 0,
+        }; 8];
+        for (dst, seg) in segments.iter_mut().zip(SEG_ORDER) {
+            *dst = self.read_segment(seg)?;
+        }
+
+        let mut msrs = Vec::with_capacity(MSR_IDS.len());
+        for msr in MSR_IDS {
+            if let Ok(val) = ffi::vcpu_read_msr(self.id, msr) {
+                msrs.push((msr, val));
+            }
+        }
+
+        let mut fpstate = vec![0u8; 4096];
+        ffi::vcpu_read_fpstate(self.id, &mut fpstate)?;
+
+        let interruptibility = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_INTERRUPTIBILITY)? as u32;
+        let activity_state = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_ACTIVITY_STATE)? as u32;
+        let vmentry_irq_info = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_IRQ_INFO)? as u32;
+        let tsc_offset = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_TSC_OFFSET)?;
+        let guest_tsc = ffi::tsc_clock().wrapping_add(tsc_offset);
+
+        Ok(crate::traits::VcpuSnapshot {
+            gprs,
+            cr0,
+            cr2,
+            cr3,
+            cr4,
+            cr8,
+            xcr0,
+            efer,
+            vmentry_controls,
+            idt_base,
+            idt_limit,
+            gdt_base,
+            gdt_limit,
+            segments,
+            msrs,
+            fpstate,
+            interruptibility,
+            activity_state,
+            vmentry_irq_info,
+            guest_tsc,
+        })
+    }
+
+    fn restore_state(&mut self, state: &crate::traits::VcpuSnapshot) -> Result<()> {
+        const GPR_ORDER: [Reg; 18] = [
+            Reg::Rip,
+            Reg::Rflags,
+            Reg::Rax,
+            Reg::Rcx,
+            Reg::Rdx,
+            Reg::Rbx,
+            Reg::Rsp,
+            Reg::Rbp,
+            Reg::Rsi,
+            Reg::Rdi,
+            Reg::R8,
+            Reg::R9,
+            Reg::R10,
+            Reg::R11,
+            Reg::R12,
+            Reg::R13,
+            Reg::R14,
+            Reg::R15,
+        ];
+        const SEG_ORDER: [Segment; 8] = [
+            Segment::Cs,
+            Segment::Ss,
+            Segment::Ds,
+            Segment::Es,
+            Segment::Fs,
+            Segment::Gs,
+            Segment::Tr,
+            Segment::Ldtr,
+        ];
+
+        self.write_reg(Reg::Cr4, state.cr4)?;
+        self.write_reg(Reg::Cr0, state.cr0)?;
+        self.write_reg(Reg::Cr2, state.cr2)?;
+        self.write_reg(Reg::Cr3, state.cr3)?;
+        self.write_reg(Reg::Cr8, state.cr8)?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_VMENTRY_CONTROLS,
+            u64::from(state.vmentry_controls),
+        )?;
+        self.write_efer(state.efer)?;
+        if (state.cr4 & (1 << 18)) != 0 {
+            let _ = self.write_reg(Reg::Xcr0, state.xcr0);
+        }
+        self.write_reg(Reg::IdtBase, state.idt_base)?;
+        self.write_reg(Reg::IdtLimit, u64::from(state.idt_limit))?;
+        self.write_reg(Reg::GdtBase, state.gdt_base)?;
+        self.write_reg(Reg::GdtLimit, u64::from(state.gdt_limit))?;
+
+        for (seg, &val) in SEG_ORDER.iter().zip(state.segments.iter()) {
+            self.set_segment(*seg, val)?;
+        }
+        for (reg, &val) in GPR_ORDER.iter().zip(state.gprs.iter()) {
+            self.write_reg(*reg, val)?;
+        }
+        for &(msr, val) in &state.msrs {
+            let _ = ffi::vcpu_write_msr(self.id, msr, val);
+        }
+        if !state.fpstate.is_empty() {
+            ffi::vcpu_write_fpstate(self.id, &state.fpstate)?;
+        }
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_GUEST_INTERRUPTIBILITY,
+            u64::from(state.interruptibility),
+        )?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_GUEST_ACTIVITY_STATE,
+            u64::from(state.activity_state),
+        )?;
+        ffi::vmx_write_vmcs(
+            self.id,
+            ffi::VMCS_CTRL_VMENTRY_IRQ_INFO,
+            u64::from(state.vmentry_irq_info),
+        )?;
+        let offset = state.guest_tsc.wrapping_sub(ffi::tsc_clock()) as i64;
+        ffi::vcpu_set_tsc_relative(self.id, offset)?;
+        Ok(())
+    }
+}
+
+impl HvfVcpu {
+    fn read_segment(&self, seg: Segment) -> Result<SegmentReg> {
+        let (sel_reg, base_field, limit_field, ar_field) = seg_fields(seg);
+        let selector = ffi::vcpu_read_register(self.id, sel_reg)? as u16;
+        let base = ffi::vmx_read_vmcs(self.id, base_field)?;
+        let limit = ffi::vmx_read_vmcs(self.id, limit_field)? as u32;
+        let access_rights = ffi::vmx_read_vmcs(self.id, ar_field)? as u32;
+        Ok(SegmentReg {
+            selector,
+            base,
+            limit,
+            access_rights,
+        })
+    }
+}
+
+const fn seg_fields(seg: Segment) -> (u32, u32, u32, u32) {
+    match seg {
+        Segment::Cs => (
+            ffi::HV_X86_CS,
+            ffi::VMCS_GUEST_CS_BASE,
+            ffi::VMCS_GUEST_CS_LIMIT,
+            ffi::VMCS_GUEST_CS_AR,
+        ),
+        Segment::Ss => (
+            ffi::HV_X86_SS,
+            ffi::VMCS_GUEST_SS_BASE,
+            ffi::VMCS_GUEST_SS_LIMIT,
+            ffi::VMCS_GUEST_SS_AR,
+        ),
+        Segment::Ds => (
+            ffi::HV_X86_DS,
+            ffi::VMCS_GUEST_DS_BASE,
+            ffi::VMCS_GUEST_DS_LIMIT,
+            ffi::VMCS_GUEST_DS_AR,
+        ),
+        Segment::Es => (
+            ffi::HV_X86_ES,
+            ffi::VMCS_GUEST_ES_BASE,
+            ffi::VMCS_GUEST_ES_LIMIT,
+            ffi::VMCS_GUEST_ES_AR,
+        ),
+        Segment::Fs => (
+            ffi::HV_X86_FS,
+            ffi::VMCS_GUEST_FS_BASE,
+            ffi::VMCS_GUEST_FS_LIMIT,
+            ffi::VMCS_GUEST_FS_AR,
+        ),
+        Segment::Gs => (
+            ffi::HV_X86_GS,
+            ffi::VMCS_GUEST_GS_BASE,
+            ffi::VMCS_GUEST_GS_LIMIT,
+            ffi::VMCS_GUEST_GS_AR,
+        ),
+        Segment::Tr => (
+            ffi::HV_X86_TR,
+            ffi::VMCS_GUEST_TR_BASE,
+            ffi::VMCS_GUEST_TR_LIMIT,
+            ffi::VMCS_GUEST_TR_AR,
+        ),
+        Segment::Ldtr => (
+            ffi::HV_X86_LDTR,
+            ffi::VMCS_GUEST_LDTR_BASE,
+            ffi::VMCS_GUEST_LDTR_LIMIT,
+            ffi::VMCS_GUEST_LDTR_AR,
+        ),
+    }
 }
 
 struct HvfVcpuHandle {
@@ -666,6 +894,8 @@ const fn map_reg(reg: Reg) -> u32 {
         Reg::Cr2 => ffi::HV_X86_CR2,
         Reg::Cr3 => ffi::HV_X86_CR3,
         Reg::Cr4 => ffi::HV_X86_CR4,
+        Reg::Cr8 => ffi::HV_X86_TPR,
+        Reg::Xcr0 => ffi::HV_X86_XCR0,
         Reg::IdtBase => ffi::HV_X86_IDT_BASE,
         Reg::IdtLimit => ffi::HV_X86_IDT_LIMIT,
         Reg::GdtBase => ffi::HV_X86_GDT_BASE,

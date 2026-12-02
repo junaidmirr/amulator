@@ -6,6 +6,7 @@ pub mod lapic;
 pub mod pci;
 pub mod pic;
 pub mod pit;
+pub mod snapshot;
 pub mod uart;
 
 pub use bus::{Bus, Device};

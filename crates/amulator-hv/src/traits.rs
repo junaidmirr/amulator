@@ -25,6 +25,8 @@ pub enum Reg {
     Cr2,
     Cr3,
     Cr4,
+    Cr8,
+    Xcr0,
     IdtBase,
     IdtLimit,
     GdtBase,
@@ -40,6 +42,33 @@ pub enum Segment {
     Es,
     Fs,
     Gs,
+    Tr,
+    Ldtr,
+}
+
+/// Complete architectural and hypervisor-level state for a single vCPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcpuSnapshot {
+    pub gprs: [u64; 18],
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    pub xcr0: u64,
+    pub efer: u64,
+    pub vmentry_controls: u32,
+    pub idt_base: u64,
+    pub idt_limit: u32,
+    pub gdt_base: u64,
+    pub gdt_limit: u32,
+    pub segments: [SegmentReg; 8],
+    pub msrs: Vec<(u32, u64)>,
+    pub fpstate: Vec<u8>,
+    pub interruptibility: u32,
+    pub activity_state: u32,
+    pub vmentry_irq_info: u32,
+    pub guest_tsc: u64,
 }
 
 /// Full segment register state (selector, base, limit, and access rights).
@@ -195,6 +224,12 @@ pub trait Vcpu {
 
     /// Returns a thread-safe handle to kick this vCPU out of guest execution.
     fn interrupt_handle(&self) -> std::sync::Arc<dyn VcpuInterruptHandle>;
+
+    /// Captures full vCPU state for snapshotting.
+    fn save_state(&self) -> Result<VcpuSnapshot>;
+
+    /// Restores full vCPU state from a snapshot.
+    fn restore_state(&mut self, state: &VcpuSnapshot) -> Result<()>;
 
     /// Advances `RIP` past the current instruction.
     fn advance_rip(&mut self, insn_len: u64) -> Result<()> {

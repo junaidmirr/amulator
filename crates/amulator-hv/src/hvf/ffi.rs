@@ -52,6 +52,8 @@ pub const HV_X86_CR0: u32 = 36;
 pub const HV_X86_CR2: u32 = 38;
 pub const HV_X86_CR3: u32 = 39;
 pub const HV_X86_CR4: u32 = 40;
+pub const HV_X86_TPR: u32 = 49;
+pub const HV_X86_XCR0: u32 = 50;
 
 // hv_vmx_capability_t values from <Hypervisor/hv_vmx.h>
 pub const HV_VMX_CAP_PINBASED: u32 = 0;
@@ -62,6 +64,7 @@ pub const HV_VMX_CAP_EXIT: u32 = 4;
 
 // VMCS field IDs from <Hypervisor/hv_arch_vmx.h>
 pub const VMCS_GUEST_PHYSICAL_ADDRESS: u32 = 0x0000_2400;
+pub const VMCS_CTRL_TSC_OFFSET: u32 = 0x0000_2010;
 pub const VMCS_GUEST_IA32_EFER: u32 = 0x0000_2806;
 pub const VMCS_GUEST_CR0: u32 = 0x0000_6800;
 pub const VMCS_GUEST_CR3: u32 = 0x0000_6802;
@@ -77,6 +80,7 @@ pub const VMCS_RO_EXIT_REASON: u32 = 0x0000_4402;
 pub const VMCS_RO_VMEXIT_INSTR_LEN: u32 = 0x0000_440c;
 pub const VMCS_RO_EXIT_QUALIFIC: u32 = 0x0000_6400;
 pub const VMCS_GUEST_INTERRUPTIBILITY: u32 = 0x0000_4824;
+pub const VMCS_GUEST_ACTIVITY_STATE: u32 = 0x0000_4826;
 
 pub const VMCS_GUEST_ES_LIMIT: u32 = 0x0000_4800;
 pub const VMCS_GUEST_CS_LIMIT: u32 = 0x0000_4802;
@@ -146,6 +150,12 @@ extern "C" {
     fn hv_vmx_vcpu_read_vmcs(vcpu: HvVcpuId, field: u32, value: *mut u64) -> HvReturn;
     fn hv_vmx_vcpu_write_vmcs(vcpu: HvVcpuId, field: u32, value: u64) -> HvReturn;
     fn hv_vmx_read_capability(field: u32, value: *mut u64) -> HvReturn;
+    fn hv_vcpu_read_fpstate(vcpu: HvVcpuId, buffer: *mut c_void, size: usize) -> HvReturn;
+    fn hv_vcpu_write_fpstate(vcpu: HvVcpuId, buffer: *const c_void, size: usize) -> HvReturn;
+    fn hv_vcpu_read_msr(vcpu: HvVcpuId, msr: u32, value: *mut u64) -> HvReturn;
+    fn hv_vcpu_write_msr(vcpu: HvVcpuId, msr: u32, value: u64) -> HvReturn;
+    fn hv_tsc_clock() -> u64;
+    fn hv_vcpu_set_tsc_relative(vcpu: HvVcpuId, offset: i64) -> HvReturn;
 }
 
 pub fn vm_create(flags: HvVmOptions) -> Result<()> {
@@ -246,4 +256,41 @@ pub fn vmx_read_capability(field: u32) -> Result<u64> {
     let rc = unsafe { hv_vmx_read_capability(field, &mut val) };
     HvError::check_hvf(rc)?;
     Ok(val)
+}
+
+pub fn vcpu_read_fpstate(vcpu: HvVcpuId, buf: &mut [u8]) -> Result<()> {
+    // SAFETY: `buf` is a valid writable byte slice of `buf.len()` bytes.
+    let rc = unsafe { hv_vcpu_read_fpstate(vcpu, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+    HvError::check_hvf(rc)
+}
+
+pub fn vcpu_write_fpstate(vcpu: HvVcpuId, buf: &[u8]) -> Result<()> {
+    // SAFETY: `buf` is a valid readable byte slice of `buf.len()` bytes.
+    let rc = unsafe { hv_vcpu_write_fpstate(vcpu, buf.as_ptr().cast::<c_void>(), buf.len()) };
+    HvError::check_hvf(rc)
+}
+
+pub fn vcpu_read_msr(vcpu: HvVcpuId, msr: u32) -> Result<u64> {
+    let mut val: u64 = 0;
+    // SAFETY: `val` is a valid stack pointer and `vcpu` is a valid vCPU handle.
+    let rc = unsafe { hv_vcpu_read_msr(vcpu, msr, &mut val) };
+    HvError::check_hvf(rc)?;
+    Ok(val)
+}
+
+pub fn vcpu_write_msr(vcpu: HvVcpuId, msr: u32, val: u64) -> Result<()> {
+    // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
+    let rc = unsafe { hv_vcpu_write_msr(vcpu, msr, val) };
+    HvError::check_hvf(rc)
+}
+
+pub fn tsc_clock() -> u64 {
+    // SAFETY: `hv_tsc_clock` takes no arguments and reads the host TSC clock.
+    unsafe { hv_tsc_clock() }
+}
+
+pub fn vcpu_set_tsc_relative(vcpu: HvVcpuId, offset: i64) -> Result<()> {
+    // SAFETY: `vcpu` is a valid vCPU handle owned by the calling thread.
+    let rc = unsafe { hv_vcpu_set_tsc_relative(vcpu, offset) };
+    HvError::check_hvf(rc)
 }
