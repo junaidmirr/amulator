@@ -263,11 +263,13 @@ fn process_chain(
     let mut bytes_written_to_guest: u32 = 0;
     let status = match req_type {
         VIRTIO_BLK_T_IN => {
-            if let Some((offset, total_len)) =
-                validated_span(sector, disk_bytes, data_descs, true)
+            if let Some((offset, total_len)) = validated_span(sector, disk_bytes, data_descs, true)
             {
                 scratch.resize(total_len, 0);
-                if file.read_exact_at(&mut scratch[..total_len], offset).is_err() {
+                if file
+                    .read_exact_at(&mut scratch[..total_len], offset)
+                    .is_err()
+                {
                     VIRTIO_BLK_S_IOERR
                 } else {
                     let mut st = VIRTIO_BLK_S_OK;
@@ -314,7 +316,8 @@ fn process_chain(
                     }
                     pos += n;
                 }
-                if st == VIRTIO_BLK_S_OK && file.write_all_at(&scratch[..total_len], offset).is_err()
+                if st == VIRTIO_BLK_S_OK
+                    && file.write_all_at(&scratch[..total_len], offset).is_err()
                 {
                     st = VIRTIO_BLK_S_IOERR;
                 }

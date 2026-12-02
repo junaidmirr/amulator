@@ -306,10 +306,8 @@ mod angle_egl {
     ) {
         if key.is_null()
             || value.is_null()
-            || key_size <= 0
-            || key_size > 4096
-            || value_size < 0
-            || value_size > 8 * 1024 * 1024
+            || !(1..=4096).contains(&key_size)
+            || !(0..=8 * 1024 * 1024).contains(&value_size)
         {
             return;
         }
@@ -370,7 +368,10 @@ mod angle_egl {
         }
         // SAFETY: `eglQueryString` returns a NUL-terminated static C string.
         let exts = unsafe { std::ffi::CStr::from_ptr(ext_ptr) }.to_string_lossy();
-        if !exts.split_whitespace().any(|e| e == "EGL_ANDROID_blob_cache") {
+        if !exts
+            .split_whitespace()
+            .any(|e| e == "EGL_ANDROID_blob_cache")
+        {
             return;
         }
         // SAFETY: static NUL-terminated proc name.
