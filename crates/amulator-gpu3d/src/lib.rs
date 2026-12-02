@@ -223,6 +223,8 @@ mod angle_egl {
     const GL_NEAREST: c_uint = 0x2600;
     const VIRGL_RENDERER_USE_GLES: c_int = 1 << 4;
 
+    const EGL_EXTENSIONS: c_int = 0x3055;
+
     type EGLDisplay = *mut c_void;
     type EGLConfig = *mut c_void;
     type EGLContext = *mut c_void;
@@ -267,6 +269,118 @@ mod angle_egl {
             attrib_list: *const c_int,
         ) -> EGLSurface;
         fn eglDestroySurface(dpy: EGLDisplay, surface: EGLSurface) -> c_uint;
+        fn eglQueryString(dpy: EGLDisplay, name: c_int) -> *const std::ffi::c_char;
+        fn eglGetProcAddress(procname: *const std::ffi::c_char) -> *mut c_void;
+    }
+
+    type SetBlobFn = extern "C" fn(*const c_void, isize, *const c_void, isize);
+    type GetBlobFn = extern "C" fn(*const c_void, isize, *mut c_void, isize) -> isize;
+    type SetBlobCacheFuncsFn = extern "C" fn(EGLDisplay, SetBlobFn, GetBlobFn);
+
+    fn blob_cache_dir() -> &'static std::path::PathBuf {
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let base = std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join("Library/Caches/amulator/shaders"))
+                .unwrap_or_else(|| std::env::temp_dir().join("amulator-shaders"));
+            let _ = std::fs::create_dir_all(&base);
+            base
+        })
+    }
+
+    fn blob_cache_path(key: &[u8]) -> std::path::PathBuf {
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x9e3779b97f4a7c15;
+        for &b in key {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            h2 = (h2 ^ u64::from(b)).wrapping_mul(0xbf58476d1ce4e5b9);
+        }
+        blob_cache_dir().join(format!("{h1:016x}{h2:016x}.bin"))
+    }
+
+    extern "C" fn blob_set(
+        key: *const c_void,
+        key_size: isize,
+        value: *const c_void,
+        value_size: isize,
+    ) {
+        if key.is_null()
+            || value.is_null()
+            || key_size <= 0
+            || key_size > 4096
+            || value_size < 0
+            || value_size > 8 * 1024 * 1024
+        {
+            return;
+        }
+        // SAFETY: pointers are non-null and lengths were bounds-checked above.
+        let (k, v) = unsafe {
+            (
+                std::slice::from_raw_parts(key.cast::<u8>(), key_size as usize),
+                std::slice::from_raw_parts(value.cast::<u8>(), value_size as usize),
+            )
+        };
+        let path = blob_cache_path(k);
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut out = Vec::with_capacity(4 + k.len() + v.len());
+        out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(v);
+        if std::fs::write(&tmp, &out).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    extern "C" fn blob_get(
+        key: *const c_void,
+        key_size: isize,
+        value: *mut c_void,
+        value_size: isize,
+    ) -> isize {
+        if key.is_null() || key_size <= 0 || key_size > 4096 {
+            return 0;
+        }
+        // SAFETY: `key` is non-null and `key_size` is in `1..=4096`.
+        let k = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_size as usize) };
+        let Ok(data) = std::fs::read(blob_cache_path(k)) else {
+            return 0;
+        };
+        if data.len() < 4 {
+            return 0;
+        }
+        let stored_klen = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+        if data.len() < 4 + stored_klen || &data[4..4 + stored_klen] != k {
+            return 0;
+        }
+        let val = &data[4 + stored_klen..];
+        if !value.is_null() && value_size >= val.len() as isize {
+            // SAFETY: `value` is non-null and caller provided `value_size >= val.len()` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(val.as_ptr(), value.cast::<u8>(), val.len());
+            }
+        }
+        val.len() as isize
+    }
+
+    fn install_blob_cache(dpy: EGLDisplay) {
+        // SAFETY: `dpy` is an initialized `EGLDisplay`.
+        let ext_ptr = unsafe { eglQueryString(dpy, EGL_EXTENSIONS) };
+        if ext_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `eglQueryString` returns a NUL-terminated static C string.
+        let exts = unsafe { std::ffi::CStr::from_ptr(ext_ptr) }.to_string_lossy();
+        if !exts.split_whitespace().any(|e| e == "EGL_ANDROID_blob_cache") {
+            return;
+        }
+        // SAFETY: static NUL-terminated proc name.
+        let sym = unsafe { eglGetProcAddress(c"eglSetBlobCacheFuncsANDROID".as_ptr()) };
+        if sym.is_null() {
+            return;
+        }
+        // SAFETY: `EGL_ANDROID_blob_cache` is advertised and `sym` matches its C signature.
+        let set_funcs: SetBlobCacheFuncsFn = unsafe { std::mem::transmute(sym) };
+        set_funcs(dpy, blob_set, blob_get);
     }
 
     #[link(name = "GLESv2")]
@@ -371,6 +485,7 @@ mod angle_egl {
             if unsafe { eglInitialize(dpy, &raw mut major, &raw mut minor) } == 0 {
                 return Err(super::Gpu3dError::Init(-101));
             }
+            install_blob_cache(dpy);
             // SAFETY: `EGL_OPENGL_ES_API` is a standard EGL API enum.
             if unsafe { eglBindAPI(EGL_OPENGL_ES_API) } == 0 {
                 unsafe { eglTerminate(dpy) };
