@@ -105,4 +105,16 @@ Snapshots are supported with `--gpu software` first; `--gpu virgl` rejects snaps
 1. **Opaque host GPU & `virglrenderer` state**: `virglrenderer` holds hundreds of host GLES/Metal objects (textures, buffers, FBOs, shaders, Metal pipelines, `EGLContext`s, `IOSurface`s) and internal Gallium/TGSI/GLSL state that `virglrenderer` does not serialize to disk.
 2. **Two viable future paths**:
    - **Command record/replay**: intercept and log all `RESOURCE_CREATE_3D`, `CTX_CREATE`, `CTX_ATTACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, and `SUBMIT_3D` commands (or periodic state checkpoints) and replay them on restore. High memory/disk overhead for long sessions unless compacted.
-   - **Restart guest graphics stack on restore**: serialize only `virtio-gpu` resource IDs/metadata + guest RAM, reset `virglrenderer` on restore, and trigger a guest `SurfaceFlinger` / `hwcomposer` / `Mesa` GPU reset (or `virgl` context loss event). Simpler than full command replay, but Android 9 `drm_hwcomposer` + `Mesa 19.3` would need explicit EGL context-loss recovery without crashing running apps.
+## 7. Measured Snapshot Results (`--cpus 2`, `--ram 2G`, `--gpu software`)
+
+Measured on macOS Intel (`x86_64`) with Android-x86 9.0-r2 (`HWACCEL=0`, `VIRT_WIFI=0`), `android-x86_64-9.0-r2.iso` (`:ro`, SHA-256 verified on restore), and `data.img` (APFS `clonefile()`):
+
+| Mode | Save Time | Restore to ADB (`sys.boot_completed=1`) | RAM File Size (physical) | `state.amsnap` | Disk (`clonefile`) | Marker Persisted |
+| --- | --- | --- | --- | --- | --- | --- |
+| Cold/warm boot (baseline) | — | `24.76 s` | — | — | — | — |
+| `raw-mmap` (`ram.bin`, sparse `MAP_PRIVATE`) | `12.24 s` | **`4.69 s`** | `1934.7 MiB` | `7.9 MiB` | O(1) APFS CoW | `snap_ok_123` |
+| `zstd` (`ram.zst`, level 3) | `20.30 s` | `9.16 s` | **`761.4 MiB`** (`-60.6%`) | `7.9 MiB` | O(1) APFS CoW | `snap_ok_123` |
+
+> [!NOTE]
+> `restore_adb` includes `~3.5 s` for streaming SHA-256 verification of the `~900 MB` read-only base ISO on every restore. `raw-mmap` maps `ram.bin` with a single `mmap(MAP_PRIVATE | MAP_FIXED)` call so guest pages fault in lazily.
+

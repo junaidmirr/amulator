@@ -231,6 +231,9 @@ pub trait Vcpu {
     /// Restores full vCPU state from a snapshot.
     fn restore_state(&mut self, state: &VcpuSnapshot) -> Result<()>;
 
+    /// Reads the current guest Time Stamp Counter (`IA32_TSC`).
+    fn read_guest_tsc(&self) -> Result<u64>;
+
     /// Advances `RIP` past the current instruction.
     fn advance_rip(&mut self, insn_len: u64) -> Result<()> {
         let rip = self.read_reg(Reg::Rip)?;

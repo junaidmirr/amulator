@@ -1002,6 +1002,327 @@ fn android_x86_boots_with_virgl_renderer() {
     );
 }
 
+#[test]
+fn hvf_snapshot_alpine_roundtrip() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-virt");
+    if !kernel_path.exists() || !initrd_path.exists() {
+        eprintln!("SKIP: Alpine test kernel not found");
+        return;
+    }
+
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let sock = std::env::temp_dir().join(format!("amulator_alp_snap_{}.sock", std::process::id()));
+    let snap_dir = std::env::temp_dir().join(format!("amulator_alp_snapdir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&snap_dir);
+
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let out_c = out.clone();
+    let (_tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let sock_c = sock.clone();
+    let k_c = kernel.clone();
+    let rd_c = initrd.clone();
+    let h = std::thread::spawn(move || {
+        let hv = HvfHypervisor::new();
+        let cfg = BootConfig {
+            ram_size: 256 * 1024 * 1024,
+            cpus: 2,
+            control_socket: Some(sock_c),
+            ..Default::default()
+        };
+        boot_linux_with_config(
+            &hv,
+            &k_c,
+            Some(&rd_c),
+            "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr",
+            &cfg,
+            Box::new(SharedBuf(out_c)),
+            Some(&rx),
+        )
+    });
+
+    let t0 = std::time::Instant::now();
+    let mut ready = false;
+    while t0.elapsed() < std::time::Duration::from_secs(20) {
+        if String::from_utf8_lossy(&out.lock().unwrap()).contains("Alpine Init") {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "Alpine did not boot");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let mut s = UnixStream::connect(&sock).unwrap();
+        writeln!(s, "save {}", snap_dir.display()).unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        assert!(line.starts_with("OK saved"), "save failed: {line}");
+        writeln!(s, "quit").unwrap();
+    }
+    let _ = h.join();
+
+    // Now restore and verify shell responds on serial!
+    let out2 = Arc::new(Mutex::new(Vec::new()));
+    let out2_c = out2.clone();
+    let (tx2, rx2) = std::sync::mpsc::channel::<Vec<u8>>();
+    let sock2 = std::env::temp_dir().join(format!("amulator_alp_snap2_{}.sock", std::process::id()));
+    let sock2_c = sock2.clone();
+    let snap_c = snap_dir.clone();
+    let h2 = std::thread::spawn(move || {
+        let hv = HvfHypervisor::new();
+        let cfg = BootConfig {
+            ram_size: 256 * 1024 * 1024,
+            cpus: 2,
+            control_socket: Some(sock2_c),
+            restore_from: Some(snap_c),
+            ..Default::default()
+        };
+        boot_linux_with_config(
+            &hv,
+            &[],
+            None,
+            "",
+            &cfg,
+            Box::new(SharedBuf(out2_c)),
+            Some(&rx2),
+        )
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let _ = tx2.send(b"\necho ALP_SNAP_OK\n".to_vec());
+    let t1 = std::time::Instant::now();
+    let mut saw_echo = false;
+    while t1.elapsed() < std::time::Duration::from_secs(10) {
+        if String::from_utf8_lossy(&out2.lock().unwrap()).contains("ALP_SNAP_OK") {
+            saw_echo = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = tx2.send(b"poweroff -f\n".to_vec());
+    if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&sock2) {
+        use std::io::Write;
+        let _ = writeln!(s, "quit");
+    }
+    let h2_res = h2.join();
+    eprintln!("h2 result: {h2_res:?}");
+    let text2 = String::from_utf8_lossy(&out2.lock().unwrap()).into_owned();
+    let _ = std::fs::remove_dir_all(&snap_dir);
+    assert!(saw_echo, "Restored Alpine did not respond on serial! output:\n{text2}");
+}
+
+#[test]
+fn hvf_snapshot_20_cycles_and_fuzz_reject() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hv = HvfHypervisor::new();
+    if !hv.is_supported() {
+        eprintln!("SKIP: Hypervisor.framework not supported");
+        return;
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alpine_dir = manifest.join("../../target/alpine");
+    let kernel_path = alpine_dir.join("vmlinuz-virt");
+    let initrd_path = alpine_dir.join("initramfs-virt");
+    if !kernel_path.exists() || !initrd_path.exists() {
+        eprintln!("SKIP: Alpine test kernel not found");
+        return;
+    }
+    let kernel = std::fs::read(&kernel_path).unwrap();
+    let initrd = std::fs::read(&initrd_path).unwrap();
+    let pid = std::process::id();
+    let snap_a = std::env::temp_dir().join(format!("amulator_20c_a_{pid}"));
+    let snap_b = std::env::temp_dir().join(format!("amulator_20c_b_{pid}"));
+    let sock = std::env::temp_dir().join(format!("amulator_20c_{pid}.sock"));
+    let _ = std::fs::remove_dir_all(&snap_a);
+    let _ = std::fs::remove_dir_all(&snap_b);
+
+    // Initial boot to Alpine Init, then save snap_a.
+    {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let out_c = out.clone();
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let sock_c = sock.clone();
+        let h = std::thread::spawn(move || {
+            let hv = HvfHypervisor::new();
+            let cfg = BootConfig {
+                ram_size: 256 * 1024 * 1024,
+                cpus: 2,
+                control_socket: Some(sock_c),
+                ..Default::default()
+            };
+            boot_linux_with_config(
+                &hv,
+                &kernel,
+                Some(&initrd),
+                "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr",
+                &cfg,
+                Box::new(SharedBuf(out_c)),
+                Some(&rx),
+            )
+        });
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(20) {
+            if String::from_utf8_lossy(&out.lock().unwrap()).contains("Alpine Init") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixStream;
+            let mut s = UnixStream::connect(&sock).unwrap();
+            writeln!(s, "save {}", snap_a.display()).unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            assert!(line.starts_with("OK saved"), "initial save failed: {line}");
+            writeln!(s, "quit").unwrap();
+        }
+        let _ = h.join();
+    }
+
+    // 20 consecutive restore -> verify serial -> save -> quit cycles.
+    let mut cur_snap = snap_a.clone();
+    let mut next_snap = snap_b.clone();
+    for cycle in 0..20 {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let out_c = out.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let sock_c = sock.clone();
+        let restore_c = cur_snap.clone();
+        let h = std::thread::spawn(move || {
+            let hv = HvfHypervisor::new();
+            let cfg = BootConfig {
+                ram_size: 256 * 1024 * 1024,
+                cpus: 2,
+                control_socket: Some(sock_c),
+                restore_from: Some(restore_c),
+                ..Default::default()
+            };
+            boot_linux_with_config(&hv, &[], None, "", &cfg, Box::new(SharedBuf(out_c)), Some(&rx))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let tag = format!("CYCLE_{cycle}_OK");
+        let _ = tx.send(format!("\necho {tag}\n").into_bytes());
+        let t0 = std::time::Instant::now();
+        let mut ok = false;
+        while t0.elapsed() < std::time::Duration::from_secs(10) {
+            if String::from_utf8_lossy(&out.lock().unwrap()).contains(&tag) {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(ok, "cycle {cycle} did not respond on serial");
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixStream;
+            let mut s = UnixStream::connect(&sock).unwrap();
+            writeln!(s, "save {}", next_snap.display()).unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            assert!(line.starts_with("OK saved"), "cycle {cycle} save failed: {line}");
+            writeln!(s, "quit").unwrap();
+        }
+        assert!(h.join().is_ok(), "cycle {cycle} VM panicked");
+        std::mem::swap(&mut cur_snap, &mut next_snap);
+    }
+
+    // Fuzz-style rejection tests: truncated, wrong version, corrupt payload, missing ram.bin.
+    let orig_state = std::fs::read(cur_snap.join("state.amsnap")).unwrap();
+    let bad_dir = std::env::temp_dir().join(format!("amulator_bad_snap_{pid}"));
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    std::fs::create_dir_all(&bad_dir).unwrap();
+
+    // 1) Truncated state.amsnap
+    std::fs::write(bad_dir.join("state.amsnap"), &orig_state[..orig_state.len() / 2]).unwrap();
+    let res = boot_linux_with_config(
+        &hv,
+        &[],
+        None,
+        "",
+        &BootConfig {
+            restore_from: Some(bad_dir.clone()),
+            ..Default::default()
+        },
+        Box::new(std::io::sink()),
+        None,
+    );
+    assert!(res.is_err(), "truncated snapshot must be rejected");
+
+    // 2) Wrong version
+    let mut bad_ver = orig_state.clone();
+    bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+    std::fs::write(bad_dir.join("state.amsnap"), &bad_ver).unwrap();
+    let res = boot_linux_with_config(
+        &hv,
+        &[],
+        None,
+        "",
+        &BootConfig {
+            restore_from: Some(bad_dir.clone()),
+            ..Default::default()
+        },
+        Box::new(std::io::sink()),
+        None,
+    );
+    assert!(res.is_err(), "wrong-version snapshot must be rejected");
+
+    // 3) Corrupt byte in payload
+    let mut bad_crc = orig_state.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xaa;
+    std::fs::write(bad_dir.join("state.amsnap"), &bad_crc).unwrap();
+    let res = boot_linux_with_config(
+        &hv,
+        &[],
+        None,
+        "",
+        &BootConfig {
+            restore_from: Some(bad_dir.clone()),
+            ..Default::default()
+        },
+        Box::new(std::io::sink()),
+        None,
+    );
+    assert!(res.is_err(), "corrupt snapshot must be rejected");
+
+    // 4) Valid state.amsnap with truncated ram.bin
+    std::fs::write(bad_dir.join("state.amsnap"), &orig_state).unwrap();
+    std::fs::write(bad_dir.join("ram.bin"), b"short").unwrap();
+    let res = boot_linux_with_config(
+        &hv,
+        &[],
+        None,
+        "",
+        &BootConfig {
+            restore_from: Some(bad_dir.clone()),
+            ..Default::default()
+        },
+        Box::new(std::io::sink()),
+        None,
+    );
+    assert!(res.is_err(), "truncated ram.bin must be rejected");
+
+    let _ = std::fs::remove_dir_all(&snap_a);
+    let _ = std::fs::remove_dir_all(&snap_b);
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    let _ = std::fs::remove_file(&sock);
+}
+
 fn process_cpu_secs() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `usage` is a valid out-pointer for `getrusage(RUSAGE_SELF, ...)`.

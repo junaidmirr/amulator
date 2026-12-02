@@ -313,6 +313,14 @@ impl Vcpu for HvfVcpu {
             return Err(e);
         }
         let reason = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_EXIT_REASON)? & 0xffff;
+        let idt_vec = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_IDT_VECTOR_INFO)?;
+        if (idt_vec & (1 << 31)) != 0 {
+            ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_IRQ_INFO, idt_vec)?;
+            if (idt_vec & (1 << 11)) != 0 {
+                let ec = ffi::vmx_read_vmcs(self.id, ffi::VMCS_RO_IDT_VECTOR_ERROR)?;
+                ffi::vmx_write_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_EXC_ERROR, ec)?;
+            }
+        }
         self.sync_mode_after_exit()?;
         if reason == ffi::VMX_REASON_IRQ {
             return Ok(VmExit::IrqWindow);
@@ -569,6 +577,10 @@ impl Vcpu for HvfVcpu {
     }
 
     fn is_interrupt_window_open(&self) -> Result<bool> {
+        let pending = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_IRQ_INFO)?;
+        if (pending & (1 << 31)) != 0 {
+            return Ok(false);
+        }
         let rflags = self.read_reg(Reg::Rflags)?;
         if (rflags & (1 << 9)) == 0 {
             return Ok(false);
@@ -667,8 +679,8 @@ impl Vcpu for HvfVcpu {
         let interruptibility = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_INTERRUPTIBILITY)? as u32;
         let activity_state = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_ACTIVITY_STATE)? as u32;
         let vmentry_irq_info = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_IRQ_INFO)? as u32;
-        let tsc_offset = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_TSC_OFFSET)?;
-        let guest_tsc = ffi::tsc_clock().wrapping_add(tsc_offset);
+        let guest_tsc = ffi::vcpu_read_msr(self.id, 0x0000_0010)
+            .unwrap_or_else(|_| ffi::tsc_clock());
 
         Ok(crate::traits::VcpuSnapshot {
             gprs,
@@ -775,6 +787,10 @@ impl Vcpu for HvfVcpu {
         let offset = state.guest_tsc.wrapping_sub(ffi::tsc_clock()) as i64;
         ffi::vcpu_set_tsc_relative(self.id, offset)?;
         Ok(())
+    }
+
+    fn read_guest_tsc(&self) -> Result<u64> {
+        ffi::vcpu_read_msr(self.id, 0x0000_0010)
     }
 }
 

@@ -679,6 +679,9 @@ mod tests {
         fn restore_state(&mut self, _: &amulator_hv::VcpuSnapshot) -> amulator_hv::Result<()> {
             unimplemented!()
         }
+        fn read_guest_tsc(&self) -> amulator_hv::Result<u64> {
+            Ok(0)
+        }
     }
 
     struct MockMmio(u32);

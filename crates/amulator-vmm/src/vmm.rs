@@ -419,8 +419,7 @@ fn run_vcpu_loop<V: Vcpu>(
             }
             VmExit::Wrmsr { msr, val, insn_len } => {
                 if msr == IA32_TSC_DEADLINE_MSR {
-                    // SAFETY: RDTSC is unprivileged and `VMCS_CTRL_TSC_OFFSET` is 0.
-                    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                    let now_tsc = vcpu.read_guest_tsc()?;
                     devs.lapic
                         .lock()
                         .unwrap()

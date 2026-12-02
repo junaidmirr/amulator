@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
@@ -133,7 +133,7 @@ pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapRes
     let index_crc = crc32(&index_bytes);
     let raw_header_and_index = RAM_HEADER_LEN + index_bytes.len();
     let data_offset = raw_header_and_index.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-    let pad_len = data_offset - raw_header_and_index;
+    let _pad_len = data_offset - raw_header_and_index;
 
     let mut header = [0u8; RAM_HEADER_LEN];
     header[0..8].copy_from_slice(RAM_MAGIC);
@@ -145,23 +145,23 @@ pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapRes
     header[36..40].copy_from_slice(&(data_offset as u32).to_le_bytes());
 
     if !use_zstd {
+        use std::os::unix::fs::FileExt;
         let path = dir.join("ram.bin");
-        let mut f = File::create(&path)
+        let f = File::create(&path)
             .map_err(|e| SnapshotError::InvalidData(format!("create ram.bin: {e}")))?;
-        f.write_all(&header)
-            .and_then(|()| f.write_all(&index_bytes))
-            .and_then(|()| {
-                if pad_len > 0 {
-                    f.write_all(&vec![0u8; pad_len])
-                } else {
-                    Ok(())
-                }
-            })
-            .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin header: {e}")))?;
-        for &pfn in &pfns {
-            let off = (pfn as usize) * PAGE_SIZE;
-            f.write_all(&ram[off..off + PAGE_SIZE])
-                .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin page: {e}")))?;
+        f.set_len(ram_size as u64)
+            .map_err(|e| SnapshotError::InvalidData(format!("truncate ram.bin: {e}")))?;
+        let mut i = 0usize;
+        while i < pfns.len() {
+            let start_pfn = pfns[i] as usize;
+            let mut run = 1usize;
+            while i + run < pfns.len() && pfns[i + run] == (start_pfn + run) as u64 {
+                run += 1;
+            }
+            let off = start_pfn * PAGE_SIZE;
+            f.write_all_at(&ram[off..off + run * PAGE_SIZE], off as u64)
+                .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin run: {e}")))?;
+            i += run;
         }
         return Ok(());
     }
@@ -278,69 +278,33 @@ fn parse_and_validate_ram_header(buf: &[u8], expected_ram_size: usize) -> SnapRe
 pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapResult<()> {
     if !use_zstd {
         let path = dir.join("ram.bin");
-        let mut f = File::open(&path)
+        let f = File::open(&path)
             .map_err(|e| SnapshotError::InvalidData(format!("open ram.bin: {e}")))?;
         let file_len = f
             .metadata()
             .map_err(|e| SnapshotError::InvalidData(format!("stat ram.bin: {e}")))?
             .len();
-        let mut hdr = [0u8; RAM_HEADER_LEN];
-        f.read_exact(&mut hdr)
-            .map_err(|_| SnapshotError::InvalidBounds("truncated ram.bin header"))?;
-        if &hdr[0..8] != RAM_MAGIC {
-            return Err(SnapshotError::BadMagic);
+        if file_len != mem.size() as u64 {
+            return Err(SnapshotError::InvalidBounds("ram.bin size mismatch"));
         }
-        let nonzero = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
-        let data_offset = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as u64;
-        let max_total = (mem.size() / PAGE_SIZE) as u64;
-        if nonzero > max_total {
-            return Err(SnapshotError::InvalidBounds("nonzero_pages > total_pages"));
-        }
-        let needed_len = data_offset
-            .checked_add(nonzero * PAGE_SIZE as u64)
-            .ok_or(SnapshotError::InvalidBounds("ram.bin size overflow"))?;
-        if file_len < needed_len {
-            return Err(SnapshotError::InvalidBounds("truncated ram.bin payloads"));
-        }
-        let mut prefix = vec![0u8; data_offset as usize];
-        use std::io::Seek;
-        f.seek(std::io::SeekFrom::Start(0))
-            .and_then(|_| f.read_exact(&mut prefix))
-            .map_err(|_| SnapshotError::InvalidBounds("truncated ram.bin index"))?;
-        let parsed = parse_and_validate_ram_header(&prefix, mem.size())?;
-
-        // Coalesce contiguous PFNs into runs and mmap(MAP_PRIVATE | MAP_FIXED) directly from ram.bin.
-        let fd = f.as_raw_fd();
-        let host_base = mem.host_ptr() as *mut u8;
-        let mut i = 0usize;
-        while i < parsed.pfns.len() {
-            let start_pfn = parsed.pfns[i];
-            let file_page_start = i;
-            let mut run = 1usize;
-            while i + run < parsed.pfns.len() && parsed.pfns[i + run] == start_pfn + run as u64 {
-                run += 1;
-            }
-            let gpa_off = (start_pfn as usize) * PAGE_SIZE;
-            let file_off = parsed.data_offset + file_page_start * PAGE_SIZE;
-            // SAFETY: `host_base.add(gpa_off)` is page-aligned inside `GuestMemory` (`ram_size`),
-            // and `file_off..file_off + run * PAGE_SIZE` is validated within `file_len`.
-            let mapped = unsafe {
-                libc::mmap(
-                    host_base.add(gpa_off).cast::<c_void>(),
-                    run * PAGE_SIZE,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_FIXED,
-                    fd,
-                    file_off as libc::off_t,
-                )
-            };
-            if mapped == libc::MAP_FAILED {
-                return Err(SnapshotError::InvalidData(format!(
-                    "mmap(MAP_FIXED) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            i += run;
+        let host_base = mem.host_ptr() as *mut c_void;
+        // SAFETY: `host_base` is page-aligned for `mem.size()` bytes inside `GuestMemory`,
+        // and `file_len == mem.size()`. `MAP_PRIVATE | MAP_FIXED` maps the sparse file lazily.
+        let mapped = unsafe {
+            libc::mmap(
+                host_base,
+                mem.size(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(SnapshotError::InvalidData(format!(
+                "mmap(MAP_FIXED) failed: {}",
+                std::io::Error::last_os_error()
+            )));
         }
         return Ok(());
     }
@@ -660,10 +624,12 @@ mod tests {
         mem3.read_bytes(4096 * 10, &mut b10).unwrap();
         assert_eq!(&b10, b"page-ten-data");
 
-        // 3. Corrupt ram.bin rejected
-        let mut raw_bin = std::fs::read(dir.join("ram.bin")).unwrap();
-        raw_bin[40] ^= 0xff; // corrupt PFN index -> CRC mismatch
-        std::fs::write(dir.join("ram.bin"), &raw_bin).unwrap();
+        // 3. Truncated ram.bin rejected
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("ram.bin"))
+            .unwrap();
+        f.set_len(128 * 1024).unwrap();
         assert!(restore_sparse_ram(&mem2, &dir, false).is_err());
 
         // 4. Truncated ram.zst rejected
