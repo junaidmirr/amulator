@@ -76,6 +76,7 @@ extern "C" {
 
 struct UiShared {
     proxy: EventLoopProxy<UserEvent>,
+    parent_win: usize,
     muted: bool,
     mute_btn: usize,
     settings_win: usize,
@@ -219,6 +220,21 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
             }
             let _ = st.proxy.send_event(UserEvent::ApplySettings(new_settings));
         }
+        13 => {
+            let pwin = st.parent_win as *mut c_void;
+            if !pwin.is_null() {
+                // SAFETY: `pwin` is the main `NSWindow*` on the main thread; `toggleFullScreen:` is standard Cocoa.
+                unsafe {
+                    let call_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    call_ptr(
+                        pwin,
+                        sel_registerName(c"toggleFullScreen:".as_ptr()),
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -248,6 +264,7 @@ impl MacToolbar {
             ("○", "Home", 8),
             ("□", "Overview / Recents", 9),
             ("📋", "Paste Clipboard (Cmd+V)", 10),
+            ("⛶", "Toggle Full Screen (Tablet Mode)", 13),
             ("⚙", "Emulator Settings", 11),
         ];
         let tb_h =
@@ -307,6 +324,7 @@ impl MacToolbar {
 
             *ui_state().lock().unwrap() = Some(UiShared {
                 proxy,
+                parent_win: parent_win as usize,
                 muted: false,
                 mute_btn: mute_btn_ptr as usize,
                 settings_win: settings_win as usize,
@@ -434,6 +452,10 @@ fn ns_window_from_winit(win: &Window) -> Option<*mut c_void> {
         get_ptr(ns_view, sel_registerName(c"window".as_ptr()))
     };
     (!ns_win.is_null()).then_some(ns_win)
+}
+
+pub(crate) fn is_winit_window_fullscreen(win: &Window) -> bool {
+    ns_window_from_winit(win).is_some_and(is_nswindow_fullscreen)
 }
 
 fn is_nswindow_fullscreen(ns_win: *mut c_void) -> bool {

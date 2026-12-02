@@ -367,6 +367,8 @@ where
         super_held: false,
         left_pressed: false,
         pinch_active: false,
+        in_fullscreen: false,
+        auto_rotated_for_fs: false,
         cursor_x: 16383,
         cursor_y: 16383,
     };
@@ -396,6 +398,8 @@ struct App {
     super_held: bool,
     left_pressed: bool,
     pinch_active: bool,
+    in_fullscreen: bool,
+    auto_rotated_for_fs: bool,
     cursor_x: u16,
     cursor_y: u16,
 }
@@ -474,12 +478,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Quit => event_loop.exit(),
             UserEvent::Rotate(clockwise) => {
                 std::mem::swap(&mut self.guest_w, &mut self.guest_h);
-                if let Some(ref win) = self.window {
-                    let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
-                    let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
-                        logical.height,
-                        logical.width,
-                    ));
+                if !self.in_fullscreen {
+                    if let Some(ref win) = self.window {
+                        let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+                            logical.height,
+                            logical.width,
+                        ));
+                    }
                 }
                 (self.on_input)(DisplayInputEvent::Rotate { clockwise });
             }
@@ -527,6 +533,34 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(size) => {
                 self.win_w = size.width.max(1);
                 self.win_h = size.height.max(1);
+                let is_fs = self.window.as_ref().is_some_and(|w| {
+                    let fs_winit = w.fullscreen().is_some();
+                    #[cfg(target_os = "macos")]
+                    let fs_mac = macos_ui::is_winit_window_fullscreen(w);
+                    #[cfg(not(target_os = "macos"))]
+                    let fs_mac = false;
+                    fs_winit || fs_mac
+                });
+                if is_fs != self.in_fullscreen {
+                    self.in_fullscreen = is_fs;
+                    if is_fs {
+                        if self.guest_w < self.guest_h && self.win_w > self.win_h {
+                            self.auto_rotated_for_fs = true;
+                            std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                            (self.on_input)(DisplayInputEvent::Rotate { clockwise: true });
+                        }
+                    } else if self.auto_rotated_for_fs {
+                        self.auto_rotated_for_fs = false;
+                        std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                        let s = self.settings.scale.clamp(0.25, 4.0);
+                        if let Some(ref win) = self.window {
+                            let lw = ((self.guest_w as f32) * s).round().max(160.0) as u32;
+                            let lh = ((self.guest_h as f32) * s).round().max(160.0) as u32;
+                            let _ = win.request_inner_size(winit::dpi::LogicalSize::new(lw, lh));
+                        }
+                        (self.on_input)(DisplayInputEvent::Rotate { clockwise: false });
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
                     tb.sync_to_window(win);
