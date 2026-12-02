@@ -83,11 +83,48 @@ struct BootArgs {
     /// Restore VM state from a saved snapshot name or directory.
     #[arg(long)]
     restore: Option<PathBuf>,
+    /// Quick mode: use software GPU + snapshot restore/save for sub-2s resume.
+    #[arg(long)]
+    quick: bool,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Force a cold boot instead of restoring the 'default' snapshot.
+    #[arg(long)]
+    cold: bool,
+    /// Quick boot mode: use software GPU and save/restore the 'default' snapshot.
+    #[arg(long)]
+    quick: bool,
+    /// GPU rendering mode (virgl 3D or software 2D; defaults to virgl on cold boot, software with --quick).
+    #[arg(long, value_enum)]
+    gpu: Option<GpuArg>,
+    /// Number of vCPUs (defaults to 4 when host has >= 4 cores, else 2).
+    #[arg(long)]
+    cpus: Option<u8>,
+    /// Guest RAM size (e.g. 2G).
+    #[arg(long, default_value = "2G")]
+    ram: String,
+    /// Run without opening a GUI window.
+    #[arg(long)]
+    headless: bool,
+    /// Delete the 'default' snapshot and data.img before starting.
+    #[arg(long)]
+    reset: bool,
+    /// Directory for Android images (defaults to ./target/android or ~/.amulator/android).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Control socket path (defaults to /tmp/amulator.sock).
+    #[arg(long, default_value = "/tmp/amulator.sock")]
+    control: PathBuf,
+    /// Host-to-guest port forward(s) (defaults to tcp:5555-:5555).
+    #[arg(long = "forward")]
+    forwards: Vec<String>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Check host macOS version, CPU, HVF support, and entitlement.
+    /// Check host macOS version, CPU, HVF support, entitlement, libs, images, and snapshots.
     Doctor,
     /// Run the tiny x86 hello-world guest on HVF.
     RunTest {
@@ -97,6 +134,8 @@ enum Commands {
     },
     /// Boot an x86_64 Linux bzImage kernel to a serial console.
     Boot(Box<BootArgs>),
+    /// One-command Android runner: fetches assets, creates disk, boots, and manages 'default' snapshot.
+    Run(Box<RunArgs>),
     /// Manage live VM snapshots via a control socket.
     Snapshot {
         #[command(subcommand)]
@@ -152,6 +191,7 @@ fn main() -> Result<()> {
         Commands::Doctor => run_doctor(),
         Commands::RunTest { mode } => run_test(mode),
         Commands::Boot(args) => run_boot(*args),
+        Commands::Run(args) => run_android(*args),
         Commands::Snapshot { action } => run_snapshot(action),
     }
 }
@@ -264,14 +304,329 @@ fn run_doctor() -> Result<()> {
         if has_entitlement {
             "present"
         } else {
-            "missing (run ./scripts/codesign.sh <binary>)"
+            "missing (fix: ./scripts/codesign.sh target/release/amulator)"
         }
+    );
+
+    let angle_ok = Path::new("target/angle-dist/libEGL.dylib").exists()
+        && Path::new("target/angle-dist/libGLESv2.dylib").exists();
+    let virgl_ok = Path::new("target/virglrenderer-dist/lib/libvirglrenderer.0.dylib").exists()
+        || Path::new("target/virglrenderer-dist/lib/libvirglrenderer.dylib").exists();
+    println!(
+        "[{}] ANGLE Metal   : {}",
+        if angle_ok { "PASS" } else { "WARN" },
+        if angle_ok {
+            "target/angle-dist/{libEGL,libGLESv2}.dylib found"
+        } else {
+            "missing (VirGL falls back to --gpu software)"
+        }
+    );
+    println!(
+        "[{}] virglrenderer : {}",
+        if virgl_ok { "PASS" } else { "WARN" },
+        if virgl_ok {
+            "target/virglrenderer-dist/lib found"
+        } else {
+            "missing (VirGL falls back to --gpu software)"
+        }
+    );
+
+    let android_dir = default_android_dir();
+    let iso_ok = android_dir.join("android-x86_64-9.0-r2.iso").exists()
+        && android_dir.join("kernel").exists()
+        && android_dir.join("initrd.img").exists();
+    let data_ok = android_dir.join("data.img").exists();
+    println!(
+        "[{}] Android image : {} ({})",
+        if iso_ok { "PASS" } else { "WARN" },
+        if iso_ok {
+            "ISO + kernel + initrd present"
+        } else {
+            "missing (fix: run 'amulator run' or ./scripts/fetch-android-image.sh)"
+        },
+        android_dir.display()
+    );
+    println!(
+        "[{}] data.img      : {}",
+        if data_ok { "PASS" } else { "WARN" },
+        if data_ok {
+            "present"
+        } else {
+            "missing (fix: run 'amulator run' or ./scripts/make-data-disk.sh)"
+        }
+    );
+
+    let snap_root = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".amulator/snapshots"))
+        .unwrap_or_else(|| PathBuf::from(".amulator/snapshots"));
+    let mut snaps = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&snap_root) {
+        for entry in entries.flatten() {
+            if entry.path().join("state.amsnap").exists() {
+                snaps.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    println!(
+        "[INFO] snapshots     : {} ({})",
+        if snaps.is_empty() {
+            "none (run 'amulator run --quick' to create 'default')".to_string()
+        } else {
+            snaps.join(", ")
+        },
+        snap_root.display()
     );
 
     if !hv_supported || !has_entitlement {
         bail!("doctor checks failed");
     }
     Ok(())
+}
+
+fn default_android_dir() -> PathBuf {
+    let local = PathBuf::from("target/android");
+    if local.exists() {
+        return local;
+    }
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".amulator/android"))
+        .unwrap_or(local)
+}
+
+fn ensure_android_assets(dir: &Path) -> Result<()> {
+    const ISO_NAME: &str = "android-x86_64-9.0-r2.iso";
+    const ISO_URL: &str =
+        "https://sourceforge.net/projects/android-x86/files/Release%209.0/android-x86_64-9.0-r2.iso/download";
+    const EXPECTED_SHA256: &str =
+        "f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e";
+
+    std::fs::create_dir_all(dir)?;
+    let iso_path = dir.join(ISO_NAME);
+    let kernel_path = dir.join("kernel");
+    let initrd_path = dir.join("initrd.img");
+    let data_path = dir.join("data.img");
+
+    if !iso_path.exists() {
+        println!("[amulator run] downloading {ISO_NAME} (~921 MiB)...");
+        let status = Command::new("curl")
+            .args(["-fL", "--progress-bar", "-o"])
+            .arg(&iso_path)
+            .arg(ISO_URL)
+            .status()
+            .context("failed to run curl")?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&iso_path);
+            bail!("curl download failed for {ISO_NAME}");
+        }
+        let shasum = Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(&iso_path)
+            .output()
+            .context("failed to run shasum")?;
+        let actual = String::from_utf8_lossy(&shasum.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if actual != EXPECTED_SHA256 {
+            let _ = std::fs::remove_file(&iso_path);
+            bail!("{ISO_NAME} SHA-256 mismatch: got {actual}, expected {EXPECTED_SHA256}");
+        }
+        println!("[amulator run] verified {ISO_NAME} ({actual})");
+    }
+
+    if !kernel_path.exists() || !initrd_path.exists() {
+        println!("[amulator run] extracting kernel and initrd.img...");
+        let status = Command::new("tar")
+            .arg("-xf")
+            .arg(&iso_path)
+            .arg("-C")
+            .arg(dir)
+            .args(["kernel", "initrd.img"])
+            .status()
+            .context("failed to run tar")?;
+        if !status.success() {
+            bail!("failed to extract kernel and initrd.img from {ISO_NAME}");
+        }
+    }
+
+    if !data_path.exists() {
+        println!(
+            "[amulator run] creating ext4 data disk {}...",
+            data_path.display()
+        );
+        if Path::new("scripts/make-data-disk.sh").exists() {
+            let status = Command::new("bash")
+                .arg("scripts/make-data-disk.sh")
+                .arg(&data_path)
+                .status()
+                .context("failed to run scripts/make-data-disk.sh")?;
+            if !status.success() {
+                bail!("scripts/make-data-disk.sh failed");
+            }
+        } else {
+            bail!(
+                "data.img missing at {} and scripts/make-data-disk.sh not found",
+                data_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_android(args: RunArgs) -> Result<()> {
+    let dir = args.dir.clone().unwrap_or_else(default_android_dir);
+    let default_snap = resolve_snapshot_dir(Path::new("default"));
+    if args.reset {
+        println!(
+            "[amulator run] resetting snapshot {} and {}",
+            default_snap.display(),
+            dir.join("data.img").display()
+        );
+        let _ = std::fs::remove_dir_all(&default_snap);
+        let _ = std::fs::remove_file(dir.join("data.img"));
+    }
+
+    ensure_android_assets(&dir)?;
+
+    let forwards = if args.forwards.is_empty() {
+        vec!["tcp:5555-:5555".to_string()]
+    } else {
+        args.forwards
+    };
+
+    let use_restore = !args.cold && args.quick && default_snap.join("state.amsnap").exists();
+    let gpu_choice = match args.gpu {
+        Some(g) => g,
+        None if args.quick => {
+            println!("[gpu] using software (2D) because --quick was requested (snapshots require software GPU)");
+            GpuArg::Software
+        }
+        None => {
+            println!("[gpu] using virgl (ANGLE Metal) for cold boot");
+            GpuArg::Virgl
+        }
+    };
+    let hwaccel = match gpu_choice {
+        GpuArg::Software => 0,
+        GpuArg::Virgl | GpuArg::VirglCgl => 1,
+    };
+
+    if use_restore {
+        println!(
+            "[amulator run] restoring 'default' snapshot from {}...",
+            default_snap.display()
+        );
+        return run_boot(BootArgs {
+            kernel: None,
+            initrd: None,
+            disks: vec![
+                format!("{}:ro", dir.join("android-x86_64-9.0-r2.iso").display()),
+                dir.join("data.img").to_string_lossy().into_owned(),
+            ],
+            ro: false,
+            ram: args.ram,
+            forwards,
+            transport: TransportArg::Pci,
+            cpus: args.cpus,
+            display: "1080x1920".to_string(),
+            gpu: Some(gpu_choice),
+            gpu_trace: None,
+            gpu_debug_overlay: false,
+            headless: args.headless,
+            stats: false,
+            exec: None,
+            script: None,
+            cmdline: String::new(),
+            control: Some(args.control),
+            restore: Some(default_snap),
+            quick: args.quick,
+        });
+    }
+
+    // Cold boot (optionally saving 'default' snapshot once sys.boot_completed=1 if --quick).
+    let stop_saver = Arc::new(AtomicBool::new(false));
+    let saver_handle = if args.quick {
+        let stop_c = stop_saver.clone();
+        let sock_c = args.control.clone();
+        let snap_c = default_snap.clone();
+        Some(std::thread::spawn(move || {
+            let Some(adb) = find_adb_binary() else {
+                eprintln!("[amulator run] adb not found; skipping auto-save of 'default' snapshot");
+                return;
+            };
+            let _ = Command::new(&adb)
+                .args(["disconnect", "127.0.0.1:5555"])
+                .output();
+            let t0 = std::time::Instant::now();
+            while !stop_c.load(Ordering::Acquire) && t0.elapsed().as_secs() < 120 {
+                let _ = Command::new(&adb)
+                    .args(["connect", "127.0.0.1:5555"])
+                    .output();
+                let ok = Command::new(&adb)
+                    .args([
+                        "-s",
+                        "127.0.0.1:5555",
+                        "shell",
+                        "getprop",
+                        "sys.boot_completed",
+                    ])
+                    .output()
+                    .ok()
+                    .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
+                if ok {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    if !stop_c.load(Ordering::Acquire) {
+                        drop_guest_caches();
+                        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock_c) {
+                            use std::io::{BufRead, BufReader};
+                            let _ = writeln!(stream, "save {}", snap_c.display());
+                            let mut reply = String::new();
+                            let _ = BufReader::new(stream).read_line(&mut reply);
+                            eprintln!("[amulator run] auto-saved 'default': {}", reply.trim());
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }))
+    } else {
+        None
+    };
+
+    let res = run_boot(BootArgs {
+        kernel: Some(dir.join("kernel")),
+        initrd: Some(dir.join("initrd.img")),
+        disks: vec![
+            format!("{}:ro", dir.join("android-x86_64-9.0-r2.iso").display()),
+            dir.join("data.img").to_string_lossy().into_owned(),
+        ],
+        ro: false,
+        ram: args.ram,
+        forwards,
+        transport: TransportArg::Pci,
+        cpus: args.cpus,
+        display: "1080x1920".to_string(),
+        gpu: Some(gpu_choice),
+        gpu_trace: None,
+        gpu_debug_overlay: false,
+        headless: args.headless,
+        stats: false,
+        exec: None,
+        script: None,
+        cmdline: format!(
+            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 quiet mitigations=off tsc=reliable"
+        ),
+        control: Some(args.control),
+        restore: None,
+        quick: args.quick,
+    });
+    stop_saver.store(true, Ordering::Release);
+    if let Some(h) = saver_handle {
+        let _ = h.join();
+    }
+    res
 }
 
 fn run_test(mode: ModeArg) -> Result<()> {
@@ -386,6 +741,10 @@ fn run_boot(args: BootArgs) -> Result<()> {
         Some(GpuArg::Virgl) => GpuMode::Virgl,
         Some(GpuArg::VirglCgl) => GpuMode::VirglCgl,
         None if restore_from.is_some() => GpuMode::Software,
+        None if args.quick => {
+            println!("[gpu] using software (2D) because --quick was requested (snapshots require software GPU)");
+            GpuMode::Software
+        }
         None => GpuMode::Virgl,
     };
     let cpus = args

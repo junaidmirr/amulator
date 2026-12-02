@@ -7,6 +7,27 @@ Fast, lightweight Android emulator in Rust.
 ## Build & Run
 
 ```bash
+# Build release binary and sign with com.apple.security.hypervisor
+cargo build --release -p amulator-cli
+./scripts/codesign.sh target/release/amulator
+
+# Check host virtualization support, entitlement, ANGLE/virgl libs, images, and snapshots
+./target/release/amulator doctor
+
+# One-command Android runner (downloads Android-x86 9.0-r2 ISO, creates data.img, boots with VirGL)
+./target/release/amulator run
+
+# Quick boot mode (~1.1 s resume using software GPU + 'default' snapshot)
+./target/release/amulator run --quick
+
+# Force cold boot or reset snapshot + data disk
+./target/release/amulator run --cold
+./target/release/amulator run --reset --quick
+```
+
+### Manual / Alpine Test Commands
+
+```bash
 # Build all crates
 cargo build --workspace
 

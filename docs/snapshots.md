@@ -104,7 +104,15 @@ All integers are encoded explicitly in little-endian (`SnapshotWriter` / `Snapsh
 Snapshots are supported with `--gpu software` first; `--gpu virgl` rejects snapshot save/restore with a clear error because:
 1. **Opaque host GPU & `virglrenderer` state**: `virglrenderer` holds hundreds of host GLES/Metal objects (textures, buffers, FBOs, shaders, Metal pipelines, `EGLContext`s, `IOSurface`s) and internal Gallium/TGSI/GLSL state that `virglrenderer` does not serialize to disk.
 2. **Two viable future paths**:
-   - **Command record/replay**: intercept and log all `RESOURCE_CREATE_3D`, `CTX_CREATE`, `CTX_ATTACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, and `SUBMIT_3D` commands (or periodic state checkpoints) and replay them on restore. High memory/disk overhead for long sessions unless compacted.
+   - **Command record/replay**: intercept and log all `RESOURCE_CREATE_3D`, `CTX_CREATE`, `CTX_ATTACH_RESOURCE`, `TRANSFER_TO_HOST_3D`, and `SUBMIT_3D` commands and replay them on restore.
+     - *Cost*: ~2–3 weeks (command stream compaction, resource ID remapping, host replay).
+     - *Risk*: unbounded log growth for long sessions and subtle host driver state drift across ANGLE/Metal versions.
+   - **Restart guest graphics stack on restore**: serialize only `virtio-gpu` resource IDs/metadata + guest RAM, reset `virglrenderer` on restore, and trigger a guest `SurfaceFlinger` / `hwcomposer` / `Mesa` GPU reset.
+     - *Cost*: ~1–2 weeks (guest `drm_hwcomposer` + `SurfaceFlinger` restart / context-loss handling).
+     - *Risk*: Android 9 `drm_hwcomposer` + `Mesa 19.3` may crash or lose foreground app surfaces on `EGL_CONTEXT_LOST` without guest-side patches.
+
+For now, `amulator` keeps `--gpu virgl` as the default for cold boots and adds `--quick` (which uses `--gpu software` + snapshot restore for sub-2s resume), printing the active mode and reason.
+
 ## 7. Measured Snapshot Results (`--cpus 2`, `--ram 2G`, `--gpu software`)
 
 Measured on macOS Intel (`x86_64`) with Android-x86 9.0-r2 (`HWACCEL=0`, `VIRT_WIFI=0`), `android-x86_64-9.0-r2.iso` (`:ro`, SHA-256 verified on restore), and `data.img` (APFS `clonefile()`):
@@ -115,6 +123,16 @@ Measured on macOS Intel (`x86_64`) with Android-x86 9.0-r2 (`HWACCEL=0`, `VIRT_W
 | `raw-mmap` (`ram.bin`, sparse `MAP_PRIVATE`) | `12.24 s` | **`4.69 s`** | `1934.7 MiB` | `7.9 MiB` | O(1) APFS CoW | `snap_ok_123` |
 | `zstd` (`ram.zst`, level 3) | `20.30 s` | `9.16 s` | **`761.4 MiB`** (`-60.6%`) | `7.9 MiB` | O(1) APFS CoW | `snap_ok_123` |
 
-> [!NOTE]
-> `restore_adb` includes `~3.5 s` for streaming SHA-256 verification of the `~900 MB` read-only base ISO on every restore. `raw-mmap` maps `ram.bin` with a single `mmap(MAP_PRIVATE | MAP_FIXED)` call so guest pages fault in lazily.
+## 8. Phase 6b Fast Restore & `drop_caches` Results (`--cpus 4`, `--ram 2G`, `--gpu software`)
+
+| Variant | Save Time | `ram` Physical Size | `meta` (incl. `sha256` + `clone`) | `ram` (`mmap`/decomp) | `dev+vcpu` | First Frame (`total_pre_run`) | ADB Ready |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `raw-mmap` (`--no-drop-caches`, 1-thread SHA-256) | `9.22 s` | `1844.1 MiB` | `3440.0 ms` (`3370.4 ms` sha256) | `0.2 ms` | `11.8 ms` | `3.46 s` | `4.26 s` |
+| `zstd` (`--no-drop-caches`, 1-thread SHA-256) | `21.18 s` | `672.9 MiB` | `3393.4 ms` (`3329.8 ms` sha256) | `4688.9 ms` | `10.6 ms` | `8.10 s` | `8.26 s` |
+| `raw-mmap` (`drop_caches`, 1-thread SHA-256) | `7.27 s` | `1844.1 MiB` | `3438.7 ms` (`3377.6 ms` sha256) | `0.2 ms` | `10.8 ms` | `3.45 s` | `4.25 s` |
+| **`raw-mmap` (`drop_caches`, parallel SHA-256 + `MADV_WILLNEED`)** | **`7.27 s`** | `1844.1 MiB` | **`867.1 ms` (`806.0 ms` sha256)** | `37.6 ms` | `11.9 ms` | **`0.92 s`** | **`1.11 s`** |
+
+- **20-cycle Android `--cpus 4` restore stress test**: `20/20` passed (`min=1.12 s`, `median=1.15 s`, `max=2.23 s`).
+- **Note on `drop_caches`**: `sync && echo 3 > /proc/sys/vm/drop_caches` reduced save time (`9.22 s -> 7.27 s`) by flushing dirty buffers cleanly, while `ram.bin` physical size stayed `1844.1 MiB` because Linux `drop_caches` frees page-cache pages without zeroing their contents.
+
 
