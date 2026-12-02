@@ -7,6 +7,7 @@ members = [
     "crates/amulator-net",
     "crates/amulator-virtio",
     "crates/amulator-gpu3d",
+    "crates/amulator-audio",
     "crates/amulator-vmm",
     "crates/amulator-cli",
 ]
@@ -29,4 +30,5 @@ amulator-devices = { path = "crates/amulator-devices" }
 amulator-display = { path = "crates/amulator-display" }
 amulator-net = { path = "crates/amulator-net" }
 amulator-virtio = { path = "crates/amulator-virtio" }
+amulator-audio = { path = "crates/amulator-audio" }
 amulator-vmm = { path = "crates/amulator-vmm" }

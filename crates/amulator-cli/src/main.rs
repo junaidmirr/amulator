@@ -89,6 +89,9 @@ struct BootArgs {
     /// Force full SHA-256 verification of base disk images (bypassing the sidecar cache).
     #[arg(long)]
     verify_images: bool,
+    /// Enable host microphone capture (prompts for macOS Microphone permission).
+    #[arg(long)]
+    mic: bool,
 }
 
 #[derive(clap::Args)]
@@ -126,6 +129,9 @@ struct RunArgs {
     /// Force full SHA-256 verification of base disk images (bypassing the sidecar cache).
     #[arg(long)]
     verify_images: bool,
+    /// Enable host microphone capture (prompts for macOS Microphone permission).
+    #[arg(long)]
+    mic: bool,
 }
 
 #[derive(Subcommand)]
@@ -548,6 +554,7 @@ fn run_android(args: RunArgs) -> Result<()> {
             restore: Some(default_snap),
             quick: args.quick,
             verify_images: args.verify_images,
+            mic: args.mic,
         });
     }
 
@@ -629,6 +636,7 @@ fn run_android(args: RunArgs) -> Result<()> {
         restore: None,
         quick: args.quick,
         verify_images: args.verify_images,
+        mic: args.mic,
     });
     stop_saver.store(true, Ordering::Release);
     if let Some(h) = saver_handle {
@@ -783,6 +791,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
         control_socket: args.control.clone(),
         restore_from,
         verify_images: args.verify_images,
+        enable_mic: args.mic,
     };
 
     let exec_script = if let Some(ref p) = args.script {
