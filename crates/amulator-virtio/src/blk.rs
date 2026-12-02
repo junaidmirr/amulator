@@ -2,7 +2,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -54,14 +54,50 @@ impl VirtioBlk {
         let worker = thread::Builder::new()
             .name("virtio-blk".to_string())
             .spawn(move || {
-                while let Ok(chain) = req_rx.recv() {
-                    let (head_idx, written) =
-                        process_chain(&worker_mem, &file, len, read_only, chain);
-                    if done_tx.send((head_idx, written)).is_err() {
-                        break;
+                let stats_enabled = std::env::var_os("AMULATOR_BLK_STATS").is_some();
+                let mut stats = BlkStats::default();
+                let mut last_report = Instant::now();
+                let mut scratch = Vec::<u8>::with_capacity(64 * 1024);
+                'worker: while let Ok(mut chain) = req_rx.recv() {
+                    loop {
+                        let (head_idx, written) = process_chain(
+                            &worker_mem,
+                            &file,
+                            len,
+                            read_only,
+                            chain,
+                            &mut scratch,
+                            if stats_enabled { Some(&mut stats) } else { None },
+                        );
+                        if done_tx.send((head_idx, written)).is_err() {
+                            break 'worker;
+                        }
+                        match req_rx.try_recv() {
+                            Ok(next) => chain = next,
+                            Err(_) => break,
+                        }
+                    }
+                    if scratch.capacity() > 4 * 1024 * 1024 {
+                        scratch.shrink_to(1024 * 1024);
                     }
                     if let Some(ref w) = *worker_waker.lock().unwrap() {
                         w();
+                    }
+                    if stats_enabled && last_report.elapsed() >= Duration::from_secs(5) {
+                        let secs = last_report.elapsed().as_secs_f64();
+                        eprintln!(
+                            "[virtio-blk] {secs:.1}s: reads={} ({} B, {:.1}/s) writes={} ({} B, {:.1}/s) flushes={} ({:.1}/s)",
+                            stats.reads,
+                            stats.read_bytes,
+                            stats.reads as f64 / secs,
+                            stats.writes,
+                            stats.write_bytes,
+                            stats.writes as f64 / secs,
+                            stats.flushes,
+                            stats.flushes as f64 / secs,
+                        );
+                        stats = BlkStats::default();
+                        last_report = Instant::now();
                     }
                 }
                 let (lock, cv) = &*worker_done_flag;
@@ -164,12 +200,43 @@ impl VirtioDevice for VirtioBlk {
     }
 }
 
+#[derive(Default)]
+struct BlkStats {
+    reads: u64,
+    read_bytes: u64,
+    writes: u64,
+    write_bytes: u64,
+    flushes: u64,
+}
+
+fn validated_span(
+    sector: u64,
+    disk_bytes: u64,
+    data_descs: &[crate::queue::ChainDesc],
+    expect_write: bool,
+) -> Option<(u64, usize)> {
+    let offset = sector.checked_mul(SECTOR_SIZE)?;
+    let mut total: u64 = 0;
+    for d in data_descs {
+        if d.is_write != expect_write {
+            return None;
+        }
+        total = total.checked_add(u64::from(d.len))?;
+    }
+    if offset.checked_add(total)? > disk_bytes {
+        return None;
+    }
+    usize::try_from(total).ok().map(|n| (offset, n))
+}
+
 fn process_chain(
     mem: &GuestMemoryMmap,
     file: &File,
     disk_bytes: u64,
     read_only: bool,
     chain: AvailChain,
+    scratch: &mut Vec<u8>,
+    stats: Option<&mut BlkStats>,
 ) -> (u16, u32) {
     let head = chain.head_idx;
     if chain.descs.len() < 2 {
@@ -196,56 +263,66 @@ fn process_chain(
     let mut bytes_written_to_guest: u32 = 0;
     let status = match req_type {
         VIRTIO_BLK_T_IN => {
-            let Some(mut offset) = sector.checked_mul(SECTOR_SIZE) else {
-                let _ = mem.write_slice(&[VIRTIO_BLK_S_IOERR], GuestAddress(status_desc.addr));
-                return (head, 1);
-            };
-            let mut st = VIRTIO_BLK_S_OK;
-            for d in data_descs {
-                if !d.is_write {
-                    st = VIRTIO_BLK_S_IOERR;
-                    break;
+            if let Some((offset, total_len)) =
+                validated_span(sector, disk_bytes, data_descs, true)
+            {
+                scratch.resize(total_len, 0);
+                if file.read_exact_at(&mut scratch[..total_len], offset).is_err() {
+                    VIRTIO_BLK_S_IOERR
+                } else {
+                    let mut st = VIRTIO_BLK_S_OK;
+                    let mut pos = 0usize;
+                    for d in data_descs {
+                        let n = d.len as usize;
+                        if mem
+                            .write_slice(&scratch[pos..pos + n], GuestAddress(d.addr))
+                            .is_err()
+                        {
+                            st = VIRTIO_BLK_S_IOERR;
+                            break;
+                        }
+                        pos += n;
+                        bytes_written_to_guest = bytes_written_to_guest.saturating_add(d.len);
+                    }
+                    if let Some(s) = stats {
+                        s.reads += 1;
+                        s.read_bytes += u64::from(bytes_written_to_guest);
+                    }
+                    st
                 }
-                let len = u64::from(d.len);
-                if offset.checked_add(len).is_none_or(|end| end > disk_bytes) {
-                    st = VIRTIO_BLK_S_IOERR;
-                    break;
-                }
-                let mut buf = vec![0u8; d.len as usize];
-                if file.read_exact_at(&mut buf, offset).is_err()
-                    || mem.write_slice(&buf, GuestAddress(d.addr)).is_err()
-                {
-                    st = VIRTIO_BLK_S_IOERR;
-                    break;
-                }
-                offset += len;
-                bytes_written_to_guest = bytes_written_to_guest.saturating_add(d.len);
+            } else {
+                VIRTIO_BLK_S_IOERR
             }
-            st
         }
         VIRTIO_BLK_T_OUT => {
             if read_only {
                 VIRTIO_BLK_S_IOERR
-            } else if let Some(mut offset) = sector.checked_mul(SECTOR_SIZE) {
+            } else if let Some((offset, total_len)) =
+                validated_span(sector, disk_bytes, data_descs, false)
+            {
+                scratch.resize(total_len, 0);
                 let mut st = VIRTIO_BLK_S_OK;
+                let mut pos = 0usize;
                 for d in data_descs {
-                    if d.is_write {
-                        st = VIRTIO_BLK_S_IOERR;
-                        break;
-                    }
-                    let len = u64::from(d.len);
-                    if offset.checked_add(len).is_none_or(|end| end > disk_bytes) {
-                        st = VIRTIO_BLK_S_IOERR;
-                        break;
-                    }
-                    let mut buf = vec![0u8; d.len as usize];
-                    if mem.read_slice(&mut buf, GuestAddress(d.addr)).is_err()
-                        || file.write_all_at(&buf, offset).is_err()
+                    let n = d.len as usize;
+                    if mem
+                        .read_slice(&mut scratch[pos..pos + n], GuestAddress(d.addr))
+                        .is_err()
                     {
                         st = VIRTIO_BLK_S_IOERR;
                         break;
                     }
-                    offset += len;
+                    pos += n;
+                }
+                if st == VIRTIO_BLK_S_OK && file.write_all_at(&scratch[..total_len], offset).is_err()
+                {
+                    st = VIRTIO_BLK_S_IOERR;
+                }
+                if st == VIRTIO_BLK_S_OK {
+                    if let Some(s) = stats {
+                        s.writes += 1;
+                        s.write_bytes += total_len as u64;
+                    }
                 }
                 st
             } else {
@@ -253,6 +330,9 @@ fn process_chain(
             }
         }
         VIRTIO_BLK_T_FLUSH => {
+            if let Some(s) = stats {
+                s.flushes += 1;
+            }
             if file.sync_all().is_ok() {
                 VIRTIO_BLK_S_OK
             } else {
