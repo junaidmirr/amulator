@@ -583,7 +583,11 @@ fn present_nsview_iosurface(
     if surface.is_null() {
         return;
     }
+    let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+    let view_w = logical.width.max(1.0);
+    let view_h = logical.height.max(1.0);
     // SAFETY: `ns_view` is a valid AppKit `NSView*` on the main thread; selectors are standard Cocoa/QuartzCore methods.
+    // Note: never call `objc_msgSend` with a >16-byte struct return (e.g. CGRect) on x86_64; pass `view_w`/`view_h` from winit instead.
     unsafe {
         let set_wants_layer: extern "C" fn(*mut c_void, *mut c_void, i8) =
             std::mem::transmute(objc_msgSend as *const ());
@@ -594,8 +598,6 @@ fn present_nsview_iosurface(
         let call_void: extern "C" fn(*mut c_void, *mut c_void) =
             std::mem::transmute(objc_msgSend as *const ());
         let call_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
-            std::mem::transmute(objc_msgSend as *const ());
-        let get_rect: extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
             std::mem::transmute(objc_msgSend as *const ());
         let set_rect: extern "C" fn(*mut c_void, *mut c_void, CGRect) =
             std::mem::transmute(objc_msgSend as *const ());
@@ -641,10 +643,9 @@ fn present_nsview_iosurface(
                     if !ca_layer_cls.is_null() {
                         let m = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
                         if !m.is_null() {
-                            let bounds = get_rect(layer, sel_registerName(c"bounds".as_ptr()));
                             let r = 11.0;
-                            let x = nx * bounds.size.width - r;
-                            let y = ny * bounds.size.height - r;
+                            let x = nx * view_w - r;
+                            let y = ny * view_h - r;
                             set_rect(
                                 m,
                                 sel_registerName(c"setFrame:".as_ptr()),
@@ -682,15 +683,14 @@ fn present_nsview_iosurface(
                 }
                 (Some((nx, ny)), false) => {
                     call_bool(marker_layer, sel_registerName(c"setHidden:".as_ptr()), 0);
-                    let bounds = get_rect(layer, sel_registerName(c"bounds".as_ptr()));
                     let r = 11.0;
                     set_rect(
                         marker_layer,
                         sel_registerName(c"setFrame:".as_ptr()),
                         CGRect {
                             origin: CGPoint {
-                                x: nx * bounds.size.width - r,
-                                y: ny * bounds.size.height - r,
+                                x: nx * view_w - r,
+                                y: ny * view_h - r,
                             },
                             size: CGSize {
                                 width: r * 2.0,
