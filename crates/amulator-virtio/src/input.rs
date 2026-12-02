@@ -346,3 +346,106 @@ impl VirtioDevice for VirtioInput {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::VRING_DESC_F_WRITE;
+    use vm_memory::{Bytes, GuestAddress};
+
+    fn write_desc(
+        mem: &GuestMemoryMmap,
+        base: u64,
+        idx: u16,
+        addr: u64,
+        len: u32,
+        flags: u16,
+        next: u16,
+    ) {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&addr.to_le_bytes());
+        raw[8..12].copy_from_slice(&len.to_le_bytes());
+        raw[12..14].copy_from_slice(&flags.to_le_bytes());
+        raw[14..16].copy_from_slice(&next.to_le_bytes());
+        mem.write_slice(&raw, GuestAddress(base + u64::from(idx) * 16))
+            .unwrap();
+    }
+
+    #[test]
+    fn multitouch_rejects_bad_guest_descriptors_and_roundtrips_snapshot() {
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap());
+        let mut mt = VirtioInput::new(mem.clone(), InputKind::MultiTouch);
+        let handle = mt.event_handle(Arc::new(|| {}));
+
+        // Unready queue should not panic or raise IRQ.
+        let mut q = VirtQueue::new(16);
+        assert!(!mt.poll(std::slice::from_mut(&mut q)));
+
+        q.size = 16;
+        q.desc_addr = 0x1000;
+        q.avail_addr = 0x2000;
+        q.used_addr = 0x3000;
+        q.ready = true;
+
+        // Descriptor pointing OOB with huge len + descriptor with len < 8.
+        write_desc(
+            &mem,
+            0x1000,
+            0,
+            0x9999_0000,
+            u32::MAX,
+            VRING_DESC_F_WRITE,
+            0,
+        );
+        write_desc(&mem, 0x1000, 1, 0x5000, 4, VRING_DESC_F_WRITE, 0);
+        write_desc(&mem, 0x1000, 2, 0x5100, 8, VRING_DESC_F_WRITE, 0);
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004))
+            .unwrap();
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2006))
+            .unwrap();
+        mem.write_slice(&2u16.to_le_bytes(), GuestAddress(0x2008))
+            .unwrap();
+        mem.write_slice(&3u16.to_le_bytes(), GuestAddress(0x2002))
+            .unwrap();
+
+        handle.push(DisplayInputEvent::Touch {
+            slot: 0,
+            tracking_id: 1,
+            x_norm: 1000,
+            y_norm: 2000,
+            pressure: 128,
+            sync: true,
+        });
+
+        // Poll drains safely without panicking on bad descriptors.
+        let _ = mt.poll(std::slice::from_mut(&mut q));
+
+        // Snapshot roundtrip preserves config_select/subsel and pending queue.
+        mt.write_config(0, &[0x12, 0x35]);
+        handle.push(DisplayInputEvent::Touch {
+            slot: 1,
+            tracking_id: 2,
+            x_norm: 3000,
+            y_norm: 4000,
+            pressure: 64,
+            sync: true,
+        });
+        let mut w = SnapshotWriter::new();
+        mt.save_device_state(&mut w).unwrap();
+        let bytes = w.into_vec();
+
+        let mut mt2 = VirtioInput::new(mem, InputKind::MultiTouch);
+        let mut r = SnapshotReader::new(&bytes);
+        mt2.restore_device_state(&mut r, 1).unwrap();
+        let mut cfg = [0u8; 16];
+        mt2.read_config(0, &mut cfg);
+        assert_eq!(cfg[0], 0x12);
+        assert_eq!(cfg[1], 0x35);
+        assert_eq!(cfg[2], 20);
+        assert!(!mt2.pending.lock().unwrap().is_empty());
+
+        // Unsupported snapshot version must error cleanly.
+        let mut r_bad = SnapshotReader::new(&bytes);
+        assert!(mt2.restore_device_state(&mut r_bad, 99).is_err());
+    }
+}
