@@ -190,6 +190,19 @@ struct Framebuffer {
     iosurface_id: Option<u32>,
 }
 
+enum InstallState {
+    Installing { label: String, started: Instant },
+    Success { label: String, finished: Instant },
+    Error { label: String, finished: Instant },
+}
+
+#[derive(Debug, Clone)]
+enum InstallOverlay {
+    Installing { label: String, phase: f64 },
+    Success { label: String },
+    Error { label: String },
+}
+
 /// Shared framebuffer + `winit` wakeup proxy.
 pub struct WindowDisplaySink {
     fb: Arc<Mutex<Framebuffer>>,
@@ -198,6 +211,7 @@ pub struct WindowDisplaySink {
     xrgb_frames: AtomicU64,
     debug_overlay: AtomicBool,
     status_banner: Mutex<Option<(String, Instant)>>,
+    install_state: Mutex<Option<InstallState>>,
     proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
 }
 
@@ -231,6 +245,7 @@ impl WindowDisplaySink {
             xrgb_frames: AtomicU64::new(0),
             debug_overlay: AtomicBool::new(false),
             status_banner: Mutex::new(None),
+            install_state: Mutex::new(None),
             proxy: Mutex::new(None),
         })
     }
@@ -239,6 +254,61 @@ impl WindowDisplaySink {
         *self.status_banner.lock().unwrap() = Some((msg.into(), Instant::now()));
         if let Some(ref p) = *self.proxy.lock().unwrap() {
             let _ = p.send_event(UserEvent::Redraw);
+        }
+    }
+
+    pub fn set_install_installing(&self, name: &str) {
+        *self.install_state.lock().unwrap() = Some(InstallState::Installing {
+            label: format!("Installing {name}..."),
+            started: Instant::now(),
+        });
+        self.set_status_banner(format!("Installing {name}..."));
+    }
+
+    pub fn set_install_success(&self, name: &str) {
+        *self.install_state.lock().unwrap() = Some(InstallState::Success {
+            label: format!("Installed {name}"),
+            finished: Instant::now(),
+        });
+        self.set_status_banner(format!("Installed {name}"));
+    }
+
+    pub fn set_install_error(&self, msg: &str) {
+        *self.install_state.lock().unwrap() = Some(InstallState::Error {
+            label: msg.to_string(),
+            finished: Instant::now(),
+        });
+        self.set_status_banner(msg);
+    }
+
+    fn is_installing(&self) -> bool {
+        matches!(
+            *self.install_state.lock().unwrap(),
+            Some(InstallState::Installing { .. })
+        )
+    }
+
+    fn active_install_overlay(&self) -> Option<InstallOverlay> {
+        let mut guard = self.install_state.lock().unwrap();
+        match guard.as_ref()? {
+            InstallState::Installing { label, started } => Some(InstallOverlay::Installing {
+                label: label.clone(),
+                phase: (started.elapsed().as_secs_f64() * 0.9) % 1.0,
+            }),
+            InstallState::Success { label, finished } if finished.elapsed().as_secs_f64() < 2.5 => {
+                Some(InstallOverlay::Success {
+                    label: label.clone(),
+                })
+            }
+            InstallState::Error { label, finished } if finished.elapsed().as_secs_f64() < 3.0 => {
+                Some(InstallOverlay::Error {
+                    label: label.clone(),
+                })
+            }
+            _ => {
+                *guard = None;
+                None
+            }
         }
     }
 
@@ -752,6 +822,19 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.sink.is_installing() {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(33),
+            ));
+            if let Some(ref win) = self.window {
+                win.request_redraw();
+            }
+        } else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        }
+    }
 }
 
 impl App {
@@ -812,12 +895,14 @@ impl App {
                 } else {
                     None
                 };
+                let install_overlay = self.sink.active_install_overlay();
                 if let Some(ref win) = self.window {
                     present_nsview_iosurface(
                         win,
                         id,
                         clear_sublayers,
                         marker,
+                        install_overlay.as_ref(),
                         self.guest_w,
                         self.guest_h,
                     );
@@ -874,6 +959,9 @@ impl App {
             let my = oy + (usize::from(32767 - self.cursor_y) * rh) / 32768;
             draw_ring(&mut buf, dst_w, dst_h, mx as isize, my as isize);
         }
+        if let Some(ref ov) = self.sink.active_install_overlay() {
+            draw_install_overlay_xrgb(&mut buf, dst_w, dst_h, ov);
+        }
         let _ = buf.present();
     }
 }
@@ -899,12 +987,49 @@ fn draw_ring(buf: &mut [u32], w: usize, h: usize, cx: isize, cy: isize) {
     }
 }
 
+fn draw_install_overlay_xrgb(buf: &mut [u32], w: usize, h: usize, ov: &InstallOverlay) {
+    let pw = 280usize.min(w.saturating_sub(24));
+    let ph = 38usize.min(h.saturating_sub(24));
+    if pw < 40 || ph < 20 {
+        return;
+    }
+    let ox = (w - pw) / 2;
+    let oy = h.saturating_sub(ph + 24);
+    for y in oy..oy + ph {
+        buf[y * w + ox..y * w + ox + pw].fill(0x0016_181d);
+    }
+    let track_w = pw.saturating_sub(24);
+    let tx = ox + 12;
+    let ty = oy + ph - 14;
+    for y in ty..ty + 6 {
+        buf[y * w + tx..y * w + tx + track_w].fill(0x0033_3842);
+    }
+    let (fx, fw, col) = match ov {
+        InstallOverlay::Installing { phase, .. } => {
+            let bw = (track_w / 3).max(24);
+            let t = if *phase < 0.5 {
+                *phase * 2.0
+            } else {
+                (1.0 - *phase) * 2.0
+            };
+            let off = (t * (track_w.saturating_sub(bw)) as f64) as usize;
+            (tx + off, bw, 0x0000_e5ff)
+        }
+        InstallOverlay::Success { .. } => (tx, track_w, 0x0022_c55e),
+        InstallOverlay::Error { .. } => (tx, track_w, 0x00ef_4444),
+    };
+    for y in ty..ty + 6 {
+        buf[y * w + fx..y * w + fx + fw].fill(col);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn present_nsview_iosurface(
     win: &Window,
     iosurface_id: u32,
     clear_sublayers: bool,
     pinch_marker: Option<(f64, f64)>,
+    install_overlay: Option<&InstallOverlay>,
     guest_w: u32,
     guest_h: u32,
 ) {
@@ -1033,63 +1158,104 @@ fn present_nsview_iosurface(
             let sel_contents = sel_registerName(c"setContents:".as_ptr());
             set_ptr(layer, sel_contents, surface);
 
-            // Show or hide the mirrored pinch-finger marker sublayer.
+            // Ensure sublayers[0] = pinch marker, sublayers[1] = APK install overlay.
             let sublayers = get_layer(layer, sel_registerName(c"sublayers".as_ptr()));
-            let sub_count = if sublayers.is_null() {
+            let mut sub_count = if sublayers.is_null() {
                 0
             } else {
                 count_fn(sublayers, sel_registerName(c"count".as_ptr()))
             };
-            let marker_layer = if sub_count > 0 {
-                obj_at(sublayers, sel_registerName(c"objectAtIndex:".as_ptr()), 0)
-            } else {
-                std::ptr::null_mut()
-            };
-            match (pinch_marker, marker_layer.is_null()) {
-                (Some((nx, ny)), true) => {
-                    let ca_layer_cls = objc_getClass(c"CALayer".as_ptr());
-                    if !ca_layer_cls.is_null() {
-                        let m = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
-                        if !m.is_null() {
-                            let r = 11.0;
-                            let x = ox + nx * rw - r;
-                            let y = oy + ny * rh - r;
-                            set_rect(
-                                m,
-                                sel_registerName(c"setFrame:".as_ptr()),
-                                CGRect {
-                                    origin: CGPoint { x, y },
-                                    size: CGSize {
-                                        width: r * 2.0,
-                                        height: r * 2.0,
-                                    },
-                                },
-                            );
-                            set_f64(m, sel_registerName(c"setCornerRadius:".as_ptr()), r);
-                            set_f64(m, sel_registerName(c"setBorderWidth:".as_ptr()), 2.5);
-                            let border_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.95);
-                            if !border_col.is_null() {
-                                set_ptr(
-                                    m,
-                                    sel_registerName(c"setBorderColor:".as_ptr()),
-                                    border_col,
-                                );
-                                CFRelease(border_col);
-                            }
-                            let bg_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.25);
-                            if !bg_col.is_null() {
-                                set_ptr(
-                                    m,
-                                    sel_registerName(c"setBackgroundColor:".as_ptr()),
-                                    bg_col,
-                                );
-                                CFRelease(bg_col);
-                            }
-                            set_ptr(layer, sel_registerName(c"addSublayer:".as_ptr()), m);
-                        }
-                    }
+            if sub_count < 2 && (pinch_marker.is_some() || install_overlay.is_some()) {
+                if sub_count > 0 {
+                    set_ptr(
+                        layer,
+                        sel_registerName(c"setSublayers:".as_ptr()),
+                        std::ptr::null_mut(),
+                    );
                 }
-                (Some((nx, ny)), false) => {
+                let ca_layer_cls = objc_getClass(c"CALayer".as_ptr());
+                let ca_text_cls = objc_getClass(c"CATextLayer".as_ptr());
+                if !ca_layer_cls.is_null() && !ca_text_cls.is_null() {
+                    let m = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                    if !m.is_null() {
+                        let r = 11.0;
+                        set_f64(m, sel_registerName(c"setCornerRadius:".as_ptr()), r);
+                        set_f64(m, sel_registerName(c"setBorderWidth:".as_ptr()), 2.5);
+                        let border_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.95);
+                        if !border_col.is_null() {
+                            set_ptr(m, sel_registerName(c"setBorderColor:".as_ptr()), border_col);
+                            CFRelease(border_col);
+                        }
+                        let bg_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.25);
+                        if !bg_col.is_null() {
+                            set_ptr(m, sel_registerName(c"setBackgroundColor:".as_ptr()), bg_col);
+                            CFRelease(bg_col);
+                        }
+                        call_bool(m, sel_registerName(c"setHidden:".as_ptr()), 1);
+                        set_ptr(layer, sel_registerName(c"addSublayer:".as_ptr()), m);
+                    }
+                    let ov = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                    if !ov.is_null() {
+                        set_f64(ov, sel_registerName(c"setCornerRadius:".as_ptr()), 12.0);
+                        set_f64(ov, sel_registerName(c"setBorderWidth:".as_ptr()), 1.5);
+                        let bg = CGColorCreateGenericRGB(0.08, 0.09, 0.12, 0.92);
+                        if !bg.is_null() {
+                            set_ptr(ov, sel_registerName(c"setBackgroundColor:".as_ptr()), bg);
+                            CFRelease(bg);
+                        }
+                        let txt = get_layer(ca_text_cls, sel_registerName(c"layer".as_ptr()));
+                        if !txt.is_null() {
+                            set_f64(txt, sel_registerName(c"setFontSize:".as_ptr()), 13.0);
+                            set_f64(
+                                txt,
+                                sel_registerName(c"setContentsScale:".as_ptr()),
+                                win.scale_factor(),
+                            );
+                            if !ns_string_cls.is_null() {
+                                let align = ns_str(
+                                    ns_string_cls,
+                                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                                    c"center".as_ptr(),
+                                );
+                                if !align.is_null() {
+                                    set_ptr(
+                                        txt,
+                                        sel_registerName(c"setAlignmentMode:".as_ptr()),
+                                        align,
+                                    );
+                                }
+                            }
+                            set_ptr(ov, sel_registerName(c"addSublayer:".as_ptr()), txt);
+                        }
+                        let track = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                        if !track.is_null() {
+                            set_f64(track, sel_registerName(c"setCornerRadius:".as_ptr()), 3.0);
+                            let tc = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.16);
+                            if !tc.is_null() {
+                                set_ptr(
+                                    track,
+                                    sel_registerName(c"setBackgroundColor:".as_ptr()),
+                                    tc,
+                                );
+                                CFRelease(tc);
+                            }
+                            set_ptr(ov, sel_registerName(c"addSublayer:".as_ptr()), track);
+                        }
+                        let fill = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                        if !fill.is_null() {
+                            set_f64(fill, sel_registerName(c"setCornerRadius:".as_ptr()), 3.0);
+                            set_ptr(ov, sel_registerName(c"addSublayer:".as_ptr()), fill);
+                        }
+                        call_bool(ov, sel_registerName(c"setHidden:".as_ptr()), 1);
+                        set_ptr(layer, sel_registerName(c"addSublayer:".as_ptr()), ov);
+                    }
+                    sub_count = 2;
+                }
+            }
+            if sub_count >= 2 {
+                let subs = get_layer(layer, sel_registerName(c"sublayers".as_ptr()));
+                let marker_layer = obj_at(subs, sel_registerName(c"objectAtIndex:".as_ptr()), 0);
+                if let Some((nx, ny)) = pinch_marker {
                     call_bool(marker_layer, sel_registerName(c"setHidden:".as_ptr()), 0);
                     let r = 11.0;
                     set_rect(
@@ -1106,11 +1272,126 @@ fn present_nsview_iosurface(
                             },
                         },
                     );
-                }
-                (None, false) => {
+                } else {
                     call_bool(marker_layer, sel_registerName(c"setHidden:".as_ptr()), 1);
                 }
-                (None, true) => {}
+
+                let ov_layer = obj_at(subs, sel_registerName(c"objectAtIndex:".as_ptr()), 1);
+                if let Some(ov_state) = install_overlay {
+                    call_bool(ov_layer, sel_registerName(c"setHidden:".as_ptr()), 0);
+                    let pw = 290.0_f64.min((view_w - 24.0).max(160.0));
+                    let ph = 54.0;
+                    let px = (view_w - pw) * 0.5;
+                    let py = 28.0;
+                    set_rect(
+                        ov_layer,
+                        sel_registerName(c"setFrame:".as_ptr()),
+                        CGRect {
+                            origin: CGPoint { x: px, y: py },
+                            size: CGSize {
+                                width: pw,
+                                height: ph,
+                            },
+                        },
+                    );
+                    let (label, (r, g, b), bar_x, bar_w) = match ov_state {
+                        InstallOverlay::Installing { label, phase } => {
+                            let track_w = pw - 32.0;
+                            let bw = 84.0_f64.min(track_w * 0.4);
+                            let t = if *phase < 0.5 {
+                                *phase * 2.0
+                            } else {
+                                (1.0 - *phase) * 2.0
+                            };
+                            (
+                                label.as_str(),
+                                (0.0, 0.9, 1.0),
+                                16.0 + t * (track_w - bw),
+                                bw,
+                            )
+                        }
+                        InstallOverlay::Success { label } => {
+                            (label.as_str(), (0.13, 0.77, 0.37), 16.0, pw - 32.0)
+                        }
+                        InstallOverlay::Error { label } => {
+                            (label.as_str(), (0.94, 0.27, 0.27), 16.0, pw - 32.0)
+                        }
+                    };
+                    let bcol = CGColorCreateGenericRGB(r, g, b, 0.9);
+                    if !bcol.is_null() {
+                        set_ptr(
+                            ov_layer,
+                            sel_registerName(c"setBorderColor:".as_ptr()),
+                            bcol,
+                        );
+                        CFRelease(bcol);
+                    }
+                    let ov_subs = get_layer(ov_layer, sel_registerName(c"sublayers".as_ptr()));
+                    if !ov_subs.is_null()
+                        && count_fn(ov_subs, sel_registerName(c"count".as_ptr())) >= 3
+                    {
+                        let txt = obj_at(ov_subs, sel_registerName(c"objectAtIndex:".as_ptr()), 0);
+                        let track =
+                            obj_at(ov_subs, sel_registerName(c"objectAtIndex:".as_ptr()), 1);
+                        let fill = obj_at(ov_subs, sel_registerName(c"objectAtIndex:".as_ptr()), 2);
+                        set_rect(
+                            txt,
+                            sel_registerName(c"setFrame:".as_ptr()),
+                            CGRect {
+                                origin: CGPoint { x: 12.0, y: 24.0 },
+                                size: CGSize {
+                                    width: pw - 24.0,
+                                    height: 20.0,
+                                },
+                            },
+                        );
+                        if !ns_string_cls.is_null() {
+                            if let Ok(c_lbl) = std::ffi::CString::new(label) {
+                                let s_obj = ns_str(
+                                    ns_string_cls,
+                                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                                    c_lbl.as_ptr(),
+                                );
+                                if !s_obj.is_null() {
+                                    set_ptr(txt, sel_registerName(c"setString:".as_ptr()), s_obj);
+                                }
+                            }
+                        }
+                        set_rect(
+                            track,
+                            sel_registerName(c"setFrame:".as_ptr()),
+                            CGRect {
+                                origin: CGPoint { x: 16.0, y: 12.0 },
+                                size: CGSize {
+                                    width: pw - 32.0,
+                                    height: 6.0,
+                                },
+                            },
+                        );
+                        set_rect(
+                            fill,
+                            sel_registerName(c"setFrame:".as_ptr()),
+                            CGRect {
+                                origin: CGPoint { x: bar_x, y: 12.0 },
+                                size: CGSize {
+                                    width: bar_w,
+                                    height: 6.0,
+                                },
+                            },
+                        );
+                        let fcol = CGColorCreateGenericRGB(r, g, b, 1.0);
+                        if !fcol.is_null() {
+                            set_ptr(
+                                fill,
+                                sel_registerName(c"setBackgroundColor:".as_ptr()),
+                                fcol,
+                            );
+                            CFRelease(fcol);
+                        }
+                    }
+                } else {
+                    call_bool(ov_layer, sel_registerName(c"setHidden:".as_ptr()), 1);
+                }
             }
         }
         if !ca_tx.is_null() {

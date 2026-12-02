@@ -1212,14 +1212,14 @@ fn handle_clipboard_paste(sink: &WindowDisplaySink) {
 fn handle_dropped_file(path: &std::path::Path, sink: &WindowDisplaySink) {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     if !is_apk_file(path) {
-        sink.set_status_banner(format!("Rejected non-APK: {name}"));
+        sink.set_install_error(&format!("Rejected non-APK: {name}"));
         return;
     }
     let Some(adb) = find_adb_binary() else {
-        sink.set_status_banner("Install failed: adb not found");
+        sink.set_install_error("Install failed: adb not found");
         return;
     };
-    sink.set_status_banner(format!("Installing {name}..."));
+    sink.set_install_installing(name);
     let _ = Command::new(&adb)
         .args(["connect", "127.0.0.1:5555"])
         .output();
@@ -1228,7 +1228,7 @@ fn handle_dropped_file(path: &std::path::Path, sink: &WindowDisplaySink) {
         .arg(path)
         .output()
     {
-        Ok(o) if o.status.success() => sink.set_status_banner(format!("Installed {name}")),
+        Ok(o) if o.status.success() => sink.set_install_success(name),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
             let out = String::from_utf8_lossy(&o.stdout);
@@ -1237,9 +1237,9 @@ fn handle_dropped_file(path: &std::path::Path, sink: &WindowDisplaySink) {
                 .chain(out.lines())
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("adb install error");
-            sink.set_status_banner(format!("Install failed: {line}"));
+            sink.set_install_error(&format!("Install failed: {line}"));
         }
-        Err(e) => sink.set_status_banner(format!("Install failed: {e}")),
+        Err(e) => sink.set_install_error(&format!("Install failed: {e}")),
     }
 }
 
