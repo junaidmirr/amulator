@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use amulator_audio::{
+    Ac97Pci, HostAudio, AC97_DEFAULT_NABM_BASE, AC97_DEFAULT_NAM_BASE, AC97_NABM_BAR_SIZE,
+    AC97_NAM_BAR_SIZE,
+};
 use amulator_devices::snapshot::{
     decode_container, encode_container, OwnedSection, Snapshot, SnapshotError, SnapshotReader,
     SnapshotWriter, FLAG_ZSTD_RAM,
@@ -99,6 +103,7 @@ pub struct BootConfig {
     pub control_socket: Option<PathBuf>,
     pub restore_from: Option<PathBuf>,
     pub verify_images: bool,
+    pub enable_mic: bool,
 }
 
 impl Default for BootConfig {
@@ -117,6 +122,7 @@ impl Default for BootConfig {
             control_socket: None,
             restore_from: None,
             verify_images: false,
+            enable_mic: false,
         }
     }
 }
@@ -130,6 +136,8 @@ struct PlatformDevices {
     lapic: Arc<Mutex<LapicCluster>>,
     pci: Arc<Mutex<PciHostBridge>>,
     virtio_devs: Vec<(u8, Arc<Mutex<dyn VirtioTransport>>)>,
+    ac97: Option<Arc<Mutex<Ac97Pci>>>,
+    audio_host: Option<Arc<HostAudio>>,
     event_loop: Option<Arc<EventLoop>>,
 }
 
@@ -161,6 +169,8 @@ impl PlatformDevices {
             lapic,
             pci,
             virtio_devs: Vec::new(),
+            ac97: None,
+            audio_host: None,
             event_loop: None,
         }
     }
@@ -202,6 +212,11 @@ impl PlatformDevices {
             for (irq, dev) in &self.virtio_devs {
                 if dev.lock().unwrap().poll_irq() {
                     self.pic.lock().unwrap().raise_irq(*irq);
+                }
+            }
+            if let Some(ref ac97) = self.ac97 {
+                if let Some(irq) = ac97.lock().unwrap().poll_irq() {
+                    self.pic.lock().unwrap().raise_irq(irq);
                 }
             }
 
@@ -745,36 +760,60 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         register_virtio(3 + idx as u8, mmio_addr, bar0, irq, Box::new(blk));
     }
 
+    let host_audio = if effective_config.transport == TransportKind::Pci {
+        Some(HostAudio::open(effective_config.enable_mic))
+    } else {
+        None
+    };
+
     if let Some(sink) = display_sink {
         let base_slot = 3 + effective_config.disks.len() as u8;
         let base_mmio = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
         let base_bar = VIRTIO_PCI_BAR_BASE + (effective_config.disks.len() as u32 + 2) * 0x1000;
-        register_virtio(
-            base_slot,
-            base_mmio,
-            base_bar,
-            12,
-            Box::new(VirtioGpu::new_with_options(
-                mem.mmap(),
-                effective_config.display_width,
-                effective_config.display_height,
-                sink,
-                effective_config.gpu_mode,
-                Some(waker_fn.clone()),
-                effective_config.gpu_trace.as_deref(),
-            )),
+        let gpu = VirtioGpu::new_with_options(
+            mem.mmap(),
+            effective_config.display_width,
+            effective_config.display_height,
+            sink,
+            effective_config.gpu_mode,
+            Some(waker_fn.clone()),
+            effective_config.gpu_trace.as_deref(),
         );
+        let gpu_rotate = gpu.rotate_handle();
+        register_virtio(base_slot, base_mmio, base_bar, 12, Box::new(gpu));
         let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);
         let tablet = VirtioInput::new(mem.mmap(), InputKind::Tablet);
+        let multitouch = VirtioInput::new(mem.mmap(), InputKind::MultiTouch);
         if let Some(rx_ev) = input_rx {
             let kbd_h = kbd.event_handle(waker_fn.clone());
             let tab_h = tablet.event_handle(waker_fn.clone());
+            let mt_h = multitouch.event_handle(waker_fn.clone());
+            let audio_h = host_audio.clone();
             std::thread::Builder::new()
                 .name("amulator-input".to_string())
                 .spawn(move || {
                     while let Ok(ev) = rx_ev.recv() {
-                        kbd_h.push(ev);
-                        tab_h.push(ev);
+                        match ev {
+                            DisplayInputEvent::Key { .. } => kbd_h.push(ev),
+                            DisplayInputEvent::Touch { .. } => mt_h.push(ev),
+                            DisplayInputEvent::Rotate { .. } => gpu_rotate.trigger(),
+                            DisplayInputEvent::ToggleMute => {
+                                if let Some(ref ha) = audio_h {
+                                    ha.toggle_mute();
+                                }
+                            }
+                            DisplayInputEvent::PointerMove { .. }
+                            | DisplayInputEvent::PointerButton { .. } => {
+                                // Keep tablet as fallback when multitouch isn't handling Touch events.
+                                let _ = &tab_h;
+                            }
+                            DisplayInputEvent::Power
+                            | DisplayInputEvent::Recents
+                            | DisplayInputEvent::PasteClipboard
+                            | DisplayInputEvent::DropFile(_)
+                            | DisplayInputEvent::SaveSettings(_)
+                            | DisplayInputEvent::RestartEmulator => {}
+                        }
                     }
                 })
                 .map_err(VmmError::Alloc)?;
@@ -793,6 +832,31 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             15,
             Box::new(tablet),
         );
+        register_virtio(
+            base_slot + 4, // slot 8 is reserved for AC97 PCI
+            base_mmio + 0x3000,
+            base_bar + 0x3000,
+            9,
+            Box::new(multitouch),
+        );
+    }
+
+    if let Some(ha) = host_audio {
+        let ac97 = Arc::new(Mutex::new(Ac97Pci::new(
+            mem.mmap(),
+            ha.clone(),
+            AC97_DEFAULT_NAM_BASE,
+            AC97_DEFAULT_NABM_BASE,
+            11,
+            Some(waker_fn.clone()),
+        )));
+        devs.pci.lock().unwrap().add_device(8, ac97.clone());
+        devs.bus
+            .register_pio(AC97_DEFAULT_NAM_BASE, AC97_NAM_BAR_SIZE, ac97.clone());
+        devs.bus
+            .register_pio(AC97_DEFAULT_NABM_BASE, AC97_NABM_BAR_SIZE, ac97.clone());
+        devs.ac97 = Some(ac97);
+        devs.audio_host = Some(ha);
     }
 
     if let Some(ref snap) = loaded_snap {
@@ -923,6 +987,21 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         res
     })?;
 
+    if print_stats {
+        if let Some(ref audio) = devs.audio_host {
+            let s = audio.stats();
+            eprintln!(
+                "[audio] playback_samples={} peak_abs={} underruns={} overruns={} capture_samples={} capture_underruns={} capture_overruns={}",
+                s.playback_samples,
+                s.playback_peak_abs,
+                s.playback_underruns,
+                s.playback_overruns,
+                s.capture_samples,
+                s.capture_underruns,
+                s.capture_overruns
+            );
+        }
+    }
     drop(vcpu);
     vm.into_inner()
         .unwrap()
@@ -1014,6 +1093,7 @@ struct LoadedSnapshot {
     pci_payload: Vec<u8>,
     lapic_payload: Vec<u8>,
     vdev_payload: Vec<u8>,
+    ac97_payload: Option<Vec<u8>>,
 }
 
 fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedSnapshot> {
@@ -1122,6 +1202,7 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
         pci_payload: dec.find(*b"PCI0")?.payload.to_vec(),
         lapic_payload: dec.find(*b"LAPI")?.payload.to_vec(),
         vdev_payload: dec.find(*b"VDEV")?.payload.to_vec(),
+        ac97_payload: dec.find(*b"AC97").ok().map(|s| s.payload.to_vec()),
     })
 }
 
@@ -1165,6 +1246,11 @@ fn apply_loaded_snapshot(devs: &PlatformDevices, snap: &LoadedSnapshot) -> Resul
         dev_guard.on_post_restore();
     }
     vr.finish()?;
+    if let (Some(ref ac97), Some(ref payload)) = (&devs.ac97, &snap.ac97_payload) {
+        let mut ar = SnapshotReader::new(payload);
+        ac97.lock().unwrap().restore_state(&mut ar, 1)?;
+        ar.finish()?;
+    }
     Ok(())
 }
 
@@ -1277,7 +1363,7 @@ fn save_vm_snapshot(
         has_display: true,
         gpu_mode: 0,
     });
-    let sections = vec![
+    let mut sections = vec![
         OwnedSection {
             tag: *b"VMM0",
             version: 1,
@@ -1334,6 +1420,18 @@ fn save_vm_snapshot(
             payload: encode_net_meta(&config.net_forwards),
         },
     ];
+    if let Some(ref ac97) = devs.ac97 {
+        let mut ac97_w = SnapshotWriter::new();
+        ac97.lock()
+            .unwrap()
+            .save_state(&mut ac97_w)
+            .map_err(|e| e.to_string())?;
+        sections.push(OwnedSection {
+            tag: *b"AC97",
+            version: 1,
+            payload: ac97_w.into_vec(),
+        });
+    }
     let flags = if use_zstd { FLAG_ZSTD_RAM } else { 0 };
     let container =
         encode_container(flags, mem.size() as u64, &sections).map_err(|e| e.to_string())?;

@@ -32,5 +32,10 @@
    - `VirtioGpu` (called from vCPU VM-exit threads) validates all guest sizes, resource IDs, context IDs, and iovec bounds up front, then sends commands to the render thread over a bounded `std::sync::mpsc` channel.
    - Commands with `VIRTIO_GPU_FLAG_FENCE` are held pending in `VirtioGpu` and are only completed in the used ring when `virglrenderer`'s `write_fence` callback fires on the render thread and kicks the vCPU via `VcpuWakeGate`. A lightweight poll timer ensures `virgl_renderer_poll()` drains completed GL fences even while vCPUs are halted.
 
-7. **`amulator-cli` (CLI)**
-   - `amulator doctor`, `amulator run-test`, and `amulator boot --kernel ... [--initrd ...] [--disk ...] [--ro] [--ram 512M] [--forward tcp:5555-:5555] [--transport mmio|pci] [--cpus 2] [--gpu software|virgl] [--cmdline "..."]`.
+7. **`amulator-audio` (Intel AC97 PCI + CoreAudio)**
+   - `Ac97Pci` (`0x8086:0x2415`, NAM + NABM PIO BARs, 32-entry BDL validation against guest RAM, IOC/BUP/LVI, CIV/PICB position reporting, `Snapshot` support).
+   - `HostAudio` (`cpal` CoreAudio) uses a lock-free SPSC ring buffer and `Condvar` pacing thread so vCPU threads never block on audio callbacks. `--mic` enables host microphone capture (requires macOS Microphone permission).
+
+8. **`amulator-cli` (CLI & Window)**
+   - `amulator run`, `amulator boot`, `amulator snapshot`, `amulator doctor`, `amulator run-test`.
+   - Windowed UX: aspect-preserving resizable scaling (`--scale`), `Option+drag` multi-touch pinch, `Cmd+Left/Right` rotation (`VIRTIO_GPU_EVENT_DISPLAY`), `Cmd+V` host-to-guest clipboard paste, and `.apk` drag-and-drop install via ADB.

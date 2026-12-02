@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+amulator-audio.workspace = true
 amulator-devices.workspace = true
 amulator-display.workspace = true
 amulator-hv.workspace = true

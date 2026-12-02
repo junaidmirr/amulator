@@ -1,0 +1,11 @@
+[package]
+name = "amulator-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+amulator-devices = { path = "../amulator-devices" }
+cpal = "0.18"
+tracing = { workspace = true }
+vm-memory = { workspace = true }

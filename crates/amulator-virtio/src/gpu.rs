@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,6 +23,7 @@ const QUEUE_MAX_SIZES: &[u16] = &[64, 16]; // 0 = controlq, 1 = cursorq
 
 const VIRTIO_GPU_F_VIRGL: u64 = 1 << 0;
 const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
+const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
 
 const MAX_DIM: u32 = 4096;
 const MAX_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -89,6 +91,23 @@ struct PendingFence {
     written: u32,
 }
 
+/// Handle for triggering a host-initiated display rotation.
+#[derive(Clone)]
+pub struct GpuRotateHandle {
+    pending: Arc<AtomicBool>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl GpuRotateHandle {
+    /// Swaps guest display dimensions on the next device poll and raises `VIRTIO_GPU_EVENT_DISPLAY`.
+    pub fn trigger(&self) {
+        self.pending.store(true, Ordering::Release);
+        if let Some(ref waker) = self.waker {
+            waker();
+        }
+    }
+}
+
 /// VirtIO GPU device (`virtio-gpu`, device ID 16) supporting 2D software mode and 3D VirGL mode.
 pub struct VirtioGpu {
     mem: Arc<GuestMemoryMmap>,
@@ -104,6 +123,9 @@ pub struct VirtioGpu {
     xrgb_scratch: Vec<u32>,
     completed_fences: Arc<Mutex<VecDeque<u32>>>,
     pending_fences: VecDeque<PendingFence>,
+    events_read: u32,
+    pending_rotate: Arc<AtomicBool>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
     trace: Option<Arc<Mutex<std::fs::File>>>,
     trace_t0: Instant,
 }
@@ -149,7 +171,7 @@ impl VirtioGpu {
         let completed_fences = Arc::new(Mutex::new(VecDeque::new()));
         let (actual_mode, virgl) = if mode.is_virgl() {
             let cf = completed_fences.clone();
-            let w = waker;
+            let w = waker.clone();
             let tf = trace.clone();
             let cb: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |fence_id| {
                 if let Some(ref f) = tf {
@@ -216,8 +238,19 @@ impl VirtioGpu {
             xrgb_scratch: Vec::new(),
             completed_fences,
             pending_fences: VecDeque::new(),
+            events_read: 0,
+            pending_rotate: Arc::new(AtomicBool::new(false)),
+            waker,
             trace,
             trace_t0,
+        }
+    }
+
+    /// Returns a handle to trigger host-initiated display rotation.
+    pub fn rotate_handle(&self) -> GpuRotateHandle {
+        GpuRotateHandle {
+            pending: self.pending_rotate.clone(),
+            waker: self.waker.clone(),
         }
     }
 
@@ -751,6 +784,7 @@ impl VirtioDevice for VirtioGpu {
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let mut cfg = [0u8; 16];
+        cfg[0..4].copy_from_slice(&self.events_read.to_le_bytes());
         cfg[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts = 1
         if self.mode.is_virgl() {
             cfg[12..16].copy_from_slice(&2u32.to_le_bytes()); // num_capsets = 2
@@ -759,6 +793,18 @@ impl VirtioDevice for VirtioGpu {
             let idx = offset.saturating_add(i as u64) as usize;
             *byte = cfg.get(idx).copied().unwrap_or(0);
         }
+    }
+
+    fn write_config(&mut self, offset: u64, data: &[u8]) {
+        let mut clear_bytes = [0u8; 4];
+        for (i, &byte) in data.iter().enumerate() {
+            let idx = offset.saturating_add(i as u64);
+            if (4..8).contains(&idx) {
+                clear_bytes[(idx - 4) as usize] = byte;
+            }
+        }
+        let clear_mask = u32::from_le_bytes(clear_bytes);
+        self.events_read &= !clear_mask;
     }
 
     fn queue_notify(&mut self, queue_idx: usize, queues: &mut [VirtQueue]) -> bool {
@@ -849,12 +895,24 @@ impl VirtioDevice for VirtioGpu {
         raised
     }
 
+    fn poll_config_irq(&mut self) -> bool {
+        if self.pending_rotate.swap(false, Ordering::AcqRel) {
+            std::mem::swap(&mut self.width, &mut self.height);
+            self.scanout_rect = (self.width, self.height);
+            self.events_read |= VIRTIO_GPU_EVENT_DISPLAY;
+            return true;
+        }
+        false
+    }
+
     fn reset(&mut self) {
         self.resources.clear();
         self.virgl_res_dims.clear();
         self.scanout_resource = None;
         self.pending_fences.clear();
         self.completed_fences.lock().unwrap().clear();
+        self.events_read = 0;
+        self.pending_rotate.store(false, Ordering::Release);
     }
 
     fn prepare_snapshot(&mut self, _queues: &mut [VirtQueue]) -> SnapResult<()> {
@@ -1392,5 +1450,48 @@ mod tests {
             send_cmd(&mut gpu, &mut queues, &mem, 2, &bad_destroy, 24),
             RESP_ERR_INVALID_CONTEXT_ID
         );
+    }
+
+    #[test]
+    fn gpu_rotate_swaps_dimensions_and_raises_display_event() {
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4_0000)]).unwrap());
+        let sink = Arc::new(HeadlessDisplay::new());
+        let mut gpu = VirtioGpu::new(mem.clone(), 1080, 1920, sink);
+        let rotate = gpu.rotate_handle();
+
+        assert!(!gpu.poll_config_irq());
+        rotate.trigger();
+        assert!(gpu.poll_config_irq());
+        assert!(!gpu.poll_config_irq());
+
+        let mut cfg = [0u8; 4];
+        gpu.read_config(0, &mut cfg);
+        assert_eq!(u32::from_le_bytes(cfg), VIRTIO_GPU_EVENT_DISPLAY);
+
+        let mut q = VirtQueue::new(64);
+        q.size = 16;
+        q.desc_addr = 0x1000;
+        q.avail_addr = 0x2000;
+        q.used_addr = 0x3000;
+        q.ready = true;
+        let mut queues = [q, VirtQueue::new(16)];
+
+        let mut info = [0u8; 24];
+        info[0..4].copy_from_slice(&CMD_GET_DISPLAY_INFO.to_le_bytes());
+        assert_eq!(
+            send_cmd(&mut gpu, &mut queues, &mem, 0, &info, 24 + 16 * 24),
+            RESP_OK_DISPLAY_INFO
+        );
+        let mut payload = [0u8; 16];
+        mem.read_slice(&mut payload, GuestAddress(0x7000 + 24))
+            .unwrap();
+        let w = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+        let h = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+        assert_eq!((w, h), (1920, 1080));
+
+        // Clear events_read via events_clear at offset 4
+        gpu.write_config(4, &VIRTIO_GPU_EVENT_DISPLAY.to_le_bytes());
+        gpu.read_config(0, &mut cfg);
+        assert_eq!(u32::from_le_bytes(cfg), 0);
     }
 }

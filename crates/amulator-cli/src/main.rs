@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use amulator_display::{
-    run_window_loop, DisplayInputEvent, DisplaySink, HeadlessDisplay, WindowDisplaySink,
+    run_window_loop_with_settings, DisplayInputEvent, DisplaySink, EmulatorSettings,
+    HeadlessDisplay, WindowDisplaySink,
 };
 use amulator_hv::{HvfHypervisor, Hypervisor};
 use amulator_net::PortForward;
@@ -89,6 +90,12 @@ struct BootArgs {
     /// Force full SHA-256 verification of base disk images (bypassing the sidecar cache).
     #[arg(long)]
     verify_images: bool,
+    /// Enable host microphone capture (prompts for macOS Microphone permission).
+    #[arg(long)]
+    mic: bool,
+    /// Initial window scale factor (e.g. 0.5 or 1.0).
+    #[arg(long)]
+    scale: Option<f32>,
 }
 
 #[derive(clap::Args)]
@@ -106,8 +113,8 @@ struct RunArgs {
     #[arg(long)]
     cpus: Option<u8>,
     /// Guest RAM size (e.g. 2G).
-    #[arg(long, default_value = "2G")]
-    ram: String,
+    #[arg(long)]
+    ram: Option<String>,
     /// Run without opening a GUI window.
     #[arg(long)]
     headless: bool,
@@ -126,6 +133,12 @@ struct RunArgs {
     /// Force full SHA-256 verification of base disk images (bypassing the sidecar cache).
     #[arg(long)]
     verify_images: bool,
+    /// Enable host microphone capture (prompts for macOS Microphone permission).
+    #[arg(long)]
+    mic: bool,
+    /// Initial window scale factor (e.g. 0.5 or 1.0).
+    #[arg(long)]
+    scale: Option<f32>,
 }
 
 #[derive(Subcommand)]
@@ -501,11 +514,22 @@ fn run_android(args: RunArgs) -> Result<()> {
         args.forwards
     };
 
+    let saved = EmulatorSettings::load_or_default();
+    let ram = args.ram.unwrap_or_else(|| saved.ram.clone());
+    let cpus = args.cpus.or(Some(saved.cpus));
+    let scale = args.scale.or(Some(saved.scale));
+    let mic = args.mic || saved.mic;
+    let display = saved.display.clone();
+
     let use_restore = !args.cold && args.quick && default_snap.join("state.amsnap").exists();
     let gpu_choice = match args.gpu {
         Some(g) => g,
         None if args.quick => {
             println!("[gpu] using software (2D) because --quick was requested (snapshots require software GPU)");
+            GpuArg::Software
+        }
+        None if saved.gpu == "software" => {
+            println!("[gpu] using software (2D) from saved settings");
             GpuArg::Software
         }
         None => {
@@ -531,11 +555,11 @@ fn run_android(args: RunArgs) -> Result<()> {
                 dir.join("data.img").to_string_lossy().into_owned(),
             ],
             ro: false,
-            ram: args.ram,
+            ram,
             forwards,
             transport: TransportArg::Pci,
-            cpus: args.cpus,
-            display: "1080x1920".to_string(),
+            cpus,
+            display,
             gpu: Some(gpu_choice),
             gpu_trace: None,
             gpu_debug_overlay: false,
@@ -548,6 +572,8 @@ fn run_android(args: RunArgs) -> Result<()> {
             restore: Some(default_snap),
             quick: args.quick,
             verify_images: args.verify_images,
+            mic,
+            scale,
         });
     }
 
@@ -610,11 +636,11 @@ fn run_android(args: RunArgs) -> Result<()> {
             dir.join("data.img").to_string_lossy().into_owned(),
         ],
         ro: false,
-        ram: args.ram,
+        ram,
         forwards,
         transport: TransportArg::Pci,
-        cpus: args.cpus,
-        display: "1080x1920".to_string(),
+        cpus,
+        display: display.clone(),
         gpu: Some(gpu_choice),
         gpu_trace: None,
         gpu_debug_overlay: false,
@@ -623,12 +649,14 @@ fn run_android(args: RunArgs) -> Result<()> {
         exec: None,
         script: None,
         cmdline: format!(
-            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 quiet mitigations=off tsc=reliable"
+            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 video={display} quiet mitigations=off tsc=reliable"
         ),
         control: Some(args.control),
         restore: None,
         quick: args.quick,
         verify_images: args.verify_images,
+        mic,
+        scale,
     });
     stop_saver.store(true, Ordering::Release);
     if let Some(h) = saver_handle {
@@ -783,6 +811,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
         control_socket: args.control.clone(),
         restore_from,
         verify_images: args.verify_images,
+        enable_mic: args.mic,
     };
 
     let exec_script = if let Some(ref p) = args.script {
@@ -868,13 +897,62 @@ fn run_boot(args: BootArgs) -> Result<()> {
             res
         })?;
 
-    run_window_loop(
+    let banner_sink = sink.clone();
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    let restart_flag = restart_requested.clone();
+    let restart_sock = args.control.clone();
+    let mut settings = EmulatorSettings::load_or_default();
+    if let Some(s) = args.scale {
+        settings.scale = s;
+    }
+    settings.display = args.display.clone();
+    if let Some(c) = args.cpus {
+        settings.cpus = c;
+    }
+    settings.ram = args.ram.clone();
+    settings.mic = args.mic;
+    if let Some(g) = args.gpu {
+        settings.gpu = match g {
+            GpuArg::Software => "software",
+            GpuArg::Virgl | GpuArg::VirglCgl => "virgl",
+        }
+        .to_string();
+    }
+    run_window_loop_with_settings(
         "Amulator",
         display_width,
         display_height,
+        args.scale,
+        settings,
         sink.clone(),
-        move |ev| {
-            let _ = input_tx.send(ev);
+        move |ev| match ev {
+            DisplayInputEvent::PasteClipboard => {
+                let b = banner_sink.clone();
+                std::thread::spawn(move || handle_clipboard_paste(&b));
+            }
+            DisplayInputEvent::Power => {
+                std::thread::spawn(|| send_adb_keyevent("26"));
+            }
+            DisplayInputEvent::Recents => {
+                std::thread::spawn(|| send_adb_keyevent("KEYCODE_APP_SWITCH"));
+            }
+            DisplayInputEvent::DropFile(path) => {
+                let b = banner_sink.clone();
+                std::thread::spawn(move || handle_dropped_file(&path, &b));
+            }
+            DisplayInputEvent::SaveSettings(_) => {}
+            DisplayInputEvent::RestartEmulator => {
+                restart_flag.store(true, Ordering::Release);
+                if let Some(ref sock) = restart_sock {
+                    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) {
+                        let _ = stream.write_all(b"quit\n");
+                    }
+                }
+                banner_sink.request_quit();
+            }
+            other => {
+                let _ = input_tx.send(other);
+            }
         },
     )
     .map_err(|e| anyhow::anyhow!("display window error: {e}"))?;
@@ -888,6 +966,13 @@ fn run_boot(args: BootArgs) -> Result<()> {
             sink.iosurface_frame_count(),
             sink.xrgb_frame_count()
         );
+    }
+    if restart_requested.load(Ordering::Acquire) {
+        if let Ok(exe) = std::env::current_exe() {
+            use std::os::unix::process::CommandExt;
+            let err = Command::new(exe).args(std::env::args_os().skip(1)).exec();
+            eprintln!("[amulator] restart failed: {err}");
+        }
     }
     Ok(())
 }
@@ -1045,5 +1130,144 @@ impl io::Write for ConsoleObserver {
 
     fn flush(&mut self) -> io::Result<()> {
         io::stdout().lock().flush()
+    }
+}
+
+fn is_apk_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+}
+
+fn escape_adb_input_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => out.push_str("%s"),
+            '\'' => out.push_str("'\\''"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => {}
+        }
+        if out.len() >= 4096 {
+            break;
+        }
+    }
+    out
+}
+
+fn send_adb_keyevent(keycode: &str) {
+    let Some(adb) = find_adb_binary() else {
+        return;
+    };
+    let _ = Command::new(&adb)
+        .args(["connect", "127.0.0.1:5555"])
+        .output();
+    let _ = Command::new(&adb)
+        .args([
+            "-s",
+            "127.0.0.1:5555",
+            "shell",
+            "input",
+            "keyevent",
+            keycode,
+        ])
+        .output();
+}
+
+fn handle_clipboard_paste(sink: &WindowDisplaySink) {
+    let Some(adb) = find_adb_binary() else {
+        sink.set_status_banner("Paste failed: adb not found");
+        return;
+    };
+    let Ok(pb) = Command::new("pbpaste").output() else {
+        sink.set_status_banner("Paste failed: pbpaste error");
+        return;
+    };
+    let raw = String::from_utf8_lossy(&pb.stdout);
+    let escaped = escape_adb_input_text(&raw);
+    if escaped.is_empty() {
+        sink.set_status_banner("Clipboard empty (ASCII only)");
+        return;
+    }
+    let _ = Command::new(&adb)
+        .args(["connect", "127.0.0.1:5555"])
+        .output();
+    let cmd = format!("input text '{escaped}'");
+    match Command::new(&adb)
+        .args(["-s", "127.0.0.1:5555", "shell", &cmd])
+        .output()
+    {
+        Ok(o) if o.status.success() => sink.set_status_banner("Clipboard pasted"),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let line = err.lines().next().unwrap_or("adb error");
+            sink.set_status_banner(format!("Paste failed: {line}"));
+        }
+        Err(e) => sink.set_status_banner(format!("Paste failed: {e}")),
+    }
+}
+
+fn handle_dropped_file(path: &std::path::Path, sink: &WindowDisplaySink) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    if !is_apk_file(path) {
+        sink.set_install_error(&format!("Rejected non-APK: {name}"));
+        return;
+    }
+    let Some(adb) = find_adb_binary() else {
+        sink.set_install_error("Install failed: adb not found");
+        return;
+    };
+    sink.set_install_installing(name);
+    let _ = Command::new(&adb)
+        .args(["connect", "127.0.0.1:5555"])
+        .output();
+    match Command::new(&adb)
+        .args(["-s", "127.0.0.1:5555", "install", "-r"])
+        .arg(path)
+        .output()
+    {
+        Ok(o) if o.status.success() => sink.set_install_success(name),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let out = String::from_utf8_lossy(&o.stdout);
+            let line = err
+                .lines()
+                .chain(out.lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("adb install error");
+            sink.set_install_error(&format!("Install failed: {line}"));
+        }
+        Err(e) => sink.set_install_error(&format!("Install failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_adb_input_neutralizes_shell_metachars() {
+        assert_eq!(escape_adb_input_text("hello world"), "hello%sworld");
+        assert_eq!(
+            escape_adb_input_text("a'; rm -rf /; $(id) `uname`"),
+            "a'\\'';%srm%s-rf%s/;%s$(id)%s`uname`"
+        );
+        assert_eq!(escape_adb_input_text("hi\n\tthere"), "hi%s%sthere");
+    }
+
+    #[test]
+    fn apk_validation_rejects_non_apk() {
+        let dir = std::env::temp_dir();
+        let txt = dir.join("amulator_test_not_apk.txt");
+        let apk = dir.join("amulator_test_app.APK");
+        std::fs::write(&txt, b"hi").unwrap();
+        std::fs::write(&apk, b"pk").unwrap();
+        assert!(!is_apk_file(&txt));
+        assert!(is_apk_file(&apk));
+        assert!(!is_apk_file(&dir));
+        let _ = std::fs::remove_file(&txt);
+        let _ = std::fs::remove_file(&apk);
     }
 }

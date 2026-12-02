@@ -1649,20 +1649,75 @@ fn hvf_android_20_restore_cycles() {
         return;
     };
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let snap_dir = manifest.join("../../target/bench/snap-fast");
-    let iso_path = manifest.join("../../target/android/android-x86_64-9.0-r2.iso");
-    if !snap_dir.join("state.amsnap").exists() || !iso_path.exists() {
-        eprintln!(
-            "SKIP: target/bench/snap-fast or target/android/android-x86_64-9.0-r2.iso missing"
-        );
-        return;
+    let android_dir = manifest.join("../../target/android");
+    let iso_path = android_dir.join("android-x86_64-9.0-r2.iso");
+    for f in [
+        "kernel",
+        "initrd.img",
+        "android-x86_64-9.0-r2.iso",
+        "data.img",
+    ] {
+        if !android_dir.join(f).exists() {
+            eprintln!("SKIP: missing target/android/{f}");
+            return;
+        }
     }
 
-    let tmp_data = std::env::temp_dir().join(format!(
-        "amulator_20_cycles_data_{}.img",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp_data);
+    let tmp_root = std::env::temp_dir().join(format!("amulator_20_cycles_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let tmp_assets = tmp_root.join("android");
+    let tmp_home = tmp_root.join("home");
+    std::fs::create_dir_all(&tmp_assets).unwrap();
+    std::fs::create_dir_all(&tmp_home).unwrap();
+    for f in ["kernel", "initrd.img", "android-x86_64-9.0-r2.iso"] {
+        std::os::unix::fs::symlink(
+            std::fs::canonicalize(android_dir.join(f)).unwrap(),
+            tmp_assets.join(f),
+        )
+        .unwrap();
+    }
+    std::fs::copy(android_dir.join("data.img"), tmp_assets.join("data.img")).unwrap();
+    let sock = tmp_root.join("ctrl.sock");
+    let adb_dir = adb.parent().map(|p| p.to_path_buf());
+    let path_env = match (adb_dir, std::env::var_os("PATH")) {
+        (Some(d), Some(p)) => format!("{}:{}", d.display(), p.to_string_lossy()),
+        (Some(d), None) => d.display().to_string(),
+        (None, Some(p)) => p.to_string_lossy().into_owned(),
+        (None, None) => String::new(),
+    };
+    let mut saver = std::process::Command::new(&bin)
+        .args([
+            "run",
+            "--quick",
+            "--headless",
+            "--dir",
+            tmp_assets.to_str().unwrap(),
+            "--control",
+            sock.to_str().unwrap(),
+        ])
+        .env("HOME", &tmp_home)
+        .env("PATH", &path_env)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn amulator run to create fresh snapshot");
+    let snap_dir = tmp_home.join(".amulator/snapshots/default");
+    let t_save = std::time::Instant::now();
+    while !snap_dir.join("state.amsnap").exists() && t_save.elapsed().as_secs() < 150 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(
+        snap_dir.join("state.amsnap").exists(),
+        "failed to create fresh Android snapshot within 150s"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&sock) {
+        let _ = writeln!(s, "quit");
+    }
+    let _ = saver.kill();
+    let _ = saver.wait();
+
+    let tmp_data = tmp_root.join("restore_data.img");
     let mut pre_ms_all = Vec::with_capacity(20);
     let mut adb_s_all = Vec::with_capacity(20);
 
@@ -1724,7 +1779,7 @@ fn hvf_android_20_restore_cycles() {
         adb_s_all[10],
         adb_s_all[19],
     );
-    let _ = std::fs::remove_file(&tmp_data);
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
 fn process_cpu_secs() -> f64 {

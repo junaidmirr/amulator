@@ -14,7 +14,9 @@ A fast, lightweight Android and Linux emulator written in Rust, targeting macOS 
 | VirGL 3D GPU via ANGLE Metal + `IOSurface` | **Works** | Zero-copy `CALayer` scanout, `0.00%` median Settings scroll jank at 4 vCPUs |
 | Quick-boot snapshots (`--quick`, `snapshot save/restore`) | **Works** | `~112 ms` first frame, `~0.35 s` ADB ready (20-cycle median) with software 2D GPU |
 | Networking (`libslirp` NAT/DHCP/DNS + `--forward`) | **Works** | Outbound TCP/UDP/ICMP + host port forwarding |
-| Keyboard & tablet input (`virtio-input`) | **Works** | Windowed mouse/touch and keyboard events |
+| Keyboard, tablet & multi-touch (`virtio-input`) | **Works** | Windowed keyboard, multi-touch (`Option+drag` pinch), aspect scaling (`--scale`), `Cmd+Left/Right` rotate |
+| Audio (Intel AC97 `8086:2415` + CoreAudio) | **Works** | Stereo PCM playback (`--mic` for host mic capture; macOS mic permission prompt) |
+| Clipboard & APK drag-and-drop | **Works** | `Cmd+V` host-to-guest paste and `.apk` drag-and-drop install via ADB |
 | VirGL 3D GPU snapshots | **Not yet** | Snapshots require `--gpu software`; `--quick` handles this automatically |
 | Apple Silicon (`arm64`), Linux KVM, Windows WHPX | **Not yet** | Trait boundary exists in `amulator-hv`; HVF `x86_64` only today |
 
@@ -69,7 +71,8 @@ See [`docs/snapshots.md`](docs/snapshots.md) for the snapshot format, `drop_cach
 crates/
 ├── amulator-hv/       # Hypervisor, Vm, Vcpu traits + macOS Hypervisor.framework backend
 ├── amulator-devices/  # Device trait, Bus, 8250 UART, 8259 PIC, 8254 PIT, CMOS/RTC, LAPIC, PCI
-├── amulator-display/  # DisplaySink trait + HeadlessDisplay
+├── amulator-audio/    # Intel AC97 PCI (8086:2415) + lock-free ring + cpal CoreAudio backend
+├── amulator-display/  # DisplaySink trait, winit/softbuffer & macOS IOSurface CALayer window
 ├── amulator-gpu3d/    # Dedicated VirGL render thread, ANGLE Metal EGL, IOSurface scanout
 ├── amulator-net/      # NetBackend trait + libslirp NAT/DHCP/DNS + TCP port forwarding
 ├── amulator-virtio/   # Split virtqueues, MMIO/PCI transports, rng, blk, net, gpu, input
@@ -88,7 +91,7 @@ See [`docs/architecture.md`](docs/architecture.md) for threading and device deta
 ## Roadmap
 
 - VirGL 3D state reset/replay or guest-initiated surface re-creation on snapshot restore
-- Audio (`virtio-snd`) and camera/clipboard integration
+- Camera integration and `virtio-vsock` clipboard sync
 - Linux (`KVM`) and Windows (`WHPX`) backends in `amulator-hv`
 - Apple Silicon (`arm64`) HVF support
 

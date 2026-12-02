@@ -1,9 +1,13 @@
 //! Display sink abstraction and `winit` + `softbuffer` CPU window backend.
 
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[cfg(target_os = "macos")]
+mod macos_ui;
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -20,12 +24,130 @@ pub trait DisplaySink: Send + Sync {
     fn frame_count(&self) -> u64;
 }
 
-/// Input event forwarded from the display window to `virtio-input`.
-#[derive(Debug, Clone, Copy)]
+/// Input event forwarded from the display window to `virtio-input` or host handlers.
+#[derive(Debug, Clone)]
 pub enum DisplayInputEvent {
-    Key { keycode: u16, pressed: bool },
-    PointerMove { x_norm: u16, y_norm: u16 },
-    PointerButton { button: u16, pressed: bool },
+    Key {
+        keycode: u16,
+        pressed: bool,
+    },
+    PointerMove {
+        x_norm: u16,
+        y_norm: u16,
+    },
+    PointerButton {
+        button: u16,
+        pressed: bool,
+    },
+    Touch {
+        slot: u16,
+        tracking_id: i32,
+        x_norm: u16,
+        y_norm: u16,
+        pressure: u16,
+        sync: bool,
+    },
+    Rotate {
+        clockwise: bool,
+    },
+    Power,
+    ToggleMute,
+    Recents,
+    PasteClipboard,
+    DropFile(PathBuf),
+    SaveSettings(EmulatorSettings),
+    RestartEmulator,
+}
+
+/// Persisted emulator settings (`~/.amulator/settings.conf`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmulatorSettings {
+    pub gpu: String,
+    pub display: String,
+    pub scale: f32,
+    pub cpus: u8,
+    pub ram: String,
+    pub mic: bool,
+}
+
+impl Default for EmulatorSettings {
+    fn default() -> Self {
+        Self {
+            gpu: "virgl".to_string(),
+            display: "1080x1920".to_string(),
+            scale: 0.5,
+            cpus: 4,
+            ram: "2G".to_string(),
+            mic: false,
+        }
+    }
+}
+
+impl EmulatorSettings {
+    pub fn path() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".amulator/settings.conf"))
+    }
+
+    pub fn load_or_default() -> Self {
+        let Some(p) = Self::path() else {
+            return Self::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(p) else {
+            return Self::default();
+        };
+        Self::parse(&raw)
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let mut s = Self::default();
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "gpu" if matches!(v, "virgl" | "software") => s.gpu = v.to_string(),
+                "display" if matches!(v, "1080x1920" | "720x1280" | "1920x1080" | "1280x768") => {
+                    s.display = v.to_string()
+                }
+                "scale" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        if (0.25..=4.0).contains(&f) {
+                            s.scale = f;
+                        }
+                    }
+                }
+                "cpus" => {
+                    if let Ok(c) = v.parse::<u8>() {
+                        if (1..=16).contains(&c) {
+                            s.cpus = c;
+                        }
+                    }
+                }
+                "ram" if !v.is_empty() => s.ram = v.to_string(),
+                "mic" => s.mic = matches!(v, "true" | "1"),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn serialize(&self) -> String {
+        format!(
+            "gpu={}\ndisplay={}\nscale={:.2}\ncpus={}\nram={}\nmic={}\n",
+            self.gpu, self.display, self.scale, self.cpus, self.ram, self.mic
+        )
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(p) = Self::path() else {
+            return Ok(());
+        };
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, self.serialize())
+    }
 }
 
 /// Headless sink used by `--headless` and integration tests.
@@ -68,6 +190,19 @@ struct Framebuffer {
     iosurface_id: Option<u32>,
 }
 
+enum InstallState {
+    Installing { label: String, started: Instant },
+    Success { label: String, finished: Instant },
+    Error { label: String, finished: Instant },
+}
+
+#[derive(Debug, Clone)]
+enum InstallOverlay {
+    Installing { label: String, phase: f64 },
+    Success { label: String },
+    Error { label: String },
+}
+
 /// Shared framebuffer + `winit` wakeup proxy.
 pub struct WindowDisplaySink {
     fb: Arc<Mutex<Framebuffer>>,
@@ -75,13 +210,24 @@ pub struct WindowDisplaySink {
     iosurface_frames: AtomicU64,
     xrgb_frames: AtomicU64,
     debug_overlay: AtomicBool,
+    status_banner: Mutex<Option<(String, Instant)>>,
+    install_state: Mutex<Option<InstallState>>,
     proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum UserEvent {
+#[derive(Debug, Clone)]
+pub(crate) enum UserEvent {
     Redraw,
     Quit,
+    Rotate(bool),
+    KeyTap(u16),
+    Power,
+    ToggleMute,
+    Recents,
+    PasteClipboard,
+    ToggleFullscreen,
+    ApplySettings(EmulatorSettings),
+    SaveAndRestart(EmulatorSettings),
 }
 
 impl WindowDisplaySink {
@@ -98,8 +244,72 @@ impl WindowDisplaySink {
             iosurface_frames: AtomicU64::new(0),
             xrgb_frames: AtomicU64::new(0),
             debug_overlay: AtomicBool::new(false),
+            status_banner: Mutex::new(None),
+            install_state: Mutex::new(None),
             proxy: Mutex::new(None),
         })
+    }
+
+    pub fn set_status_banner(&self, msg: impl Into<String>) {
+        *self.status_banner.lock().unwrap() = Some((msg.into(), Instant::now()));
+        if let Some(ref p) = *self.proxy.lock().unwrap() {
+            let _ = p.send_event(UserEvent::Redraw);
+        }
+    }
+
+    pub fn set_install_installing(&self, name: &str) {
+        *self.install_state.lock().unwrap() = Some(InstallState::Installing {
+            label: format!("Installing {name}..."),
+            started: Instant::now(),
+        });
+        self.set_status_banner(format!("Installing {name}..."));
+    }
+
+    pub fn set_install_success(&self, name: &str) {
+        *self.install_state.lock().unwrap() = Some(InstallState::Success {
+            label: format!("Installed {name}"),
+            finished: Instant::now(),
+        });
+        self.set_status_banner(format!("Installed {name}"));
+    }
+
+    pub fn set_install_error(&self, msg: &str) {
+        *self.install_state.lock().unwrap() = Some(InstallState::Error {
+            label: msg.to_string(),
+            finished: Instant::now(),
+        });
+        self.set_status_banner(msg);
+    }
+
+    fn is_installing(&self) -> bool {
+        matches!(
+            *self.install_state.lock().unwrap(),
+            Some(InstallState::Installing { .. })
+        )
+    }
+
+    fn active_install_overlay(&self) -> Option<InstallOverlay> {
+        let mut guard = self.install_state.lock().unwrap();
+        match guard.as_ref()? {
+            InstallState::Installing { label, started } => Some(InstallOverlay::Installing {
+                label: label.clone(),
+                phase: (started.elapsed().as_secs_f64() * 0.9) % 1.0,
+            }),
+            InstallState::Success { label, finished } if finished.elapsed().as_secs_f64() < 2.5 => {
+                Some(InstallOverlay::Success {
+                    label: label.clone(),
+                })
+            }
+            InstallState::Error { label, finished } if finished.elapsed().as_secs_f64() < 3.0 => {
+                Some(InstallOverlay::Error {
+                    label: label.clone(),
+                })
+            }
+            _ => {
+                *guard = None;
+                None
+            }
+        }
     }
 
     pub fn set_debug_overlay(&self, enabled: bool) {
@@ -168,23 +378,72 @@ pub fn run_window_loop<F>(
 where
     F: Fn(DisplayInputEvent) + Send + 'static,
 {
+    run_window_loop_with_scale(title, width, height, None, sink, on_input)
+}
+
+/// Runs the display window event loop with an optional initial window scale factor.
+pub fn run_window_loop_with_scale<F>(
+    title: &str,
+    width: u32,
+    height: u32,
+    scale: Option<f32>,
+    sink: Arc<WindowDisplaySink>,
+    on_input: F,
+) -> Result<(), String>
+where
+    F: Fn(DisplayInputEvent) + Send + 'static,
+{
+    let mut settings = EmulatorSettings::load_or_default();
+    if let Some(s) = scale {
+        settings.scale = s;
+    }
+    run_window_loop_with_settings(title, width, height, scale, settings, sink, on_input)
+}
+
+/// Runs the display window event loop with initial scale and persisted emulator settings.
+pub fn run_window_loop_with_settings<F>(
+    title: &str,
+    width: u32,
+    height: u32,
+    scale: Option<f32>,
+    settings: EmulatorSettings,
+    sink: Arc<WindowDisplaySink>,
+    on_input: F,
+) -> Result<(), String>
+where
+    F: Fn(DisplayInputEvent) + Send + 'static,
+{
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
-    *sink.proxy.lock().unwrap() = Some(event_loop.create_proxy());
+    let proxy = event_loop.create_proxy();
+    *sink.proxy.lock().unwrap() = Some(proxy.clone());
 
     let mut app = App {
         title: title.to_string(),
         init_w: width,
         init_h: height,
+        scale,
+        settings,
+        proxy,
         sink,
         on_input: Box::new(on_input),
         window: None,
         surface: None,
+        #[cfg(target_os = "macos")]
+        toolbar: None,
         win_w: width.max(1),
         win_h: height.max(1),
+        guest_w: width.max(1),
+        guest_h: height.max(1),
         fps_t0: Instant::now(),
         fps_last_frames: 0,
+        alt_held: false,
+        super_held: false,
+        left_pressed: false,
+        pinch_active: false,
+        cursor_x: 16383,
+        cursor_y: 16383,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
@@ -193,14 +452,57 @@ struct App {
     title: String,
     init_w: u32,
     init_h: u32,
+    scale: Option<f32>,
+    settings: EmulatorSettings,
+    proxy: EventLoopProxy<UserEvent>,
     sink: Arc<WindowDisplaySink>,
     on_input: Box<dyn Fn(DisplayInputEvent) + Send>,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    #[cfg(target_os = "macos")]
+    toolbar: Option<macos_ui::MacToolbar>,
     win_w: u32,
     win_h: u32,
+    guest_w: u32,
+    guest_h: u32,
     fps_t0: Instant,
     fps_last_frames: u64,
+    alt_held: bool,
+    super_held: bool,
+    left_pressed: bool,
+    pinch_active: bool,
+    cursor_x: u16,
+    cursor_y: u16,
+}
+
+/// Computes `(ox, oy, rw, rh)` to fit `guest_w x guest_h` inside `win_w x win_h` preserving aspect ratio.
+pub fn aspect_rect(win_w: u32, win_h: u32, guest_w: u32, guest_h: u32) -> (u32, u32, u32, u32) {
+    let ww = win_w.max(1) as u64;
+    let wh = win_h.max(1) as u64;
+    let gw = guest_w.max(1) as u64;
+    let gh = guest_h.max(1) as u64;
+    let (rw, rh) = if ww * gh <= wh * gw {
+        (ww, ((ww * gh) / gw).max(1))
+    } else {
+        (((wh * gw) / gh).max(1), wh)
+    };
+    let ox = (ww.saturating_sub(rw)) / 2;
+    let oy = (wh.saturating_sub(rh)) / 2;
+    (ox as u32, oy as u32, rw as u32, rh as u32)
+}
+
+fn map_cursor_to_guest(
+    px: f64,
+    py: f64,
+    win_w: u32,
+    win_h: u32,
+    guest_w: u32,
+    guest_h: u32,
+) -> (u16, u16) {
+    let (ox, oy, rw, rh) = aspect_rect(win_w, win_h, guest_w, guest_h);
+    let nx = ((px - f64::from(ox)) / f64::from(rw.max(1))).clamp(0.0, 1.0);
+    let ny = ((py - f64::from(oy)) / f64::from(rh.max(1))).clamp(0.0, 1.0);
+    ((nx * 32767.0) as u16, (ny * 32767.0) as u16)
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -208,14 +510,20 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        // Scale down initial window if portrait 1080x1920 exceeds typical laptop screen.
-        let scale = if self.init_h > 960 { 2 } else { 1 };
+        let (logical_w, logical_h) = if let Some(s) = self.scale {
+            let s = s.clamp(0.25, 4.0);
+            (
+                ((self.init_w as f32) * s).round().max(160.0) as u32,
+                ((self.init_h as f32) * s).round().max(160.0) as u32,
+            )
+        } else {
+            // Scale down initial window if portrait 1080x1920 exceeds typical laptop screen.
+            let div = if self.init_h > 960 { 2 } else { 1 };
+            (self.init_w / div, self.init_h / div)
+        };
         let attrs = WindowAttributes::default()
             .with_title(self.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                self.init_w / scale,
-                self.init_h / scale,
-            ));
+            .with_inner_size(winit::dpi::LogicalSize::new(logical_w, logical_h));
         let Ok(win) = event_loop.create_window(attrs) else {
             event_loop.exit();
             return;
@@ -224,6 +532,10 @@ impl ApplicationHandler<UserEvent> for App {
         let size = win.inner_size();
         self.win_w = size.width.max(1);
         self.win_h = size.height.max(1);
+        #[cfg(target_os = "macos")]
+        {
+            self.toolbar = macos_ui::MacToolbar::new(&win, self.proxy.clone(), &self.settings);
+        }
         self.window = Some(win);
     }
 
@@ -235,18 +547,135 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Quit => event_loop.exit(),
+            UserEvent::Rotate(clockwise) => {
+                std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                if let Some(ref win) = self.window {
+                    if win.fullscreen().is_none() {
+                        let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+                            logical.height,
+                            logical.width,
+                        ));
+                    }
+                }
+                (self.on_input)(DisplayInputEvent::Rotate { clockwise });
+            }
+            UserEvent::KeyTap(keycode) => {
+                (self.on_input)(DisplayInputEvent::Key {
+                    keycode,
+                    pressed: true,
+                });
+                (self.on_input)(DisplayInputEvent::Key {
+                    keycode,
+                    pressed: false,
+                });
+            }
+            UserEvent::Power => {
+                (self.on_input)(DisplayInputEvent::Power);
+            }
+            UserEvent::ToggleMute => {
+                (self.on_input)(DisplayInputEvent::ToggleMute);
+            }
+            UserEvent::Recents => {
+                (self.on_input)(DisplayInputEvent::Recents);
+            }
+            UserEvent::PasteClipboard => {
+                (self.on_input)(DisplayInputEvent::PasteClipboard);
+            }
+            UserEvent::ToggleFullscreen => {
+                if let Some(ref win) = self.window {
+                    let next = if win.fullscreen().is_some() {
+                        None
+                    } else {
+                        Some(winit::window::Fullscreen::Borderless(None))
+                    };
+                    win.set_fullscreen(next);
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref mut tb) = self.toolbar {
+                        tb.sync_to_window(win);
+                    }
+                }
+            }
+            UserEvent::ApplySettings(new_settings) => {
+                let needs_restart = new_settings.gpu != self.settings.gpu
+                    || new_settings.display != self.settings.display
+                    || new_settings.cpus != self.settings.cpus
+                    || new_settings.ram != self.settings.ram
+                    || new_settings.mic != self.settings.mic;
+                let s = new_settings.scale.clamp(0.25, 4.0);
+                self.settings = new_settings.clone();
+                let _ = new_settings.save();
+                if let Some(ref win) = self.window {
+                    if win.fullscreen().is_none() {
+                        let lw = ((self.guest_w as f32) * s).round().max(160.0) as u32;
+                        let lh = ((self.guest_h as f32) * s).round().max(160.0) as u32;
+                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(lw, lh));
+                    }
+                }
+                if needs_restart {
+                    self.sink
+                        .set_status_banner("Saved — restart emulator to apply changes");
+                } else {
+                    self.sink.set_status_banner("Window scale updated");
+                }
+                (self.on_input)(DisplayInputEvent::SaveSettings(new_settings));
+            }
+            UserEvent::SaveAndRestart(new_settings) => {
+                self.settings = new_settings.clone();
+                let _ = new_settings.save();
+                self.sink.set_status_banner("Restarting emulator...");
+                (self.on_input)(DisplayInputEvent::RestartEmulator);
+            }
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::DroppedFile(path) => {
+                (self.on_input)(DisplayInputEvent::DropFile(path));
+            }
             WindowEvent::Resized(size) => {
                 self.win_w = size.width.max(1);
                 self.win_h = size.height.max(1);
+                #[cfg(target_os = "macos")]
+                if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                    tb.sync_to_window(win);
+                }
+            }
+            WindowEvent::Moved(_) => {
+                #[cfg(target_os = "macos")]
+                if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                    tb.sync_to_window(win);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && self.super_held
+                        && matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
+                    {
+                        let clockwise = code == KeyCode::ArrowRight;
+                        std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                        if let Some(ref win) = self.window {
+                            let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                            let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+                                logical.height,
+                                logical.width,
+                            ));
+                        }
+                        (self.on_input)(DisplayInputEvent::Rotate { clockwise });
+                        return;
+                    }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && self.super_held
+                        && code == KeyCode::KeyV
+                    {
+                        (self.on_input)(DisplayInputEvent::PasteClipboard);
+                        return;
+                    }
                     if let Some(evdev) = map_keycode(code) {
                         (self.on_input)(DisplayInputEvent::Key {
                             keycode: evdev,
@@ -255,24 +684,136 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.alt_held = mods.state().alt_key();
+                self.super_held = mods.state().super_key();
+                if !self.alt_held && self.pinch_active {
+                    self.pinch_active = false;
+                    (self.on_input)(DisplayInputEvent::Touch {
+                        slot: 1,
+                        tracking_id: -1,
+                        x_norm: 32767 - self.cursor_x,
+                        y_norm: 32767 - self.cursor_y,
+                        pressure: 0,
+                        sync: true,
+                    });
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                let x = ((position.x / f64::from(self.win_w)).clamp(0.0, 1.0) * 32767.0) as u16;
-                let y = ((position.y / f64::from(self.win_h)).clamp(0.0, 1.0) * 32767.0) as u16;
+                let (x, y) = map_cursor_to_guest(
+                    position.x,
+                    position.y,
+                    self.win_w,
+                    self.win_h,
+                    self.guest_w,
+                    self.guest_h,
+                );
+                self.cursor_x = x;
+                self.cursor_y = y;
                 (self.on_input)(DisplayInputEvent::PointerMove {
                     x_norm: x,
                     y_norm: y,
                 });
+                if self.left_pressed {
+                    if self.alt_held {
+                        self.pinch_active = true;
+                        (self.on_input)(DisplayInputEvent::Touch {
+                            slot: 0,
+                            tracking_id: 1,
+                            x_norm: x,
+                            y_norm: y,
+                            pressure: 128,
+                            sync: false,
+                        });
+                        (self.on_input)(DisplayInputEvent::Touch {
+                            slot: 1,
+                            tracking_id: 2,
+                            x_norm: 32767 - x,
+                            y_norm: 32767 - y,
+                            pressure: 128,
+                            sync: true,
+                        });
+                        if let Some(ref win) = self.window {
+                            win.request_redraw();
+                        }
+                    } else {
+                        (self.on_input)(DisplayInputEvent::Touch {
+                            slot: 0,
+                            tracking_id: 1,
+                            x_norm: x,
+                            y_norm: y,
+                            pressure: 128,
+                            sync: true,
+                        });
+                    }
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
                 let code = match button {
-                    MouseButton::Left => 0x110,   // BTN_LEFT
+                    MouseButton::Left => {
+                        self.left_pressed = pressed;
+                        if pressed {
+                            let pinch = self.alt_held;
+                            self.pinch_active = pinch;
+                            (self.on_input)(DisplayInputEvent::Touch {
+                                slot: 0,
+                                tracking_id: 1,
+                                x_norm: self.cursor_x,
+                                y_norm: self.cursor_y,
+                                pressure: 128,
+                                sync: !pinch,
+                            });
+                            if pinch {
+                                (self.on_input)(DisplayInputEvent::Touch {
+                                    slot: 1,
+                                    tracking_id: 2,
+                                    x_norm: 32767 - self.cursor_x,
+                                    y_norm: 32767 - self.cursor_y,
+                                    pressure: 128,
+                                    sync: true,
+                                });
+                                if let Some(ref win) = self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        } else {
+                            let was_pinch = self.pinch_active;
+                            self.pinch_active = false;
+                            (self.on_input)(DisplayInputEvent::Touch {
+                                slot: 0,
+                                tracking_id: -1,
+                                x_norm: self.cursor_x,
+                                y_norm: self.cursor_y,
+                                pressure: 0,
+                                sync: !was_pinch,
+                            });
+                            if was_pinch {
+                                (self.on_input)(DisplayInputEvent::Touch {
+                                    slot: 1,
+                                    tracking_id: -1,
+                                    x_norm: 32767 - self.cursor_x,
+                                    y_norm: 32767 - self.cursor_y,
+                                    pressure: 0,
+                                    sync: true,
+                                });
+                                if let Some(ref win) = self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        }
+                        0x110 // BTN_LEFT
+                    }
                     MouseButton::Right => 0x111,  // BTN_RIGHT
                     MouseButton::Middle => 0x112, // BTN_MIDDLE
                     _ => return,
                 };
                 (self.on_input)(DisplayInputEvent::PointerButton {
                     button: code,
-                    pressed: state == ElementState::Pressed,
+                    pressed,
                 });
             }
             WindowEvent::RedrawRequested => {
@@ -281,11 +822,42 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.sink.is_installing() {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(33),
+            ));
+            if let Some(ref win) = self.window {
+                win.request_redraw();
+            }
+        } else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        }
+    }
 }
 
 impl App {
     fn draw_frame(&mut self) {
-        if self.sink.debug_overlay.load(Ordering::Relaxed) {
+        let active_banner = {
+            let mut b = self.sink.status_banner.lock().unwrap();
+            match b.as_ref() {
+                Some((msg, t0)) if t0.elapsed().as_secs_f64() < 4.0 => Some(msg.clone()),
+                Some(_) => {
+                    *b = None;
+                    if let Some(ref win) = self.window {
+                        win.set_title(&self.title);
+                    }
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(ref msg) = active_banner {
+            if let Some(ref win) = self.window {
+                win.set_title(&format!("{} — {msg}", self.title));
+            }
+        } else if self.sink.debug_overlay.load(Ordering::Relaxed) {
             let elapsed = self.fps_t0.elapsed().as_secs_f64();
             if elapsed >= 0.5 {
                 let total = self.sink.frame_count();
@@ -305,11 +877,35 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         {
-            let iosurface_id = self.sink.fb.lock().unwrap().iosurface_id;
+            let (fb_w, fb_h, iosurface_id) = {
+                let fb = self.sink.fb.lock().unwrap();
+                (fb.width, fb.height, fb.iosurface_id)
+            };
+            if fb_w > 0 && fb_h > 0 {
+                self.guest_w = fb_w;
+                self.guest_h = fb_h;
+            }
             if let Some(id) = iosurface_id {
                 let clear_sublayers = self.surface.take().is_some();
+                let marker = if self.pinch_active {
+                    Some((
+                        f64::from(32767 - self.cursor_x) / 32767.0,
+                        f64::from(32767 - self.cursor_y) / 32767.0,
+                    ))
+                } else {
+                    None
+                };
+                let install_overlay = self.sink.active_install_overlay();
                 if let Some(ref win) = self.window {
-                    present_nsview_iosurface(win, id, clear_sublayers);
+                    present_nsview_iosurface(
+                        win,
+                        id,
+                        clear_sublayers,
+                        marker,
+                        install_overlay.as_ref(),
+                        self.guest_w,
+                        self.guest_h,
+                    );
                 }
                 return;
             }
@@ -318,6 +914,8 @@ impl App {
         if fb.width == 0 || fb.height == 0 || fb.pixels.is_empty() {
             return;
         }
+        self.guest_w = fb.width;
+        self.guest_h = fb.height;
         if self.surface.is_none() {
             if let Some(ref win) = self.window {
                 if let Ok(ctx) = softbuffer::Context::new(win.clone()) {
@@ -339,28 +937,123 @@ impl App {
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
         };
-        // Nearest-neighbor blit from guest framebuffer to window surface.
+        // Nearest-neighbor aspect-fit blit from guest framebuffer to window surface (black letterbox bars).
+        buf.fill(0);
         let dst_w = self.win_w as usize;
         let dst_h = self.win_h as usize;
         let src_w = fb.width as usize;
         let src_h = fb.height as usize;
-        for dy in 0..dst_h {
-            let sy = (dy * src_h) / dst_h;
+        let (ox, oy, rw, rh) = aspect_rect(self.win_w, self.win_h, fb.width, fb.height);
+        let (ox, oy, rw, rh) = (ox as usize, oy as usize, rw as usize, rh as usize);
+        for dy in 0..rh {
+            let sy = (dy * src_h) / rh;
             let src_row = &fb.pixels[sy * src_w..(sy + 1) * src_w];
-            let dst_row = &mut buf[dy * dst_w..(dy + 1) * dst_w];
+            let dst_row = &mut buf[(oy + dy) * dst_w + ox..(oy + dy) * dst_w + ox + rw];
             for (dx, px) in dst_row.iter_mut().enumerate() {
-                let sx = (dx * src_w) / dst_w;
+                let sx = (dx * src_w) / rw;
                 *px = src_row[sx];
             }
+        }
+        if self.pinch_active {
+            let mx = ox + (usize::from(32767 - self.cursor_x) * rw) / 32768;
+            let my = oy + (usize::from(32767 - self.cursor_y) * rh) / 32768;
+            draw_ring(&mut buf, dst_w, dst_h, mx as isize, my as isize);
+        }
+        if let Some(ref ov) = self.sink.active_install_overlay() {
+            draw_install_overlay_xrgb(&mut buf, dst_w, dst_h, ov);
         }
         let _ = buf.present();
     }
 }
 
+fn draw_ring(buf: &mut [u32], w: usize, h: usize, cx: isize, cy: isize) {
+    let r_out = 11isize;
+    let r_in = 8isize;
+    for dy in -r_out..=r_out {
+        let py = cy + dy;
+        if py < 0 || py >= h as isize {
+            continue;
+        }
+        for dx in -r_out..=r_out {
+            let px = cx + dx;
+            if px < 0 || px >= w as isize {
+                continue;
+            }
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r_out * r_out && d2 >= r_in * r_in {
+                buf[(py as usize) * w + (px as usize)] = 0x0000_e5ff;
+            }
+        }
+    }
+}
+
+fn draw_install_overlay_xrgb(buf: &mut [u32], w: usize, h: usize, ov: &InstallOverlay) {
+    let pw = 280usize.min(w.saturating_sub(24));
+    let ph = 38usize.min(h.saturating_sub(24));
+    if pw < 40 || ph < 20 {
+        return;
+    }
+    let ox = (w - pw) / 2;
+    let oy = h.saturating_sub(ph + 24);
+    for y in oy..oy + ph {
+        buf[y * w + ox..y * w + ox + pw].fill(0x0016_181d);
+    }
+    let track_w = pw.saturating_sub(24);
+    let tx = ox + 12;
+    let ty = oy + ph - 14;
+    for y in ty..ty + 6 {
+        buf[y * w + tx..y * w + tx + track_w].fill(0x0033_3842);
+    }
+    let (fx, fw, col) = match ov {
+        InstallOverlay::Installing { phase, .. } => {
+            let bw = (track_w / 3).max(24);
+            let t = if *phase < 0.5 {
+                *phase * 2.0
+            } else {
+                (1.0 - *phase) * 2.0
+            };
+            let off = (t * (track_w.saturating_sub(bw)) as f64) as usize;
+            (tx + off, bw, 0x0000_e5ff)
+        }
+        InstallOverlay::Success { .. } => (tx, track_w, 0x0022_c55e),
+        InstallOverlay::Error { .. } => (tx, track_w, 0x00ef_4444),
+    };
+    for y in ty..ty + 6 {
+        buf[y * w + fx..y * w + fx + fw].fill(col);
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bool) {
+fn present_nsview_iosurface(
+    win: &Window,
+    iosurface_id: u32,
+    clear_sublayers: bool,
+    pinch_marker: Option<(f64, f64)>,
+    install_overlay: Option<&InstallOverlay>,
+    guest_w: u32,
+    guest_h: u32,
+) {
     use std::ffi::{c_char, c_void};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
 
     #[link(name = "IOSurface", kind = "framework")]
     extern "C" {
@@ -369,6 +1062,10 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bo
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRelease(cf: *mut c_void);
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGColorCreateGenericRGB(r: f64, g: f64, b: f64, a: f64) -> *mut c_void;
     }
     #[link(name = "objc")]
     extern "C" {
@@ -389,17 +1086,38 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bo
     if surface.is_null() {
         return;
     }
+    let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+    let view_w = logical.width.max(1.0);
+    let view_h = logical.height.max(1.0);
+    let (ox, oy, rw, rh) = aspect_rect(
+        view_w.round() as u32,
+        view_h.round() as u32,
+        guest_w,
+        guest_h,
+    );
+    let (ox, oy, rw, rh) = (f64::from(ox), f64::from(oy), f64::from(rw), f64::from(rh));
     // SAFETY: `ns_view` is a valid AppKit `NSView*` on the main thread; selectors are standard Cocoa/QuartzCore methods.
+    // Note: never call `objc_msgSend` with a >16-byte struct return (e.g. CGRect) on x86_64; pass `view_w`/`view_h` from winit instead.
     unsafe {
         let set_wants_layer: extern "C" fn(*mut c_void, *mut c_void, i8) =
             std::mem::transmute(objc_msgSend as *const ());
         let get_layer: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
-        let set_contents: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let ns_str: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
         let call_void: extern "C" fn(*mut c_void, *mut c_void) =
             std::mem::transmute(objc_msgSend as *const ());
         let call_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let set_rect: extern "C" fn(*mut c_void, *mut c_void, CGRect) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let set_f64: extern "C" fn(*mut c_void, *mut c_void, f64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let count_fn: extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let obj_at: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
 
         let ca_tx = objc_getClass(c"CATransaction".as_ptr());
@@ -414,10 +1132,267 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bo
         if !layer.is_null() {
             if clear_sublayers {
                 let sel_sub = sel_registerName(c"setSublayers:".as_ptr());
-                set_contents(layer, sel_sub, std::ptr::null_mut());
+                set_ptr(layer, sel_sub, std::ptr::null_mut());
+            }
+            let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+            if !ns_string_cls.is_null() {
+                let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let gravity = ns_str(ns_string_cls, sel_utf8, c"resizeAspect".as_ptr());
+                if !gravity.is_null() {
+                    set_ptr(
+                        layer,
+                        sel_registerName(c"setContentsGravity:".as_ptr()),
+                        gravity,
+                    );
+                }
+            }
+            let black_col = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
+            if !black_col.is_null() {
+                set_ptr(
+                    layer,
+                    sel_registerName(c"setBackgroundColor:".as_ptr()),
+                    black_col,
+                );
+                CFRelease(black_col);
             }
             let sel_contents = sel_registerName(c"setContents:".as_ptr());
-            set_contents(layer, sel_contents, surface);
+            set_ptr(layer, sel_contents, surface);
+
+            // Ensure sublayers[0] = pinch marker, sublayers[1] = APK install overlay.
+            let sublayers = get_layer(layer, sel_registerName(c"sublayers".as_ptr()));
+            let mut sub_count = if sublayers.is_null() {
+                0
+            } else {
+                count_fn(sublayers, sel_registerName(c"count".as_ptr()))
+            };
+            if sub_count < 2 && (pinch_marker.is_some() || install_overlay.is_some()) {
+                if sub_count > 0 {
+                    set_ptr(
+                        layer,
+                        sel_registerName(c"setSublayers:".as_ptr()),
+                        std::ptr::null_mut(),
+                    );
+                }
+                let ca_layer_cls = objc_getClass(c"CALayer".as_ptr());
+                let ca_text_cls = objc_getClass(c"CATextLayer".as_ptr());
+                if !ca_layer_cls.is_null() && !ca_text_cls.is_null() {
+                    let m = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                    if !m.is_null() {
+                        let r = 11.0;
+                        set_f64(m, sel_registerName(c"setCornerRadius:".as_ptr()), r);
+                        set_f64(m, sel_registerName(c"setBorderWidth:".as_ptr()), 2.5);
+                        let border_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.95);
+                        if !border_col.is_null() {
+                            set_ptr(m, sel_registerName(c"setBorderColor:".as_ptr()), border_col);
+                            CFRelease(border_col);
+                        }
+                        let bg_col = CGColorCreateGenericRGB(0.0, 0.9, 1.0, 0.25);
+                        if !bg_col.is_null() {
+                            set_ptr(m, sel_registerName(c"setBackgroundColor:".as_ptr()), bg_col);
+                            CFRelease(bg_col);
+                        }
+                        call_bool(m, sel_registerName(c"setHidden:".as_ptr()), 1);
+                        set_ptr(layer, sel_registerName(c"addSublayer:".as_ptr()), m);
+                    }
+                    let ov = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                    if !ov.is_null() {
+                        set_f64(ov, sel_registerName(c"setCornerRadius:".as_ptr()), 12.0);
+                        set_f64(ov, sel_registerName(c"setBorderWidth:".as_ptr()), 1.5);
+                        let bg = CGColorCreateGenericRGB(0.08, 0.09, 0.12, 0.92);
+                        if !bg.is_null() {
+                            set_ptr(ov, sel_registerName(c"setBackgroundColor:".as_ptr()), bg);
+                            CFRelease(bg);
+                        }
+                        let txt = get_layer(ca_text_cls, sel_registerName(c"layer".as_ptr()));
+                        if !txt.is_null() {
+                            set_f64(txt, sel_registerName(c"setFontSize:".as_ptr()), 13.0);
+                            set_f64(
+                                txt,
+                                sel_registerName(c"setContentsScale:".as_ptr()),
+                                win.scale_factor(),
+                            );
+                            if !ns_string_cls.is_null() {
+                                let align = ns_str(
+                                    ns_string_cls,
+                                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                                    c"center".as_ptr(),
+                                );
+                                if !align.is_null() {
+                                    set_ptr(
+                                        txt,
+                                        sel_registerName(c"setAlignmentMode:".as_ptr()),
+                                        align,
+                                    );
+                                }
+                            }
+                            set_ptr(ov, sel_registerName(c"addSublayer:".as_ptr()), txt);
+                        }
+                        let track = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                        if !track.is_null() {
+                            set_f64(track, sel_registerName(c"setCornerRadius:".as_ptr()), 3.0);
+                            let tc = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.16);
+                            if !tc.is_null() {
+                                set_ptr(
+                                    track,
+                                    sel_registerName(c"setBackgroundColor:".as_ptr()),
+                                    tc,
+                                );
+                                CFRelease(tc);
+                            }
+                            set_ptr(ov, sel_registerName(c"addSublayer:".as_ptr()), track);
+                        }
+                        let fill = get_layer(ca_layer_cls, sel_registerName(c"layer".as_ptr()));
+                        if !fill.is_null() {
+                            set_f64(fill, sel_registerName(c"setCornerRadius:".as_ptr()), 3.0);
+                            set_ptr(ov, sel_registerName(c"addSublayer:".as_ptr()), fill);
+                        }
+                        call_bool(ov, sel_registerName(c"setHidden:".as_ptr()), 1);
+                        set_ptr(layer, sel_registerName(c"addSublayer:".as_ptr()), ov);
+                    }
+                    sub_count = 2;
+                }
+            }
+            if sub_count >= 2 {
+                let subs = get_layer(layer, sel_registerName(c"sublayers".as_ptr()));
+                let marker_layer = obj_at(subs, sel_registerName(c"objectAtIndex:".as_ptr()), 0);
+                if let Some((nx, ny)) = pinch_marker {
+                    call_bool(marker_layer, sel_registerName(c"setHidden:".as_ptr()), 0);
+                    let r = 11.0;
+                    set_rect(
+                        marker_layer,
+                        sel_registerName(c"setFrame:".as_ptr()),
+                        CGRect {
+                            origin: CGPoint {
+                                x: ox + nx * rw - r,
+                                y: oy + ny * rh - r,
+                            },
+                            size: CGSize {
+                                width: r * 2.0,
+                                height: r * 2.0,
+                            },
+                        },
+                    );
+                } else {
+                    call_bool(marker_layer, sel_registerName(c"setHidden:".as_ptr()), 1);
+                }
+
+                let ov_layer = obj_at(subs, sel_registerName(c"objectAtIndex:".as_ptr()), 1);
+                if let Some(ov_state) = install_overlay {
+                    call_bool(ov_layer, sel_registerName(c"setHidden:".as_ptr()), 0);
+                    let pw = 290.0_f64.min((view_w - 24.0).max(160.0));
+                    let ph = 54.0;
+                    let px = (view_w - pw) * 0.5;
+                    let py = 28.0;
+                    set_rect(
+                        ov_layer,
+                        sel_registerName(c"setFrame:".as_ptr()),
+                        CGRect {
+                            origin: CGPoint { x: px, y: py },
+                            size: CGSize {
+                                width: pw,
+                                height: ph,
+                            },
+                        },
+                    );
+                    let (label, (r, g, b), bar_x, bar_w) = match ov_state {
+                        InstallOverlay::Installing { label, phase } => {
+                            let track_w = pw - 32.0;
+                            let bw = 84.0_f64.min(track_w * 0.4);
+                            let t = if *phase < 0.5 {
+                                *phase * 2.0
+                            } else {
+                                (1.0 - *phase) * 2.0
+                            };
+                            (
+                                label.as_str(),
+                                (0.0, 0.9, 1.0),
+                                16.0 + t * (track_w - bw),
+                                bw,
+                            )
+                        }
+                        InstallOverlay::Success { label } => {
+                            (label.as_str(), (0.13, 0.77, 0.37), 16.0, pw - 32.0)
+                        }
+                        InstallOverlay::Error { label } => {
+                            (label.as_str(), (0.94, 0.27, 0.27), 16.0, pw - 32.0)
+                        }
+                    };
+                    let bcol = CGColorCreateGenericRGB(r, g, b, 0.9);
+                    if !bcol.is_null() {
+                        set_ptr(
+                            ov_layer,
+                            sel_registerName(c"setBorderColor:".as_ptr()),
+                            bcol,
+                        );
+                        CFRelease(bcol);
+                    }
+                    let ov_subs = get_layer(ov_layer, sel_registerName(c"sublayers".as_ptr()));
+                    if !ov_subs.is_null()
+                        && count_fn(ov_subs, sel_registerName(c"count".as_ptr())) >= 3
+                    {
+                        let txt = obj_at(ov_subs, sel_registerName(c"objectAtIndex:".as_ptr()), 0);
+                        let track =
+                            obj_at(ov_subs, sel_registerName(c"objectAtIndex:".as_ptr()), 1);
+                        let fill = obj_at(ov_subs, sel_registerName(c"objectAtIndex:".as_ptr()), 2);
+                        set_rect(
+                            txt,
+                            sel_registerName(c"setFrame:".as_ptr()),
+                            CGRect {
+                                origin: CGPoint { x: 12.0, y: 24.0 },
+                                size: CGSize {
+                                    width: pw - 24.0,
+                                    height: 20.0,
+                                },
+                            },
+                        );
+                        if !ns_string_cls.is_null() {
+                            if let Ok(c_lbl) = std::ffi::CString::new(label) {
+                                let s_obj = ns_str(
+                                    ns_string_cls,
+                                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                                    c_lbl.as_ptr(),
+                                );
+                                if !s_obj.is_null() {
+                                    set_ptr(txt, sel_registerName(c"setString:".as_ptr()), s_obj);
+                                }
+                            }
+                        }
+                        set_rect(
+                            track,
+                            sel_registerName(c"setFrame:".as_ptr()),
+                            CGRect {
+                                origin: CGPoint { x: 16.0, y: 12.0 },
+                                size: CGSize {
+                                    width: pw - 32.0,
+                                    height: 6.0,
+                                },
+                            },
+                        );
+                        set_rect(
+                            fill,
+                            sel_registerName(c"setFrame:".as_ptr()),
+                            CGRect {
+                                origin: CGPoint { x: bar_x, y: 12.0 },
+                                size: CGSize {
+                                    width: bar_w,
+                                    height: 6.0,
+                                },
+                            },
+                        );
+                        let fcol = CGColorCreateGenericRGB(r, g, b, 1.0);
+                        if !fcol.is_null() {
+                            set_ptr(
+                                fill,
+                                sel_registerName(c"setBackgroundColor:".as_ptr()),
+                                fcol,
+                            );
+                            CFRelease(fcol);
+                        }
+                    }
+                } else {
+                    call_bool(ov_layer, sel_registerName(c"setHidden:".as_ptr()), 1);
+                }
+            }
         }
         if !ca_tx.is_null() {
             call_void(ca_tx, sel_registerName(c"commit".as_ptr()));
@@ -484,4 +1459,53 @@ const fn map_keycode(code: KeyCode) -> Option<u16> {
         KeyCode::ArrowDown => 108,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_rect_letterbox_and_pillarbox() {
+        // Portrait 1080x1920 in 1000x1000 square -> pillarboxed (height=1000, width=562, ox=219)
+        let (ox, oy, rw, rh) = aspect_rect(1000, 1000, 1080, 1920);
+        assert_eq!((ox, oy, rw, rh), (219, 0, 562, 1000));
+
+        // Landscape 1920x1080 in 1000x1000 square -> letterboxed (width=1000, height=562, oy=219)
+        let (ox, oy, rw, rh) = aspect_rect(1000, 1000, 1920, 1080);
+        assert_eq!((ox, oy, rw, rh), (0, 219, 1000, 562));
+
+        // Exact fit
+        assert_eq!(aspect_rect(540, 960, 1080, 1920), (0, 0, 540, 960));
+    }
+
+    #[test]
+    fn cursor_mapping_clamps_inside_letterbox() {
+        // 1000x1000 window, 1080x1920 guest -> active rect x=[219..781), y=[0..1000)
+        assert_eq!(
+            map_cursor_to_guest(100.0, 500.0, 1000, 1000, 1080, 1920),
+            (0, 16383)
+        );
+        assert_eq!(
+            map_cursor_to_guest(900.0, 500.0, 1000, 1000, 1080, 1920),
+            (32767, 16383)
+        );
+    }
+
+    #[test]
+    fn emulator_settings_parse_and_serialize_roundtrip() {
+        let s = EmulatorSettings {
+            gpu: "software".to_string(),
+            display: "720x1280".to_string(),
+            scale: 0.75,
+            cpus: 2,
+            ram: "4G".to_string(),
+            mic: true,
+        };
+        let parsed = EmulatorSettings::parse(&s.serialize());
+        assert_eq!(parsed, s);
+
+        let fallback = EmulatorSettings::parse("gpu=invalid\nscale=999\ncpus=0\n");
+        assert_eq!(fallback, EmulatorSettings::default());
+    }
 }

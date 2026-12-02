@@ -126,6 +126,9 @@ impl VirtioTransport for VirtioPci {
         if self.device.poll(&mut self.queues) {
             self.isr_status |= 1;
         }
+        if self.device.poll_config_irq() {
+            self.isr_status |= 2;
+        }
         self.isr_status != 0
     }
 
