@@ -637,7 +637,7 @@ fn run_android(args: RunArgs) -> Result<()> {
         exec: None,
         script: None,
         cmdline: format!(
-            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 quiet mitigations=off tsc=reliable"
+            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 video=1080x1920 quiet mitigations=off tsc=reliable"
         ),
         control: Some(args.control),
         restore: None,

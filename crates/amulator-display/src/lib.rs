@@ -789,20 +789,7 @@ fn present_nsview_iosurface(
                         gravity,
                     );
                 }
-                let filter = ns_str(ns_string_cls, sel_utf8, c"nearest".as_ptr());
-                if !filter.is_null() {
-                    set_ptr(
-                        layer,
-                        sel_registerName(c"setMagnificationFilter:".as_ptr()),
-                        filter,
-                    );
-                }
             }
-            set_f64(
-                layer,
-                sel_registerName(c"setContentsScale:".as_ptr()),
-                win.scale_factor(),
-            );
             let black_col = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
             if !black_col.is_null() {
                 set_ptr(
