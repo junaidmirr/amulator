@@ -53,8 +53,8 @@ struct BootArgs {
     /// Virtual display resolution (WxH).
     #[arg(long, default_value = "1080x1920")]
     display: String,
-    /// GPU rendering mode (software 2D or virgl 3D).
-    #[arg(long, value_enum, default_value_t = GpuArg::Software)]
+    /// GPU rendering mode (virgl 3D or software 2D).
+    #[arg(long, value_enum, default_value_t = GpuArg::Virgl)]
     gpu: GpuArg,
     /// Write virtio-gpu command/fence/virglrenderer trace to a file.
     #[arg(long)]

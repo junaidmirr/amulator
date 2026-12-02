@@ -50,7 +50,7 @@ Measured on macOS Intel (`x86_64`, `hw.cpufrequency=2000000000`) with `amulator 
 - **Main cause of `--cpus 2` jank**: guest vCPU contention (`system_server`, `SurfaceFlinger`, `Settings` UI/RenderThread, and `virtio-blk` sharing 2 vCPUs), compounded by the `4 ms` fence poll interval (now `500 µs`) and occasional `40–101 ms` Metal pipeline/shader compile spikes on `amulator-virgl`.
 
 > [!NOTE]
-> `--gpu software` remains the default until all Phase 5e checks complete.
+> `--gpu virgl` (ANGLE Metal + IOSurface) and `--cpus 4` (on hosts with `>= 4` cores) are now the defaults, with automatic fallback to `--gpu software` if `virglrenderer` or ANGLE fails to initialize.
 
 ## Phase 5e 5-Run Warm-Boot Benchmark (`scripts/bench-settings.sh`, `--gpu virgl --headless`)
 

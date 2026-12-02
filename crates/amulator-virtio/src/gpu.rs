@@ -192,6 +192,12 @@ impl VirtioGpu {
         } else {
             (GpuMode::Software, None)
         };
+        let active_label = match actual_mode {
+            GpuMode::Virgl => "virgl (ANGLE Metal)",
+            GpuMode::VirglCgl => "virgl-cgl",
+            GpuMode::Software => "software (2D)",
+        };
+        eprintln!("[gpu] active mode: {active_label}");
 
         Self {
             mem,
