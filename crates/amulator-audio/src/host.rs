@@ -264,7 +264,7 @@ impl HostAudio {
     }
 
     fn pop_resampled_stereo(shared: &HostAudio, out_frames: usize, dev_rate: u32, dst: &mut [i16]) {
-        if !shared.playback_active.load(Ordering::Relaxed) {
+        if shared.playback_ring.is_empty() && !shared.playback_active.load(Ordering::Relaxed) {
             dst[..out_frames * GUEST_CHANNELS].fill(0);
             return;
         }
