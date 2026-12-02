@@ -107,6 +107,7 @@ enum TransportArg {
 enum GpuArg {
     Software,
     Virgl,
+    VirglCgl,
 }
 
 fn main() -> Result<()> {
@@ -266,6 +267,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
     let gpu_mode = match args.gpu {
         GpuArg::Software => GpuMode::Software,
         GpuArg::Virgl => GpuMode::Virgl,
+        GpuArg::VirglCgl => GpuMode::VirglCgl,
     };
     let config = BootConfig {
         ram_size,

@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use amulator_display::DisplaySink;
 use amulator_gpu3d::{
-    Gpu3dError, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBox, VirglLogCallback,
-    VirglService, MAX_SUBMIT_BYTES,
+    Gpu3dError, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBackendKind, VirglBox,
+    VirglLogCallback, VirglService, MAX_SUBMIT_BYTES,
 };
 use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 
@@ -63,6 +63,13 @@ pub enum GpuMode {
     #[default]
     Software,
     Virgl,
+    VirglCgl,
+}
+
+impl GpuMode {
+    fn is_virgl(self) -> bool {
+        matches!(self, Self::Virgl | Self::VirglCgl)
+    }
 }
 
 struct Resource2D {
@@ -137,7 +144,7 @@ impl VirtioGpu {
             }
         });
         let completed_fences = Arc::new(Mutex::new(VecDeque::new()));
-        let (actual_mode, virgl) = if mode == GpuMode::Virgl {
+        let (actual_mode, virgl) = if mode.is_virgl() {
             let cf = completed_fences.clone();
             let w = waker;
             let tf = trace.clone();
@@ -168,8 +175,12 @@ impl VirtioGpu {
                 });
                 cb
             });
-            match VirglService::start_with_log(cb, log_cb) {
-                Ok(svc) => (GpuMode::Virgl, Some(svc)),
+            let backend = match mode {
+                GpuMode::VirglCgl => VirglBackendKind::Cgl,
+                _ => VirglBackendKind::AngleMetal,
+            };
+            match VirglService::start_with_backend(cb, log_cb, backend) {
+                Ok(svc) => (mode, Some(svc)),
                 Err(err) => {
                     tracing::warn!(
                         ?err,
@@ -222,7 +233,7 @@ impl VirtioGpu {
         let fence_id = u64::from_le_bytes(req[8..16].try_into().unwrap());
         let ctx_id = u32::from_le_bytes(req[16..20].try_into().unwrap());
 
-        let (resp_type, payload): (u32, Vec<u8>) = if self.mode == GpuMode::Virgl {
+        let (resp_type, payload): (u32, Vec<u8>) = if self.mode.is_virgl() {
             self.handle_virgl_cmd(cmd_type, ctx_id, &req)
         } else {
             self.handle_2d_cmd(cmd_type, &req)
@@ -716,7 +727,7 @@ impl VirtioDevice for VirtioGpu {
     }
 
     fn features(&self) -> u64 {
-        if self.mode == GpuMode::Virgl {
+        if self.mode.is_virgl() {
             VIRTIO_GPU_F_VIRGL
         } else {
             0
@@ -730,7 +741,7 @@ impl VirtioDevice for VirtioGpu {
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let mut cfg = [0u8; 16];
         cfg[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts = 1
-        if self.mode == GpuMode::Virgl {
+        if self.mode.is_virgl() {
             cfg[12..16].copy_from_slice(&2u32.to_le_bytes()); // num_capsets = 2
         }
         for (i, byte) in data.iter_mut().enumerate() {

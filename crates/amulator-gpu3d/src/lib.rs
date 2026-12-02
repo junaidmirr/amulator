@@ -140,9 +140,244 @@ extern "C" {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VirglBackendKind {
+    #[default]
+    AngleMetal,
+    Cgl,
+}
+
+#[cfg(target_os = "macos")]
+trait GlContextBackend: Send + Sync {
+    fn virgl_flags(&self) -> c_int;
+    /// # Safety
+    /// Must only be called on the dedicated virgl render thread.
+    unsafe fn create_context(&self, param: *mut c_void) -> *mut c_void;
+    /// # Safety
+    /// `ctx` must have been created by `create_context` on this backend.
+    unsafe fn destroy_context(&self, ctx: *mut c_void);
+    /// # Safety
+    /// `ctx` must be null or created by `create_context` on this backend.
+    unsafe fn make_current(&self, ctx: *mut c_void) -> c_int;
+}
+
+#[cfg(target_os = "macos")]
+mod angle_egl {
+    use std::ffi::{c_int, c_uint, c_void};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    const EGL_PLATFORM_ANGLE_ANGLE: c_uint = 0x3202;
+    const EGL_PLATFORM_ANGLE_TYPE_ANGLE: c_int = 0x3203;
+    const EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE: c_int = 0x3489;
+    const EGL_NONE: c_int = 0x3038;
+    const EGL_RED_SIZE: c_int = 0x3024;
+    const EGL_GREEN_SIZE: c_int = 0x3023;
+    const EGL_BLUE_SIZE: c_int = 0x3022;
+    const EGL_ALPHA_SIZE: c_int = 0x3021;
+    const EGL_SURFACE_TYPE: c_int = 0x3033;
+    const EGL_PBUFFER_BIT: c_int = 0x0001;
+    const EGL_RENDERABLE_TYPE: c_int = 0x3040;
+    const EGL_OPENGL_ES3_BIT: c_int = 0x0040;
+    const EGL_OPENGL_ES_API: c_uint = 0x30A0;
+    const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
+    const VIRGL_RENDERER_USE_GLES: c_int = 1 << 4;
+
+    type EGLDisplay = *mut c_void;
+    type EGLConfig = *mut c_void;
+    type EGLContext = *mut c_void;
+    type EGLSurface = *mut c_void;
+
+    #[link(name = "EGL")]
+    extern "C" {
+        fn eglGetPlatformDisplay(
+            platform: c_uint,
+            native_display: *mut c_void,
+            attrib_list: *const isize,
+        ) -> EGLDisplay;
+        fn eglInitialize(dpy: EGLDisplay, major: *mut c_int, minor: *mut c_int) -> c_uint;
+        fn eglTerminate(dpy: EGLDisplay) -> c_uint;
+        fn eglBindAPI(api: c_uint) -> c_uint;
+        fn eglChooseConfig(
+            dpy: EGLDisplay,
+            attrib_list: *const c_int,
+            configs: *mut EGLConfig,
+            config_size: c_int,
+            num_config: *mut c_int,
+        ) -> c_uint;
+        fn eglCreateContext(
+            dpy: EGLDisplay,
+            config: EGLConfig,
+            share_context: EGLContext,
+            attrib_list: *const c_int,
+        ) -> EGLContext;
+        fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> c_uint;
+        fn eglMakeCurrent(
+            dpy: EGLDisplay,
+            draw: EGLSurface,
+            read: EGLSurface,
+            ctx: EGLContext,
+        ) -> c_uint;
+    }
+
+    pub struct AngleMetalBackend {
+        dpy: EGLDisplay,
+        config: EGLConfig,
+        root_ctx: AtomicPtr<c_void>,
+    }
+
+    // SAFETY: `AngleMetalBackend` is only used on the dedicated `"amulator-virgl"` render thread.
+    unsafe impl Send for AngleMetalBackend {}
+    // SAFETY: `AngleMetalBackend` is only used on the dedicated `"amulator-virgl"` render thread.
+    unsafe impl Sync for AngleMetalBackend {}
+
+    impl AngleMetalBackend {
+        pub fn new() -> Result<Self, super::Gpu3dError> {
+            let dpy_attribs = [
+                EGL_PLATFORM_ANGLE_TYPE_ANGLE as isize,
+                EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE as isize,
+                EGL_NONE as isize,
+            ];
+            // SAFETY: `dpy_attribs` is `EGL_NONE`-terminated.
+            let dpy = unsafe {
+                eglGetPlatformDisplay(
+                    EGL_PLATFORM_ANGLE_ANGLE,
+                    std::ptr::null_mut(),
+                    dpy_attribs.as_ptr(),
+                )
+            };
+            if dpy.is_null() {
+                return Err(super::Gpu3dError::Init(-100));
+            }
+            let mut major = 0;
+            let mut minor = 0;
+            // SAFETY: `dpy` is valid; `major`/`minor` are stack out-pointers.
+            if unsafe { eglInitialize(dpy, &raw mut major, &raw mut minor) } == 0 {
+                return Err(super::Gpu3dError::Init(-101));
+            }
+            // SAFETY: `EGL_OPENGL_ES_API` is a standard EGL API enum.
+            if unsafe { eglBindAPI(EGL_OPENGL_ES_API) } == 0 {
+                unsafe { eglTerminate(dpy) };
+                return Err(super::Gpu3dError::Init(-102));
+            }
+            let cfg_attribs = [
+                EGL_SURFACE_TYPE,
+                EGL_PBUFFER_BIT,
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_ES3_BIT,
+                EGL_RED_SIZE,
+                8,
+                EGL_GREEN_SIZE,
+                8,
+                EGL_BLUE_SIZE,
+                8,
+                EGL_ALPHA_SIZE,
+                8,
+                EGL_NONE,
+            ];
+            let mut config: EGLConfig = std::ptr::null_mut();
+            let mut num_cfg = 0;
+            // SAFETY: `cfg_attribs` is `EGL_NONE`-terminated.
+            let ok = unsafe {
+                eglChooseConfig(
+                    dpy,
+                    cfg_attribs.as_ptr(),
+                    &raw mut config,
+                    1,
+                    &raw mut num_cfg,
+                )
+            };
+            if ok == 0 || num_cfg == 0 || config.is_null() {
+                unsafe { eglTerminate(dpy) };
+                return Err(super::Gpu3dError::Init(-103));
+            }
+            Ok(Self {
+                dpy,
+                config,
+                root_ctx: AtomicPtr::new(std::ptr::null_mut()),
+            })
+        }
+    }
+
+    impl Drop for AngleMetalBackend {
+        fn drop(&mut self) {
+            // SAFETY: `self.dpy` was initialized in `AngleMetalBackend::new`.
+            unsafe {
+                eglMakeCurrent(
+                    self.dpy,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                eglTerminate(self.dpy);
+            }
+        }
+    }
+
+    impl super::GlContextBackend for AngleMetalBackend {
+        fn virgl_flags(&self) -> c_int {
+            VIRGL_RENDERER_USE_GLES
+        }
+
+        unsafe fn create_context(&self, param: *mut c_void) -> *mut c_void {
+            let shared = if param.is_null() {
+                false
+            } else {
+                // SAFETY: `param` points to `VirglGlCtxParam` from virglrenderer.
+                unsafe { (*(param as *const super::VirglGlCtxParam)).shared }
+            };
+            let share = if shared {
+                self.root_ctx.load(Ordering::Acquire)
+            } else {
+                std::ptr::null_mut()
+            };
+            let ctx_attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            // SAFETY: `self.dpy` and `self.config` are valid; `ctx_attribs` is `EGL_NONE`-terminated.
+            let ctx =
+                unsafe { eglCreateContext(self.dpy, self.config, share, ctx_attribs.as_ptr()) };
+            if ctx.is_null() {
+                return std::ptr::null_mut();
+            }
+            if !shared {
+                let _ = self.root_ctx.compare_exchange(
+                    std::ptr::null_mut(),
+                    ctx,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+            ctx
+        }
+
+        unsafe fn destroy_context(&self, ctx: *mut c_void) {
+            if !ctx.is_null() {
+                let _ = self.root_ctx.compare_exchange(
+                    ctx,
+                    std::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                // SAFETY: `ctx` was created by `eglCreateContext` on `self.dpy`.
+                unsafe { eglDestroyContext(self.dpy, ctx) };
+            }
+        }
+
+        unsafe fn make_current(&self, ctx: *mut c_void) -> c_int {
+            // SAFETY: ANGLE Metal supports `EGL_KHR_surfaceless_context` (`EGL_NO_SURFACE`).
+            if unsafe { eglMakeCurrent(self.dpy, std::ptr::null_mut(), std::ptr::null_mut(), ctx) }
+                != 0
+            {
+                0
+            } else {
+                -1
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod cgl {
     use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicPtr, Ordering};
 
     pub type CGLPixelFormatObj = *mut c_void;
     pub type CGLContextObj = *mut c_void;
@@ -169,98 +404,144 @@ mod cgl {
         fn CGLSetCurrentContext(ctx: CGLContextObj) -> c_int;
     }
 
-    pub unsafe extern "C" fn create_gl_context(
-        cookie: *mut c_void,
-        _scanout_idx: c_int,
-        param: *mut c_void,
-    ) -> *mut c_void {
-        // SAFETY: `param` is either null or points to a valid `VirglGlCtxParam` from virglrenderer.
-        let (shared, major_ver) = if param.is_null() {
-            (false, 3)
-        } else {
-            let p = unsafe { &*(param as *const super::VirglGlCtxParam) };
-            (p.shared, p.major_ver)
-        };
-        let profile = if major_ver >= 4 {
-            KCGLOGLP_VERSION_4_1_CORE
-        } else {
-            KCGLOGLP_VERSION_3_2_CORE
-        };
-        let attribs = [KCGLPFA_OPENGL_PROFILE, profile, KCGLPFA_ACCELERATED, 0];
-        let mut pix: CGLPixelFormatObj = std::ptr::null_mut();
-        let mut npix: c_int = 0;
-        // SAFETY: `attribs` is 0-terminated and `pix`/`npix` point to stack storage.
-        let rc = unsafe { CGLChoosePixelFormat(attribs.as_ptr(), &raw mut pix, &raw mut npix) };
-        if rc != 0 || pix.is_null() {
-            return std::ptr::null_mut();
-        }
-        let share = if shared && !cookie.is_null() {
-            // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
-            unsafe {
-                (*(cookie as *const super::CookieState))
-                    .root_gl_ctx
-                    .load(std::sync::atomic::Ordering::Acquire)
-            }
-        } else {
-            std::ptr::null_mut()
-        };
-        let mut ctx: CGLContextObj = std::ptr::null_mut();
-        // SAFETY: `pix` is a valid pixel format object; `share` is null or the root CGL context.
-        let rc = unsafe { CGLCreateContext(pix, share, &raw mut ctx) };
-        // SAFETY: `pix` is owned locally and no longer needed.
-        unsafe { CGLDestroyPixelFormat(pix) };
-        if rc != 0 {
-            return std::ptr::null_mut();
-        }
-        if !shared && !cookie.is_null() {
-            // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
-            let state = unsafe { &*(cookie as *const super::CookieState) };
-            let _ = state.root_gl_ctx.compare_exchange(
-                std::ptr::null_mut(),
-                ctx,
-                std::sync::atomic::Ordering::Release,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        ctx
+    pub struct CglBackend {
+        root_gl_ctx: AtomicPtr<c_void>,
     }
 
-    pub unsafe extern "C" fn destroy_gl_context(cookie: *mut c_void, ctx: *mut c_void) {
-        if !ctx.is_null() {
-            if !cookie.is_null() {
-                // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
-                let state = unsafe { &*(cookie as *const super::CookieState) };
-                let _ = state.root_gl_ctx.compare_exchange(
-                    ctx,
+    impl CglBackend {
+        pub fn new() -> Self {
+            Self {
+                root_gl_ctx: AtomicPtr::new(std::ptr::null_mut()),
+            }
+        }
+    }
+
+    // SAFETY: `CglBackend` is only used on the dedicated `"amulator-virgl"` render thread.
+    unsafe impl Send for CglBackend {}
+    // SAFETY: `CglBackend` is only used on the dedicated `"amulator-virgl"` render thread.
+    unsafe impl Sync for CglBackend {}
+
+    impl super::GlContextBackend for CglBackend {
+        fn virgl_flags(&self) -> c_int {
+            0
+        }
+
+        unsafe fn create_context(&self, param: *mut c_void) -> *mut c_void {
+            // SAFETY: `param` is either null or points to a valid `VirglGlCtxParam` from virglrenderer.
+            let (shared, major_ver) = if param.is_null() {
+                (false, 3)
+            } else {
+                let p = unsafe { &*(param as *const super::VirglGlCtxParam) };
+                (p.shared, p.major_ver)
+            };
+            let profile = if major_ver >= 4 {
+                KCGLOGLP_VERSION_4_1_CORE
+            } else {
+                KCGLOGLP_VERSION_3_2_CORE
+            };
+            let attribs = [KCGLPFA_OPENGL_PROFILE, profile, KCGLPFA_ACCELERATED, 0];
+            let mut pix: CGLPixelFormatObj = std::ptr::null_mut();
+            let mut npix: c_int = 0;
+            // SAFETY: `attribs` is 0-terminated and `pix`/`npix` point to stack storage.
+            let rc = unsafe { CGLChoosePixelFormat(attribs.as_ptr(), &raw mut pix, &raw mut npix) };
+            if rc != 0 || pix.is_null() {
+                return std::ptr::null_mut();
+            }
+            let share = if shared {
+                self.root_gl_ctx.load(Ordering::Acquire)
+            } else {
+                std::ptr::null_mut()
+            };
+            let mut ctx: CGLContextObj = std::ptr::null_mut();
+            // SAFETY: `pix` is a valid pixel format object; `share` is null or the root CGL context.
+            let rc = unsafe { CGLCreateContext(pix, share, &raw mut ctx) };
+            // SAFETY: `pix` is owned locally and no longer needed.
+            unsafe { CGLDestroyPixelFormat(pix) };
+            if rc != 0 {
+                return std::ptr::null_mut();
+            }
+            if !shared {
+                let _ = self.root_gl_ctx.compare_exchange(
                     std::ptr::null_mut(),
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Relaxed,
+                    ctx,
+                    Ordering::Release,
+                    Ordering::Relaxed,
                 );
             }
-            // SAFETY: `ctx` was created by `create_gl_context`.
-            unsafe { CGLDestroyContext(ctx) };
+            ctx
         }
-    }
 
-    pub unsafe extern "C" fn make_current(
-        _cookie: *mut c_void,
-        _scanout_idx: c_int,
-        ctx: *mut c_void,
-    ) -> c_int {
-        // SAFETY: `ctx` is either null (unbind) or a valid `CGLContextObj`.
-        if unsafe { CGLSetCurrentContext(ctx) } == 0 {
-            0
-        } else {
-            -1
+        unsafe fn destroy_context(&self, ctx: *mut c_void) {
+            if !ctx.is_null() {
+                let _ = self.root_gl_ctx.compare_exchange(
+                    ctx,
+                    std::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                // SAFETY: `ctx` was created by `CGLCreateContext`.
+                unsafe { CGLDestroyContext(ctx) };
+            }
+        }
+
+        unsafe fn make_current(&self, ctx: *mut c_void) -> c_int {
+            // SAFETY: `ctx` is either null (unbind) or a valid `CGLContextObj`.
+            if unsafe { CGLSetCurrentContext(ctx) } == 0 {
+                0
+            } else {
+                -1
+            }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn backend_create_gl_context(
+    cookie: *mut c_void,
+    _scanout_idx: c_int,
+    param: *mut c_void,
+) -> *mut c_void {
+    if cookie.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
+    let state = unsafe { &*(cookie as *const CookieState) };
+    // SAFETY: called on the dedicated render thread.
+    unsafe { state.backend.create_context(param) }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn backend_destroy_gl_context(cookie: *mut c_void, ctx: *mut c_void) {
+    if cookie.is_null() {
+        return;
+    }
+    // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
+    let state = unsafe { &*(cookie as *const CookieState) };
+    // SAFETY: called on the dedicated render thread.
+    unsafe { state.backend.destroy_context(ctx) };
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn backend_make_current(
+    cookie: *mut c_void,
+    _scanout_idx: c_int,
+    ctx: *mut c_void,
+) -> c_int {
+    if cookie.is_null() {
+        return -1;
+    }
+    // SAFETY: `cookie` is a `Box<CookieState>` alive for the `VirglRenderer` lifetime.
+    let state = unsafe { &*(cookie as *const CookieState) };
+    // SAFETY: called on the dedicated render thread.
+    unsafe { state.backend.make_current(ctx) }
 }
 
 struct CookieState {
     fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
     last_created_fence: std::sync::atomic::AtomicU32,
     last_signaled_fence: std::sync::atomic::AtomicU32,
-    root_gl_ctx: std::sync::atomic::AtomicPtr<c_void>,
+    #[cfg(target_os = "macos")]
+    backend: Box<dyn GlContextBackend>,
 }
 
 unsafe extern "C" fn write_fence(cookie: *mut c_void, fence: u32) {
@@ -334,12 +615,13 @@ pub struct VirglRenderer {
 
 impl VirglRenderer {
     pub fn init_with_fence(fence_cb: Arc<dyn Fn(u32) + Send + Sync>) -> Result<Self, Gpu3dError> {
-        Self::init_with_callbacks(fence_cb, None)
+        Self::init_with_callbacks(fence_cb, None, VirglBackendKind::default())
     }
 
     pub fn init_with_callbacks(
         fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
         log_cb: Option<VirglLogCallback>,
+        backend_kind: VirglBackendKind,
     ) -> Result<Self, Gpu3dError> {
         if let Some(cb) = log_cb {
             let raw = Box::into_raw(Box::new(cb));
@@ -353,12 +635,24 @@ impl VirglRenderer {
             }
         }
         #[cfg(target_os = "macos")]
+        let backend: Box<dyn GlContextBackend> = match backend_kind {
+            VirglBackendKind::AngleMetal => Box::new(angle_egl::AngleMetalBackend::new()?),
+            VirglBackendKind::Cgl => Box::new(cgl::CglBackend::new()),
+        };
+        #[cfg(target_os = "macos")]
+        let virgl_flags = backend.virgl_flags();
+        #[cfg(not(target_os = "macos"))]
+        let virgl_flags = {
+            let _ = backend_kind;
+            0
+        };
+        #[cfg(target_os = "macos")]
         let cb = VirglRendererCallbacks {
             version: 1,
             write_fence: Some(write_fence),
-            create_gl_context: Some(cgl::create_gl_context),
-            destroy_gl_context: Some(cgl::destroy_gl_context),
-            make_current: Some(cgl::make_current),
+            create_gl_context: Some(backend_create_gl_context),
+            destroy_gl_context: Some(backend_destroy_gl_context),
+            make_current: Some(backend_make_current),
         };
         #[cfg(not(target_os = "macos"))]
         let cb = VirglRendererCallbacks {
@@ -373,11 +667,12 @@ impl VirglRenderer {
             fence_cb,
             last_created_fence: std::sync::atomic::AtomicU32::new(0),
             last_signaled_fence: std::sync::atomic::AtomicU32::new(0),
-            root_gl_ctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            #[cfg(target_os = "macos")]
+            backend,
         }));
         let callbacks = Box::into_raw(Box::new(cb));
         // SAFETY: `cookie` and `callbacks` remain valid on the heap until `Drop` after `cleanup`.
-        let rc = unsafe { virgl_renderer_init(cookie.cast(), 0, callbacks) };
+        let rc = unsafe { virgl_renderer_init(cookie.cast(), virgl_flags, callbacks) };
         if rc != 0 {
             // SAFETY: `cookie` and `callbacks` were allocated above and `init` failed.
             unsafe {
@@ -791,12 +1086,20 @@ impl VirglService {
         fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
         log_cb: Option<VirglLogCallback>,
     ) -> Result<Self, Gpu3dError> {
+        Self::start_with_backend(fence_cb, log_cb, VirglBackendKind::default())
+    }
+
+    pub fn start_with_backend(
+        fence_cb: Arc<dyn Fn(u32) + Send + Sync>,
+        log_cb: Option<VirglLogCallback>,
+        backend: VirglBackendKind,
+    ) -> Result<Self, Gpu3dError> {
         let (tx, rx) = mpsc::channel::<RenderMsg>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), Gpu3dError>>(1);
         let thread = thread::Builder::new()
             .name("amulator-virgl".to_string())
             .spawn(move || {
-                let renderer = match VirglRenderer::init_with_callbacks(fence_cb, log_cb) {
+                let renderer = match VirglRenderer::init_with_callbacks(fence_cb, log_cb, backend) {
                     Ok(r) => {
                         let _ = init_tx.send(Ok(()));
                         r
