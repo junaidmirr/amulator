@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use amulator_display::{
-    run_window_loop_with_scale, DisplayInputEvent, DisplaySink, HeadlessDisplay, WindowDisplaySink,
+    run_window_loop_with_settings, DisplayInputEvent, DisplaySink, EmulatorSettings,
+    HeadlessDisplay, WindowDisplaySink,
 };
 use amulator_hv::{HvfHypervisor, Hypervisor};
 use amulator_net::PortForward;
@@ -112,8 +113,8 @@ struct RunArgs {
     #[arg(long)]
     cpus: Option<u8>,
     /// Guest RAM size (e.g. 2G).
-    #[arg(long, default_value = "2G")]
-    ram: String,
+    #[arg(long)]
+    ram: Option<String>,
     /// Run without opening a GUI window.
     #[arg(long)]
     headless: bool,
@@ -513,11 +514,22 @@ fn run_android(args: RunArgs) -> Result<()> {
         args.forwards
     };
 
+    let saved = EmulatorSettings::load_or_default();
+    let ram = args.ram.unwrap_or_else(|| saved.ram.clone());
+    let cpus = args.cpus.or(Some(saved.cpus));
+    let scale = args.scale.or(Some(saved.scale));
+    let mic = args.mic || saved.mic;
+    let display = saved.display.clone();
+
     let use_restore = !args.cold && args.quick && default_snap.join("state.amsnap").exists();
     let gpu_choice = match args.gpu {
         Some(g) => g,
         None if args.quick => {
             println!("[gpu] using software (2D) because --quick was requested (snapshots require software GPU)");
+            GpuArg::Software
+        }
+        None if saved.gpu == "software" => {
+            println!("[gpu] using software (2D) from saved settings");
             GpuArg::Software
         }
         None => {
@@ -543,11 +555,11 @@ fn run_android(args: RunArgs) -> Result<()> {
                 dir.join("data.img").to_string_lossy().into_owned(),
             ],
             ro: false,
-            ram: args.ram,
+            ram,
             forwards,
             transport: TransportArg::Pci,
-            cpus: args.cpus,
-            display: "1080x1920".to_string(),
+            cpus,
+            display,
             gpu: Some(gpu_choice),
             gpu_trace: None,
             gpu_debug_overlay: false,
@@ -560,8 +572,8 @@ fn run_android(args: RunArgs) -> Result<()> {
             restore: Some(default_snap),
             quick: args.quick,
             verify_images: args.verify_images,
-            mic: args.mic,
-            scale: args.scale,
+            mic,
+            scale,
         });
     }
 
@@ -624,11 +636,11 @@ fn run_android(args: RunArgs) -> Result<()> {
             dir.join("data.img").to_string_lossy().into_owned(),
         ],
         ro: false,
-        ram: args.ram,
+        ram,
         forwards,
         transport: TransportArg::Pci,
-        cpus: args.cpus,
-        display: "1080x1920".to_string(),
+        cpus,
+        display: display.clone(),
         gpu: Some(gpu_choice),
         gpu_trace: None,
         gpu_debug_overlay: false,
@@ -637,14 +649,14 @@ fn run_android(args: RunArgs) -> Result<()> {
         exec: None,
         script: None,
         cmdline: format!(
-            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 video=1080x1920 quiet mitigations=off tsc=reliable"
+            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 video={display} quiet mitigations=off tsc=reliable"
         ),
         control: Some(args.control),
         restore: None,
         quick: args.quick,
         verify_images: args.verify_images,
-        mic: args.mic,
-        scale: args.scale,
+        mic,
+        scale,
     });
     stop_saver.store(true, Ordering::Release);
     if let Some(h) = saver_handle {
@@ -886,21 +898,43 @@ fn run_boot(args: BootArgs) -> Result<()> {
         })?;
 
     let banner_sink = sink.clone();
-    run_window_loop_with_scale(
+    let mut settings = EmulatorSettings::load_or_default();
+    if let Some(s) = args.scale {
+        settings.scale = s;
+    }
+    settings.display = args.display.clone();
+    if let Some(c) = args.cpus {
+        settings.cpus = c;
+    }
+    settings.ram = args.ram.clone();
+    settings.mic = args.mic;
+    if let Some(g) = args.gpu {
+        settings.gpu = match g {
+            GpuArg::Software => "software",
+            GpuArg::Virgl | GpuArg::VirglCgl => "virgl",
+        }
+        .to_string();
+    }
+    run_window_loop_with_settings(
         "Amulator",
         display_width,
         display_height,
         args.scale,
+        settings,
         sink.clone(),
         move |ev| match ev {
             DisplayInputEvent::PasteClipboard => {
                 let b = banner_sink.clone();
                 std::thread::spawn(move || handle_clipboard_paste(&b));
             }
+            DisplayInputEvent::Recents => {
+                std::thread::spawn(handle_recents_key);
+            }
             DisplayInputEvent::DropFile(path) => {
                 let b = banner_sink.clone();
                 std::thread::spawn(move || handle_dropped_file(&path, &b));
             }
+            DisplayInputEvent::SaveSettings(_) => {}
             other => {
                 let _ = input_tx.send(other);
             }
@@ -1099,6 +1133,25 @@ fn escape_adb_input_text(raw: &str) -> String {
         }
     }
     out
+}
+
+fn handle_recents_key() {
+    let Some(adb) = find_adb_binary() else {
+        return;
+    };
+    let _ = Command::new(&adb)
+        .args(["connect", "127.0.0.1:5555"])
+        .output();
+    let _ = Command::new(&adb)
+        .args([
+            "-s",
+            "127.0.0.1:5555",
+            "shell",
+            "input",
+            "keyevent",
+            "KEYCODE_APP_SWITCH",
+        ])
+        .output();
 }
 
 fn handle_clipboard_paste(sink: &WindowDisplaySink) {

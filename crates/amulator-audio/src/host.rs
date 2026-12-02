@@ -23,6 +23,7 @@ pub struct HostAudio {
     pub capture_ring: SampleRing,
     pub playback_active: AtomicBool,
     pub capture_active: AtomicBool,
+    pub muted: AtomicBool,
     pub playback_samples: AtomicU64,
     pub playback_peak_abs: AtomicU16,
     pub capture_samples: AtomicU64,
@@ -51,6 +52,7 @@ impl HostAudio {
             capture_ring: SampleRing::new(RING_CAPACITY_SAMPLES),
             playback_active: AtomicBool::new(false),
             capture_active: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             playback_samples: AtomicU64::new(0),
             playback_peak_abs: AtomicU16::new(0),
             capture_samples: AtomicU64::new(0),
@@ -69,6 +71,7 @@ impl HostAudio {
             capture_ring: SampleRing::new(RING_CAPACITY_SAMPLES),
             playback_active: AtomicBool::new(false),
             capture_active: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             playback_samples: AtomicU64::new(0),
             playback_peak_abs: AtomicU16::new(0),
             capture_samples: AtomicU64::new(0),
@@ -317,10 +320,18 @@ impl HostAudio {
         }
     }
 
+    pub fn toggle_mute(&self) -> bool {
+        !self.muted.fetch_xor(true, Ordering::Relaxed)
+    }
+
     fn fill_output_f32(shared: &HostAudio, data: &mut [f32], dev_rate: u32, dev_channels: usize) {
         let frames = data.len() / dev_channels.max(1);
         let mut stereo = vec![0i16; frames * GUEST_CHANNELS];
         Self::pop_resampled_stereo(shared, frames, dev_rate, &mut stereo);
+        if shared.muted.load(Ordering::Relaxed) {
+            data.fill(0.0);
+            return;
+        }
         for (f, frame) in data.chunks_exact_mut(dev_channels).enumerate() {
             let l = f32::from(stereo[f * 2]) / 32768.0;
             let r = f32::from(stereo[f * 2 + 1]) / 32768.0;
@@ -340,6 +351,10 @@ impl HostAudio {
         let frames = data.len() / dev_channels.max(1);
         let mut stereo = vec![0i16; frames * GUEST_CHANNELS];
         Self::pop_resampled_stereo(shared, frames, dev_rate, &mut stereo);
+        if shared.muted.load(Ordering::Relaxed) {
+            data.fill(0);
+            return;
+        }
         for (f, frame) in data.chunks_exact_mut(dev_channels).enumerate() {
             let l = stereo[f * 2];
             let r = stereo[f * 2 + 1];

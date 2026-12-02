@@ -1,9 +1,13 @@
 //! Display sink abstraction and `winit` + `softbuffer` CPU window backend.
 
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[cfg(target_os = "macos")]
+mod macos_ui;
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -46,8 +50,102 @@ pub enum DisplayInputEvent {
     Rotate {
         clockwise: bool,
     },
+    ToggleMute,
+    Recents,
     PasteClipboard,
-    DropFile(std::path::PathBuf),
+    DropFile(PathBuf),
+    SaveSettings(EmulatorSettings),
+}
+
+/// Persisted emulator settings (`~/.amulator/settings.conf`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmulatorSettings {
+    pub gpu: String,
+    pub display: String,
+    pub scale: f32,
+    pub cpus: u8,
+    pub ram: String,
+    pub mic: bool,
+}
+
+impl Default for EmulatorSettings {
+    fn default() -> Self {
+        Self {
+            gpu: "virgl".to_string(),
+            display: "1080x1920".to_string(),
+            scale: 0.5,
+            cpus: 4,
+            ram: "2G".to_string(),
+            mic: false,
+        }
+    }
+}
+
+impl EmulatorSettings {
+    pub fn path() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".amulator/settings.conf"))
+    }
+
+    pub fn load_or_default() -> Self {
+        let Some(p) = Self::path() else {
+            return Self::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(p) else {
+            return Self::default();
+        };
+        Self::parse(&raw)
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let mut s = Self::default();
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "gpu" if matches!(v, "virgl" | "software") => s.gpu = v.to_string(),
+                "display" if matches!(v, "1080x1920" | "720x1280" | "1920x1080" | "1280x768") => {
+                    s.display = v.to_string()
+                }
+                "scale" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        if (0.25..=4.0).contains(&f) {
+                            s.scale = f;
+                        }
+                    }
+                }
+                "cpus" => {
+                    if let Ok(c) = v.parse::<u8>() {
+                        if (1..=16).contains(&c) {
+                            s.cpus = c;
+                        }
+                    }
+                }
+                "ram" if !v.is_empty() => s.ram = v.to_string(),
+                "mic" => s.mic = matches!(v, "true" | "1"),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn serialize(&self) -> String {
+        format!(
+            "gpu={}\ndisplay={}\nscale={:.2}\ncpus={}\nram={}\nmic={}\n",
+            self.gpu, self.display, self.scale, self.cpus, self.ram, self.mic
+        )
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(p) = Self::path() else {
+            return Ok(());
+        };
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, self.serialize())
+    }
 }
 
 /// Headless sink used by `--headless` and integration tests.
@@ -101,10 +199,16 @@ pub struct WindowDisplaySink {
     proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum UserEvent {
+#[derive(Debug, Clone)]
+pub(crate) enum UserEvent {
     Redraw,
     Quit,
+    Rotate(bool),
+    KeyTap(u16),
+    ToggleMute,
+    Recents,
+    PasteClipboard,
+    ApplySettings(EmulatorSettings),
 }
 
 impl WindowDisplaySink {
@@ -214,20 +318,45 @@ pub fn run_window_loop_with_scale<F>(
 where
     F: Fn(DisplayInputEvent) + Send + 'static,
 {
+    let mut settings = EmulatorSettings::load_or_default();
+    if let Some(s) = scale {
+        settings.scale = s;
+    }
+    run_window_loop_with_settings(title, width, height, scale, settings, sink, on_input)
+}
+
+/// Runs the display window event loop with initial scale and persisted emulator settings.
+pub fn run_window_loop_with_settings<F>(
+    title: &str,
+    width: u32,
+    height: u32,
+    scale: Option<f32>,
+    settings: EmulatorSettings,
+    sink: Arc<WindowDisplaySink>,
+    on_input: F,
+) -> Result<(), String>
+where
+    F: Fn(DisplayInputEvent) + Send + 'static,
+{
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
-    *sink.proxy.lock().unwrap() = Some(event_loop.create_proxy());
+    let proxy = event_loop.create_proxy();
+    *sink.proxy.lock().unwrap() = Some(proxy.clone());
 
     let mut app = App {
         title: title.to_string(),
         init_w: width,
         init_h: height,
         scale,
+        settings,
+        proxy,
         sink,
         on_input: Box::new(on_input),
         window: None,
         surface: None,
+        #[cfg(target_os = "macos")]
+        toolbar: None,
         win_w: width.max(1),
         win_h: height.max(1),
         guest_w: width.max(1),
@@ -249,10 +378,14 @@ struct App {
     init_w: u32,
     init_h: u32,
     scale: Option<f32>,
+    settings: EmulatorSettings,
+    proxy: EventLoopProxy<UserEvent>,
     sink: Arc<WindowDisplaySink>,
     on_input: Box<dyn Fn(DisplayInputEvent) + Send>,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    #[cfg(target_os = "macos")]
+    toolbar: Option<macos_ui::MacToolbar>,
     win_w: u32,
     win_h: u32,
     guest_w: u32,
@@ -324,6 +457,10 @@ impl ApplicationHandler<UserEvent> for App {
         let size = win.inner_size();
         self.win_w = size.width.max(1);
         self.win_h = size.height.max(1);
+        #[cfg(target_os = "macos")]
+        {
+            self.toolbar = macos_ui::MacToolbar::new(&win, self.proxy.clone(), &self.settings);
+        }
         self.window = Some(win);
     }
 
@@ -335,6 +472,49 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Quit => event_loop.exit(),
+            UserEvent::Rotate(clockwise) => {
+                std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                if let Some(ref win) = self.window {
+                    let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                    let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+                        logical.height,
+                        logical.width,
+                    ));
+                }
+                (self.on_input)(DisplayInputEvent::Rotate { clockwise });
+            }
+            UserEvent::KeyTap(keycode) => {
+                (self.on_input)(DisplayInputEvent::Key {
+                    keycode,
+                    pressed: true,
+                });
+                (self.on_input)(DisplayInputEvent::Key {
+                    keycode,
+                    pressed: false,
+                });
+            }
+            UserEvent::ToggleMute => {
+                (self.on_input)(DisplayInputEvent::ToggleMute);
+            }
+            UserEvent::Recents => {
+                (self.on_input)(DisplayInputEvent::Recents);
+            }
+            UserEvent::PasteClipboard => {
+                (self.on_input)(DisplayInputEvent::PasteClipboard);
+            }
+            UserEvent::ApplySettings(new_settings) => {
+                let s = new_settings.scale.clamp(0.25, 4.0);
+                self.settings = new_settings.clone();
+                let _ = new_settings.save();
+                if let Some(ref win) = self.window {
+                    let lw = ((self.guest_w as f32) * s).round().max(160.0) as u32;
+                    let lh = ((self.guest_h as f32) * s).round().max(160.0) as u32;
+                    let _ = win.request_inner_size(winit::dpi::LogicalSize::new(lw, lh));
+                }
+                self.sink
+                    .set_status_banner("Settings saved (restart for GPU/res/CPU/RAM)");
+                (self.on_input)(DisplayInputEvent::SaveSettings(new_settings));
+            }
         }
     }
 
@@ -347,6 +527,16 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(size) => {
                 self.win_w = size.width.max(1);
                 self.win_h = size.height.max(1);
+                #[cfg(target_os = "macos")]
+                if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                    tb.sync_to_window(win);
+                }
+            }
+            WindowEvent::Moved(_) => {
+                #[cfg(target_os = "macos")]
+                if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                    tb.sync_to_window(win);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
@@ -978,5 +1168,22 @@ mod tests {
             map_cursor_to_guest(900.0, 500.0, 1000, 1000, 1080, 1920),
             (32767, 16383)
         );
+    }
+
+    #[test]
+    fn emulator_settings_parse_and_serialize_roundtrip() {
+        let s = EmulatorSettings {
+            gpu: "software".to_string(),
+            display: "720x1280".to_string(),
+            scale: 0.75,
+            cpus: 2,
+            ram: "4G".to_string(),
+            mic: true,
+        };
+        let parsed = EmulatorSettings::parse(&s.serialize());
+        assert_eq!(parsed, s);
+
+        let fallback = EmulatorSettings::parse("gpu=invalid\nscale=999\ncpus=0\n");
+        assert_eq!(fallback, EmulatorSettings::default());
     }
 }

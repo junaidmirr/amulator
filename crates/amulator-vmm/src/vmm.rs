@@ -760,6 +760,12 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         register_virtio(3 + idx as u8, mmio_addr, bar0, irq, Box::new(blk));
     }
 
+    let host_audio = if effective_config.transport == TransportKind::Pci {
+        Some(HostAudio::open(effective_config.enable_mic))
+    } else {
+        None
+    };
+
     if let Some(sink) = display_sink {
         let base_slot = 3 + effective_config.disks.len() as u8;
         let base_mmio = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
@@ -782,6 +788,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             let kbd_h = kbd.event_handle(waker_fn.clone());
             let tab_h = tablet.event_handle(waker_fn.clone());
             let mt_h = multitouch.event_handle(waker_fn.clone());
+            let audio_h = host_audio.clone();
             std::thread::Builder::new()
                 .name("amulator-input".to_string())
                 .spawn(move || {
@@ -790,12 +797,20 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                             DisplayInputEvent::Key { .. } => kbd_h.push(ev),
                             DisplayInputEvent::Touch { .. } => mt_h.push(ev),
                             DisplayInputEvent::Rotate { .. } => gpu_rotate.trigger(),
+                            DisplayInputEvent::ToggleMute => {
+                                if let Some(ref ha) = audio_h {
+                                    ha.toggle_mute();
+                                }
+                            }
                             DisplayInputEvent::PointerMove { .. }
                             | DisplayInputEvent::PointerButton { .. } => {
                                 // Keep tablet as fallback when multitouch isn't handling Touch events.
                                 let _ = &tab_h;
                             }
-                            DisplayInputEvent::PasteClipboard | DisplayInputEvent::DropFile(_) => {}
+                            DisplayInputEvent::Recents
+                            | DisplayInputEvent::PasteClipboard
+                            | DisplayInputEvent::DropFile(_)
+                            | DisplayInputEvent::SaveSettings(_) => {}
                         }
                     }
                 })
@@ -824,11 +839,10 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         );
     }
 
-    if effective_config.transport == TransportKind::Pci {
-        let host_audio = HostAudio::open(effective_config.enable_mic);
+    if let Some(ha) = host_audio {
         let ac97 = Arc::new(Mutex::new(Ac97Pci::new(
             mem.mmap(),
-            host_audio.clone(),
+            ha.clone(),
             AC97_DEFAULT_NAM_BASE,
             AC97_DEFAULT_NABM_BASE,
             11,
@@ -840,7 +854,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         devs.bus
             .register_pio(AC97_DEFAULT_NABM_BASE, AC97_NABM_BAR_SIZE, ac97.clone());
         devs.ac97 = Some(ac97);
-        devs.audio_host = Some(host_audio);
+        devs.audio_host = Some(ha);
     }
 
     if let Some(ref snap) = loaded_snap {
