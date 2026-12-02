@@ -47,9 +47,9 @@ struct BootArgs {
     /// VirtIO transport (mmio or pci).
     #[arg(long, value_enum, default_value_t = TransportArg::Mmio)]
     transport: TransportArg,
-    /// Number of vCPUs.
-    #[arg(long, default_value_t = 1)]
-    cpus: u8,
+    /// Number of vCPUs (defaults to 4 when host has >= 4 cores, else 2).
+    #[arg(long)]
+    cpus: Option<u8>,
     /// Virtual display resolution (WxH).
     #[arg(long, default_value = "1080x1920")]
     display: String,
@@ -272,12 +272,26 @@ fn run_boot(args: BootArgs) -> Result<()> {
         GpuArg::Virgl => GpuMode::Virgl,
         GpuArg::VirglCgl => GpuMode::VirglCgl,
     };
+    let cpus = args
+        .cpus
+        .unwrap_or_else(|| {
+            if std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                >= 4
+            {
+                4
+            } else {
+                2
+            }
+        })
+        .max(1);
     let config = BootConfig {
         ram_size,
         disks,
         net_forwards,
         transport,
-        cpus: args.cpus.max(1),
+        cpus,
         display_width,
         display_height,
         gpu_mode,

@@ -50,4 +50,13 @@ Measured on macOS Intel (`x86_64`, `hw.cpufrequency=2000000000`) with `amulator 
 - **Main cause of `--cpus 2` jank**: guest vCPU contention (`system_server`, `SurfaceFlinger`, `Settings` UI/RenderThread, and `virtio-blk` sharing 2 vCPUs), compounded by the `4 ms` fence poll interval (now `500 µs`) and occasional `40–101 ms` Metal pipeline/shader compile spikes on `amulator-virgl`.
 
 > [!NOTE]
-> `--gpu software` remains the default until `--cpus 2` jank is consistently under 10% across all runs.
+> `--gpu software` remains the default until all Phase 5e checks complete.
+
+## Phase 5e 5-Run Warm-Boot Benchmark (`scripts/bench-settings.sh`, `--gpu virgl --headless`)
+
+Each configuration was measured over 5 warm-boot runs (copying a pre-warmed `data-warm.img` before every run; 4 swipes `640 600 640 200 300` in Settings). Values are **median `[min .. max]`**. Raw per-run outputs are saved in [bench-5e-cpus2.txt](bench-5e-cpus2.txt) and [bench-5e-cpus4.txt](bench-5e-cpus4.txt).
+
+| `--cpus` | Frames | Jank % | 50th (ms) | 90th (ms) | 95th (ms) | 99th (ms) | Host CPU % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `2` | `232 [230 .. 234]` | `0.00% [0.00% .. 13.91%]` | `5 [5 .. 7]` | `9 [8 .. 18]` | `9 [9 .. 19]` | `12 [10 .. 22]` | `109.8% [99.2% .. 115.7%]` |
+| `4` | `227 [226 .. 232]` | **`0.00% [0.00% .. 2.59%]`** | `6 [5 .. 6]` | `7 [6 .. 13]` | `8 [6 .. 15]` | `11 [8 .. 18]` | `108.3% [101.3% .. 158.6%]` |
