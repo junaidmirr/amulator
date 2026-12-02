@@ -224,11 +224,6 @@ impl ApplicationHandler<UserEvent> for App {
         let size = win.inner_size();
         self.win_w = size.width.max(1);
         self.win_h = size.height.max(1);
-        if let Ok(ctx) = softbuffer::Context::new(win.clone()) {
-            if let Ok(surface) = softbuffer::Surface::new(&ctx, win.clone()) {
-                self.surface = Some(surface);
-            }
-        }
         self.window = Some(win);
     }
 
@@ -312,10 +307,24 @@ impl App {
         {
             let iosurface_id = self.sink.fb.lock().unwrap().iosurface_id;
             if let Some(id) = iosurface_id {
+                let clear_sublayers = self.surface.take().is_some();
                 if let Some(ref win) = self.window {
-                    present_nsview_iosurface(win, id);
+                    present_nsview_iosurface(win, id, clear_sublayers);
                 }
                 return;
+            }
+        }
+        let fb = self.sink.fb.lock().unwrap();
+        if fb.width == 0 || fb.height == 0 || fb.pixels.is_empty() {
+            return;
+        }
+        if self.surface.is_none() {
+            if let Some(ref win) = self.window {
+                if let Ok(ctx) = softbuffer::Context::new(win.clone()) {
+                    if let Ok(surface) = softbuffer::Surface::new(&ctx, win.clone()) {
+                        self.surface = Some(surface);
+                    }
+                }
             }
         }
         let Some(ref mut surface) = self.surface else {
@@ -330,23 +339,18 @@ impl App {
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
         };
-        let fb = self.sink.fb.lock().unwrap();
-        if fb.width == 0 || fb.height == 0 || fb.pixels.is_empty() {
-            buf.fill(0);
-        } else {
-            // Nearest-neighbor blit from guest framebuffer to window surface.
-            let dst_w = self.win_w as usize;
-            let dst_h = self.win_h as usize;
-            let src_w = fb.width as usize;
-            let src_h = fb.height as usize;
-            for dy in 0..dst_h {
-                let sy = (dy * src_h) / dst_h;
-                let src_row = &fb.pixels[sy * src_w..(sy + 1) * src_w];
-                let dst_row = &mut buf[dy * dst_w..(dy + 1) * dst_w];
-                for (dx, px) in dst_row.iter_mut().enumerate() {
-                    let sx = (dx * src_w) / dst_w;
-                    *px = src_row[sx];
-                }
+        // Nearest-neighbor blit from guest framebuffer to window surface.
+        let dst_w = self.win_w as usize;
+        let dst_h = self.win_h as usize;
+        let src_w = fb.width as usize;
+        let src_h = fb.height as usize;
+        for dy in 0..dst_h {
+            let sy = (dy * src_h) / dst_h;
+            let src_row = &fb.pixels[sy * src_w..(sy + 1) * src_w];
+            let dst_row = &mut buf[dy * dst_w..(dy + 1) * dst_w];
+            for (dx, px) in dst_row.iter_mut().enumerate() {
+                let sx = (dx * src_w) / dst_w;
+                *px = src_row[sx];
             }
         }
         let _ = buf.present();
@@ -354,7 +358,7 @@ impl App {
 }
 
 #[cfg(target_os = "macos")]
-fn present_nsview_iosurface(win: &Window, iosurface_id: u32) {
+fn present_nsview_iosurface(win: &Window, iosurface_id: u32, clear_sublayers: bool) {
     use std::ffi::{c_char, c_void};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -408,6 +412,10 @@ fn present_nsview_iosurface(win: &Window, iosurface_id: u32) {
         let sel_layer = sel_registerName(c"layer".as_ptr());
         let layer = get_layer(ns_view, sel_layer);
         if !layer.is_null() {
+            if clear_sublayers {
+                let sel_sub = sel_registerName(c"setSublayers:".as_ptr());
+                set_contents(layer, sel_sub, std::ptr::null_mut());
+            }
             let sel_contents = sel_registerName(c"setContents:".as_ptr());
             set_contents(layer, sel_contents, surface);
         }
