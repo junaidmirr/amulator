@@ -243,11 +243,7 @@ impl VirtioDevice for VirtioBlk {
         Ok(())
     }
 
-    fn restore_device_state(
-        &mut self,
-        r: &mut SnapshotReader<'_>,
-        version: u32,
-    ) -> SnapResult<()> {
+    fn restore_device_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
         if version != 1 {
             return Err(SnapshotError::UnsupportedVersion {
                 expected: 1,

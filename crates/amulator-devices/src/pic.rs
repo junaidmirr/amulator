@@ -1,5 +1,7 @@
 use crate::bus::Device;
-use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
+use crate::snapshot::{
+    Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 
 /// Dual 8259A Programmable Interrupt Controller (master `0x20..=0x21`, slave `0xa0..=0xa1`).
 pub struct Pic8259 {

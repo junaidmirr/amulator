@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bus::Device;
-use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
+use crate::snapshot::{
+    Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 
 pub const LAPIC_BASE: u64 = 0xfee0_0000;
 pub const LAPIC_SIZE: u64 = 0x1000;

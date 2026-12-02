@@ -251,7 +251,9 @@ impl VirtioDevice for VirtioInput {
         self.config_subsel = r.read_u8()?;
         let count = r.read_u32()? as usize;
         if count > 4096 {
-            return Err(SnapshotError::InvalidBounds("virtio-input pending overflow"));
+            return Err(SnapshotError::InvalidBounds(
+                "virtio-input pending overflow",
+            ));
         }
         let mut q = self.pending.lock().unwrap();
         q.clear();

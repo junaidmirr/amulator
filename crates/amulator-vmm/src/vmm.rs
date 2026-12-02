@@ -16,9 +16,7 @@ use amulator_devices::{
     PIT_IRQ,
 };
 use amulator_display::{DisplayInputEvent, DisplaySink};
-use amulator_hv::{
-    Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, VcpuSnapshot, Vm, VmExit,
-};
+use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, VcpuSnapshot, Vm, VmExit};
 use amulator_net::{NetBackend, PortForward, SlirpBackend};
 use amulator_virtio::{
     GpuMode, InputKind, VirtioBlk, VirtioDevice, VirtioGpu, VirtioInput, VirtioMmio, VirtioNet,
@@ -648,14 +646,8 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             if display_sink.is_some() {
                 let base = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
                 full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{base:x}:12"));
-                full_cmdline.push_str(&format!(
-                    " virtio_mmio.device=4K@0x{:x}:14",
-                    base + 0x1000
-                ));
-                full_cmdline.push_str(&format!(
-                    " virtio_mmio.device=4K@0x{:x}:15",
-                    base + 0x2000
-                ));
+                full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{:x}:14", base + 0x1000));
+                full_cmdline.push_str(&format!(" virtio_mmio.device=4K@0x{:x}:15", base + 0x2000));
             }
         }
 
@@ -698,11 +690,11 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         lapic.set_timer_armer(timer_armer_fn);
     }
     let mut register_virtio =
-        |slot: u8, mmio_addr: u64, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>| match effective_config
-            .transport
-        {
-            TransportKind::Mmio => devs.register_virtio_mmio(mmio_addr, irq, dev),
-            TransportKind::Pci => devs.register_virtio_pci(slot, bar0, irq, dev),
+        |slot: u8, mmio_addr: u64, bar0: u32, irq: u8, dev: Box<dyn VirtioDevice>| {
+            match effective_config.transport {
+                TransportKind::Mmio => devs.register_virtio_mmio(mmio_addr, irq, dev),
+                TransportKind::Pci => devs.register_virtio_pci(slot, bar0, irq, dev),
+            }
         };
 
     register_virtio(
@@ -951,7 +943,8 @@ impl VmmControl {
         let guard = lock.lock().unwrap();
         let _guard = cv
             .wait_while(guard, |count| {
-                !shutdown.load(Ordering::Acquire) && *count < self.active_cpus.load(Ordering::Acquire)
+                !shutdown.load(Ordering::Acquire)
+                    && *count < self.active_cpus.load(Ordering::Acquire)
             })
             .unwrap();
         !was_paused
@@ -1015,10 +1008,9 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
 
     let vmm_meta = decode_vmm_meta(dec.find(*b"VMM0")?.payload)?;
     if vmm_meta.gpu_mode != 0 || config.gpu_mode != GpuMode::Software {
-        return Err(SnapshotError::InvalidData(
-            "snapshots only support --gpu software".into(),
-        )
-        .into());
+        return Err(
+            SnapshotError::InvalidData("snapshots only support --gpu software".into()).into(),
+        );
     }
     config.cpus = vmm_meta.cpus;
     config.transport = if vmm_meta.transport_pci {
@@ -1054,10 +1046,9 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
     }
     for (idx, (disk, meta)) in config.disks.iter().zip(disk_metas.iter()).enumerate() {
         if disk.read_only != meta.read_only {
-            return Err(SnapshotError::InvalidData(format!(
-                "disk {idx} read_only mismatch"
-            ))
-            .into());
+            return Err(
+                SnapshotError::InvalidData(format!("disk {idx} read_only mismatch")).into(),
+            );
         }
         if meta.read_only {
             let actual_len = std::fs::metadata(&disk.path)
@@ -1250,7 +1241,9 @@ fn save_vm_snapshot(
             .unwrap()
             .save_transport_state(&mut dw)
             .map_err(|e| e.to_string())?;
-        vdev_w.write_bytes(dw.as_slice()).map_err(|e| e.to_string())?;
+        vdev_w
+            .write_bytes(dw.as_slice())
+            .map_err(|e| e.to_string())?;
     }
 
     let vmm_payload = encode_vmm_meta(&VmmSnapMeta {
@@ -1319,7 +1312,8 @@ fn save_vm_snapshot(
         },
     ];
     let flags = if use_zstd { FLAG_ZSTD_RAM } else { 0 };
-    let container = encode_container(flags, mem.size() as u64, &sections).map_err(|e| e.to_string())?;
+    let container =
+        encode_container(flags, mem.size() as u64, &sections).map_err(|e| e.to_string())?;
     let tmp = dir.join("state.amsnap.tmp");
     std::fs::write(&tmp, &container).map_err(|e| format!("write state.amsnap: {e}"))?;
     std::fs::rename(&tmp, dir.join("state.amsnap"))
@@ -1408,14 +1402,8 @@ fn handle_control_client(
             }
             if let Some(dir_str) = dir_arg {
                 let initiated_pause = control.pause(wake_gate, shutdown);
-                let res = save_vm_snapshot(
-                    Path::new(dir_str),
-                    use_zstd,
-                    control,
-                    devs,
-                    mem,
-                    config,
-                );
+                let res =
+                    save_vm_snapshot(Path::new(dir_str), use_zstd, control, devs, mem, config);
                 if initiated_pause {
                     control.resume();
                 }

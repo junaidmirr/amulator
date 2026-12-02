@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use crate::bus::Device;
-use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
+use crate::snapshot::{
+    Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 
 pub const PCI_CONFIG_ADDR_PORT: u16 = 0x0cf8;
 pub const PCI_CONFIG_DATA_PORT: u16 = 0x0cfc;

@@ -241,7 +241,7 @@ pub fn encode_container(flags: u32, ram_size: u64, sections: &[OwnedSection]) ->
     if sections.len() > MAX_SECTIONS {
         return Err(SnapshotError::InvalidBounds("too many sections"));
     }
-    if ram_size == 0 || ram_size % 4096 != 0 || ram_size > MAX_RAM_BYTES {
+    if ram_size == 0 || !ram_size.is_multiple_of(4096) || ram_size > MAX_RAM_BYTES {
         return Err(SnapshotError::InvalidBounds("invalid ram_size"));
     }
     let table_len = sections.len() * SECTION_ENTRY_LEN;
@@ -291,7 +291,9 @@ impl<'a> DecodedContainer<'a> {
 /// Validates and decodes an untrusted `AMSNAP01` container buffer.
 pub fn decode_container(buf: &[u8]) -> Result<DecodedContainer<'_>> {
     if buf.len() < HEADER_LEN {
-        return Err(SnapshotError::InvalidBounds("container shorter than header"));
+        return Err(SnapshotError::InvalidBounds(
+            "container shorter than header",
+        ));
     }
     if &buf[0..8] != CONTAINER_MAGIC {
         return Err(SnapshotError::BadMagic);
@@ -316,7 +318,7 @@ pub fn decode_container(buf: &[u8]) -> Result<DecodedContainer<'_>> {
     let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
     let ram_size = u64::from_le_bytes(buf[16..24].try_into().unwrap());
     let section_count = u32::from_le_bytes(buf[24..28].try_into().unwrap()) as usize;
-    if ram_size == 0 || ram_size % 4096 != 0 || ram_size > MAX_RAM_BYTES {
+    if ram_size == 0 || !ram_size.is_multiple_of(4096) || ram_size > MAX_RAM_BYTES {
         return Err(SnapshotError::InvalidBounds("ram_size out of range"));
     }
     if section_count > MAX_SECTIONS {
@@ -341,7 +343,9 @@ pub fn decode_container(buf: &[u8]) -> Result<DecodedContainer<'_>> {
 
         let end = offset
             .checked_add(length)
-            .ok_or(SnapshotError::InvalidBounds("section offset+length overflow"))?;
+            .ok_or(SnapshotError::InvalidBounds(
+                "section offset+length overflow",
+            ))?;
         if offset < table_end as u64 || end > buf.len() as u64 {
             return Err(SnapshotError::InvalidBounds("section out of file bounds"));
         }

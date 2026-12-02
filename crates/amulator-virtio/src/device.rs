@@ -45,7 +45,11 @@ pub trait VirtioDevice: Send {
     }
 
     /// Restores device-specific state.
-    fn restore_device_state(&mut self, _r: &mut SnapshotReader<'_>, _version: u32) -> SnapResult<()> {
+    fn restore_device_state(
+        &mut self,
+        _r: &mut SnapshotReader<'_>,
+        _version: u32,
+    ) -> SnapResult<()> {
         Ok(())
     }
 

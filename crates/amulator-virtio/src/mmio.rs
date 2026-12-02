@@ -20,7 +20,11 @@ pub trait VirtioTransport: Send {
     fn poll_irq(&mut self) -> bool;
     fn prepare_snapshot(&mut self) -> SnapResult<()>;
     fn save_transport_state(&self, w: &mut SnapshotWriter) -> SnapResult<()>;
-    fn restore_transport_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()>;
+    fn restore_transport_state(
+        &mut self,
+        r: &mut SnapshotReader<'_>,
+        version: u32,
+    ) -> SnapResult<()>;
     fn on_post_restore(&mut self);
 }
 

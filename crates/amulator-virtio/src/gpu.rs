@@ -894,11 +894,7 @@ impl VirtioDevice for VirtioGpu {
         Ok(())
     }
 
-    fn restore_device_state(
-        &mut self,
-        r: &mut SnapshotReader<'_>,
-        version: u32,
-    ) -> SnapResult<()> {
+    fn restore_device_state(&mut self, r: &mut SnapshotReader<'_>, version: u32) -> SnapResult<()> {
         if version != 1 {
             return Err(SnapshotError::UnsupportedVersion {
                 expected: 1,
@@ -920,7 +916,9 @@ impl VirtioDevice for VirtioGpu {
         self.scanout_rect = (sw, sh);
         let res_count = r.read_u32()? as usize;
         if res_count > 256 {
-            return Err(SnapshotError::InvalidBounds("virtio-gpu resource count > 256"));
+            return Err(SnapshotError::InvalidBounds(
+                "virtio-gpu resource count > 256",
+            ));
         }
         self.resources.clear();
         for _ in 0..res_count {
@@ -931,7 +929,9 @@ impl VirtioDevice for VirtioGpu {
             let pixels = r.read_bytes(64 * 1024 * 1024)?;
             let back_len = r.read_u32()? as usize;
             if back_len > 4096 {
-                return Err(SnapshotError::InvalidBounds("virtio-gpu backing count > 4096"));
+                return Err(SnapshotError::InvalidBounds(
+                    "virtio-gpu backing count > 4096",
+                ));
             }
             let mut backing = Vec::with_capacity(back_len);
             for _ in 0..back_len {

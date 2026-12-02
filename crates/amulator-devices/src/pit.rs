@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use crate::bus::Device;
-use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
+use crate::snapshot::{
+    Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 
 pub const PIT_IRQ: u8 = 0;
 const PIT_HZ: u64 = 1_193_182;
@@ -126,7 +128,10 @@ impl Channel {
         let has_start = r.read_bool()?;
         let elapsed_ns = r.read_u64()?;
         self.started_at = if has_start {
-            Some(now.checked_sub(Duration::from_nanos(elapsed_ns)).unwrap_or(now))
+            Some(
+                now.checked_sub(Duration::from_nanos(elapsed_ns))
+                    .unwrap_or(now),
+            )
         } else {
             None
         };

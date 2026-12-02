@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::io::Write;
 
 use crate::bus::Device;
-use crate::snapshot::{Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter};
+use crate::snapshot::{
+    Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
+};
 
 pub const COM1_PORT: u16 = 0x3f8;
 pub const COM1_IRQ: u8 = 4;

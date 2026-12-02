@@ -158,9 +158,7 @@ fn resolve_snapshot_dir(name: &Path) -> PathBuf {
     if s.contains('/') || s.starts_with('.') {
         name.to_path_buf()
     } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".amulator/snapshots")
-            .join(name)
+        PathBuf::from(home).join(".amulator/snapshots").join(name)
     } else {
         name.to_path_buf()
     }
@@ -312,8 +310,9 @@ fn run_boot(args: BootArgs) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let restore_from = args.restore.as_deref().map(resolve_snapshot_dir);
     let kernel = match args.kernel {
-        Some(ref k) => std::fs::read(k)
-            .with_context(|| format!("failed to read kernel {}", k.display()))?,
+        Some(ref k) => {
+            std::fs::read(k).with_context(|| format!("failed to read kernel {}", k.display()))?
+        }
         None if restore_from.is_some() => Vec::new(),
         None => bail!("--kernel is required unless --restore is specified"),
     };

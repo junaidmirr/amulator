@@ -1022,7 +1022,8 @@ fn hvf_snapshot_alpine_roundtrip() {
     let kernel = std::fs::read(&kernel_path).unwrap();
     let initrd = std::fs::read(&initrd_path).unwrap();
     let sock = std::env::temp_dir().join(format!("amulator_alp_snap_{}.sock", std::process::id()));
-    let snap_dir = std::env::temp_dir().join(format!("amulator_alp_snapdir_{}", std::process::id()));
+    let snap_dir =
+        std::env::temp_dir().join(format!("amulator_alp_snapdir_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&snap_dir);
 
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -1078,7 +1079,8 @@ fn hvf_snapshot_alpine_roundtrip() {
     let out2 = Arc::new(Mutex::new(Vec::new()));
     let out2_c = out2.clone();
     let (tx2, rx2) = std::sync::mpsc::channel::<Vec<u8>>();
-    let sock2 = std::env::temp_dir().join(format!("amulator_alp_snap2_{}.sock", std::process::id()));
+    let sock2 =
+        std::env::temp_dir().join(format!("amulator_alp_snap2_{}.sock", std::process::id()));
     let sock2_c = sock2.clone();
     let snap_c = snap_dir.clone();
     let h2 = std::thread::spawn(move || {
@@ -1121,7 +1123,10 @@ fn hvf_snapshot_alpine_roundtrip() {
     eprintln!("h2 result: {h2_res:?}");
     let text2 = String::from_utf8_lossy(&out2.lock().unwrap()).into_owned();
     let _ = std::fs::remove_dir_all(&snap_dir);
-    assert!(saw_echo, "Restored Alpine did not respond on serial! output:\n{text2}");
+    assert!(
+        saw_echo,
+        "Restored Alpine did not respond on serial! output:\n{text2}"
+    );
 }
 
 #[test]
@@ -1212,7 +1217,15 @@ fn hvf_snapshot_20_cycles_and_fuzz_reject() {
                 restore_from: Some(restore_c),
                 ..Default::default()
             };
-            boot_linux_with_config(&hv, &[], None, "", &cfg, Box::new(SharedBuf(out_c)), Some(&rx))
+            boot_linux_with_config(
+                &hv,
+                &[],
+                None,
+                "",
+                &cfg,
+                Box::new(SharedBuf(out_c)),
+                Some(&rx),
+            )
         });
         std::thread::sleep(std::time::Duration::from_millis(150));
         let tag = format!("CYCLE_{cycle}_OK");
@@ -1234,7 +1247,10 @@ fn hvf_snapshot_20_cycles_and_fuzz_reject() {
             writeln!(s, "save {}", next_snap.display()).unwrap();
             let mut line = String::new();
             BufReader::new(&s).read_line(&mut line).unwrap();
-            assert!(line.starts_with("OK saved"), "cycle {cycle} save failed: {line}");
+            assert!(
+                line.starts_with("OK saved"),
+                "cycle {cycle} save failed: {line}"
+            );
             writeln!(s, "quit").unwrap();
         }
         assert!(h.join().is_ok(), "cycle {cycle} VM panicked");
@@ -1248,7 +1264,11 @@ fn hvf_snapshot_20_cycles_and_fuzz_reject() {
     std::fs::create_dir_all(&bad_dir).unwrap();
 
     // 1) Truncated state.amsnap
-    std::fs::write(bad_dir.join("state.amsnap"), &orig_state[..orig_state.len() / 2]).unwrap();
+    std::fs::write(
+        bad_dir.join("state.amsnap"),
+        &orig_state[..orig_state.len() / 2],
+    )
+    .unwrap();
     let res = boot_linux_with_config(
         &hv,
         &[],

@@ -111,7 +111,7 @@ fn is_zero_page(page: &[u8]) -> bool {
 /// Builds the sparse `AMRAM001` byte stream in memory or writes it directly to `ram.bin` / `ram.zst`.
 pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapResult<()> {
     let ram_size = mem.size();
-    if ram_size == 0 || ram_size % PAGE_SIZE != 0 || (ram_size as u64) > MAX_RAM_BYTES {
+    if ram_size == 0 || !ram_size.is_multiple_of(PAGE_SIZE) || (ram_size as u64) > MAX_RAM_BYTES {
         return Err(SnapshotError::InvalidBounds("invalid guest RAM size"));
     }
     let total_pages = ram_size / PAGE_SIZE;
@@ -205,7 +205,10 @@ struct ParsedRamHeader {
     pfns: Vec<u64>,
 }
 
-fn parse_and_validate_ram_header(buf: &[u8], expected_ram_size: usize) -> SnapResult<ParsedRamHeader> {
+fn parse_and_validate_ram_header(
+    buf: &[u8],
+    expected_ram_size: usize,
+) -> SnapResult<ParsedRamHeader> {
     if buf.len() < RAM_HEADER_LEN {
         return Err(SnapshotError::InvalidBounds("ram header truncated"));
     }
@@ -312,9 +315,8 @@ pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> Snap
     let compressed = std::fs::read(dir.join("ram.zst"))
         .map_err(|e| SnapshotError::InvalidData(format!("read ram.zst: {e}")))?;
     // SAFETY: `compressed` is a valid byte slice.
-    let decomp_size = unsafe {
-        ZSTD_getFrameContentSize(compressed.as_ptr().cast::<c_void>(), compressed.len())
-    };
+    let decomp_size =
+        unsafe { ZSTD_getFrameContentSize(compressed.as_ptr().cast::<c_void>(), compressed.len()) };
     let max_stream = (mem.size() as u64) + 64 * 1024 * 1024;
     if decomp_size == u64::MAX || decomp_size == u64::MAX - 1 || decomp_size > max_stream {
         return Err(SnapshotError::InvalidBounds("invalid zstd RAM frame size"));
@@ -331,7 +333,9 @@ pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> Snap
     };
     // SAFETY: `ZSTD_isError` checks `ZSTD_decompress` status.
     if unsafe { ZSTD_isError(got) } != 0 || got != raw.len() {
-        return Err(SnapshotError::InvalidData("zstd decompression failed".into()));
+        return Err(SnapshotError::InvalidData(
+            "zstd decompression failed".into(),
+        ));
     }
     let parsed = parse_and_validate_ram_header(&raw, mem.size())?;
     let needed = parsed
@@ -578,7 +582,9 @@ pub fn decode_net_meta(payload: &[u8]) -> SnapResult<Vec<amulator_net::PortForwa
     let mut r = SnapshotReader::new(payload);
     let count = r.read_u32()? as usize;
     if count > 128 {
-        return Err(SnapshotError::InvalidBounds("too many port forwards in NET0"));
+        return Err(SnapshotError::InvalidBounds(
+            "too many port forwards in NET0",
+        ));
     }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {

@@ -82,7 +82,9 @@ impl Snapshot for VirtQueue {
         let used_addr = r.read_u64()?;
         let next_avail = r.read_u16()?;
         let next_used = r.read_u16()?;
-        if max_size != self.max_size || size > self.max_size || (size != 0 && !size.is_power_of_two())
+        if max_size != self.max_size
+            || size > self.max_size
+            || (size != 0 && !size.is_power_of_two())
         {
             return Err(SnapshotError::InvalidBounds("invalid virtqueue size"));
         }

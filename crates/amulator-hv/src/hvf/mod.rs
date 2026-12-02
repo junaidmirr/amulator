@@ -676,11 +676,12 @@ impl Vcpu for HvfVcpu {
         let mut fpstate = vec![0u8; 4096];
         ffi::vcpu_read_fpstate(self.id, &mut fpstate)?;
 
-        let interruptibility = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_INTERRUPTIBILITY)? as u32;
+        let interruptibility =
+            ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_INTERRUPTIBILITY)? as u32;
         let activity_state = ffi::vmx_read_vmcs(self.id, ffi::VMCS_GUEST_ACTIVITY_STATE)? as u32;
         let vmentry_irq_info = ffi::vmx_read_vmcs(self.id, ffi::VMCS_CTRL_VMENTRY_IRQ_INFO)? as u32;
-        let guest_tsc = ffi::vcpu_read_msr(self.id, 0x0000_0010)
-            .unwrap_or_else(|_| ffi::tsc_clock());
+        let guest_tsc =
+            ffi::vcpu_read_msr(self.id, 0x0000_0010).unwrap_or_else(|_| ffi::tsc_clock());
 
         Ok(crate::traits::VcpuSnapshot {
             gprs,
