@@ -1,8 +1,8 @@
 //! Intel 82801AA AC97 PCI audio controller (`0x8086:0x2415`) for `snd-intel8x0`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use amulator_devices::snapshot::{
     Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
@@ -607,6 +607,7 @@ impl Ac97State {
 /// PCI + PIO wrapper for Intel AC97 (`8086:2415`) with a background DMA pump thread.
 pub struct Ac97Pci {
     state: Arc<Mutex<Ac97State>>,
+    wake_cv: Arc<Condvar>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -621,25 +622,65 @@ impl Ac97Pci {
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let state = Arc::new(Mutex::new(Ac97State::new(
-            mem, host, nam_base, nabm_base, irq_line, waker,
+            mem,
+            host.clone(),
+            nam_base,
+            nabm_base,
+            irq_line,
+            waker,
         )));
+        let wake_cv = Arc::new(Condvar::new());
         let stop = Arc::new(AtomicBool::new(false));
         let st_c = state.clone();
+        let cv_c = wake_cv.clone();
         let stop_c = stop.clone();
+        let host_c = host;
         let worker = std::thread::Builder::new()
             .name("amulator-ac97".to_string())
             .spawn(move || {
+                let mut stream_playing = false;
+                let mut idle_since: Option<Instant> = None;
+                let mut guard = st_c.lock().unwrap();
                 while !stop_c.load(Ordering::Acquire) {
-                    {
-                        let mut guard = st_c.lock().unwrap();
-                        guard.step_dma();
+                    let any_running = guard
+                        .boxes
+                        .iter()
+                        .any(|b| (b.cr & CR_RPBM) != 0 && (b.sr & SR_DCH) == 0);
+                    let ring_nonempty = !host_c.playback_ring.is_empty();
+                    if !any_running && !ring_nonempty {
+                        if stream_playing {
+                            let since = *idle_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs(1) {
+                                host_c.set_output_playing(false);
+                                stream_playing = false;
+                                idle_since = None;
+                            } else {
+                                drop(guard);
+                                std::thread::sleep(Duration::from_millis(50));
+                                guard = st_c.lock().unwrap();
+                                continue;
+                            }
+                        }
+                        guard = cv_c.wait(guard).unwrap();
+                        continue;
                     }
+                    idle_since = None;
+                    let out_running =
+                        (guard.boxes[1].cr & CR_RPBM) != 0 && (guard.boxes[1].sr & SR_DCH) == 0;
+                    if out_running && !stream_playing {
+                        host_c.set_output_playing(true);
+                        stream_playing = true;
+                    }
+                    guard.step_dma();
+                    drop(guard);
                     std::thread::sleep(Duration::from_millis(DMA_TICK_MS));
+                    guard = st_c.lock().unwrap();
                 }
             })
             .ok();
         Self {
             state,
+            wake_cv,
             stop,
             worker,
         }
@@ -658,6 +699,7 @@ impl Ac97Pci {
 impl Drop for Ac97Pci {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake_cv.notify_all();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -684,6 +726,13 @@ impl Device for Ac97Pci {
         } else if port >= guard.nabm_base && port < guard.nabm_base + AC97_NABM_BAR_SIZE {
             let off = port - guard.nabm_base;
             guard.nabm_write(off, size, val);
+            let any_running = guard
+                .boxes
+                .iter()
+                .any(|b| (b.cr & CR_RPBM) != 0 && (b.sr & SR_DCH) == 0);
+            if any_running {
+                self.wake_cv.notify_all();
+            }
         }
     }
 }

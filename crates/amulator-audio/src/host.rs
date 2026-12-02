@@ -94,6 +94,16 @@ impl HostAudio {
         shared
     }
 
+    pub fn set_output_playing(&self, playing: bool) {
+        if let Some(ref s) = self._out_stream {
+            if playing {
+                let _ = s.play();
+            } else {
+                let _ = s.pause();
+            }
+        }
+    }
+
     pub fn stats(&self) -> AudioStats {
         AudioStats {
             playback_samples: self.playback_samples.load(Ordering::Relaxed),
@@ -167,14 +177,12 @@ impl HostAudio {
 
         match stream_res {
             Ok(s) => {
-                if let Err(e) = s.play() {
-                    tracing::warn!("failed to start audio output stream: {e}");
-                    return None;
-                }
+                // Start paused so idle VMs incur zero CoreAudio callback CPU until guest plays audio.
+                let _ = s.pause();
                 tracing::info!(
                     rate = dev_rate,
                     channels = dev_channels,
-                    "CoreAudio playback stream started"
+                    "CoreAudio playback stream ready (paused until playback)"
                 );
                 Some(s)
             }
