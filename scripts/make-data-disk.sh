@@ -49,3 +49,39 @@ if [[ -x "${DEBUGFS}" ]]; then
 fi
 
 echo "Created ext4 /data disk: ${OUT_IMG} (${SIZE_MB} MiB)"
+
+if [[ "${WARM:-0}" == "1" ]]; then
+    ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+    EMU="${EMU:-$ROOT/target/release/amulator}"
+    ADB="${ADB:-adb}"
+    if [[ ! -x "$ADB" ]] && [[ -x "$HOME/Library/Android/sdk/platform-tools/adb" ]]; then
+        ADB="$HOME/Library/Android/sdk/platform-tools/adb"
+    fi
+    if [[ -x "$EMU" ]]; then
+        echo "Pre-warming ${OUT_IMG}..."
+        "$EMU" boot \
+            --kernel "$ROOT/target/android/kernel" \
+            --initrd "$ROOT/target/android/initrd.img" \
+            --disk "$ROOT/target/android/android-x86_64-9.0-r2.iso:ro" \
+            --disk "$OUT_IMG" \
+            --ram 2G --cpus 4 --transport pci --gpu software --headless \
+            --forward tcp:5555-:5555 \
+            --cmdline "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL=0 VIRT_WIFI=0 quiet mitigations=off tsc=reliable" \
+            >/dev/null 2>&1 &
+        EMU_PID=$!
+        "$ADB" disconnect 127.0.0.1:5555 >/dev/null 2>&1 || true
+        for _ in $(seq 1 90); do
+            "$ADB" connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+            if [[ "$("$ADB" -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" == "1" ]]; then
+                break
+            fi
+            sleep 1
+        done
+        sleep 20
+        "$ADB" -s 127.0.0.1:5555 shell reboot -p >/dev/null 2>&1 || true
+        wait "$EMU_PID" 2>/dev/null || true
+        echo "Pre-warmed ${OUT_IMG} ready."
+    else
+        echo "WARN: ${EMU} not built yet; skipping WARM=1 pre-warm." >&2
+    fi
+fi
