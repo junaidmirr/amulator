@@ -20,8 +20,8 @@ pub trait DisplaySink: Send + Sync {
     fn frame_count(&self) -> u64;
 }
 
-/// Input event forwarded from the display window to `virtio-input`.
-#[derive(Debug, Clone, Copy)]
+/// Input event forwarded from the display window to `virtio-input` or host handlers.
+#[derive(Debug, Clone)]
 pub enum DisplayInputEvent {
     Key {
         keycode: u16,
@@ -46,6 +46,8 @@ pub enum DisplayInputEvent {
     Rotate {
         clockwise: bool,
     },
+    PasteClipboard,
+    DropFile(std::path::PathBuf),
 }
 
 /// Headless sink used by `--headless` and integration tests.
@@ -95,6 +97,7 @@ pub struct WindowDisplaySink {
     iosurface_frames: AtomicU64,
     xrgb_frames: AtomicU64,
     debug_overlay: AtomicBool,
+    status_banner: Mutex<Option<(String, Instant)>>,
     proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
 }
 
@@ -118,8 +121,16 @@ impl WindowDisplaySink {
             iosurface_frames: AtomicU64::new(0),
             xrgb_frames: AtomicU64::new(0),
             debug_overlay: AtomicBool::new(false),
+            status_banner: Mutex::new(None),
             proxy: Mutex::new(None),
         })
+    }
+
+    pub fn set_status_banner(&self, msg: impl Into<String>) {
+        *self.status_banner.lock().unwrap() = Some((msg.into(), Instant::now()));
+        if let Some(ref p) = *self.proxy.lock().unwrap() {
+            let _ = p.send_event(UserEvent::Redraw);
+        }
     }
 
     pub fn set_debug_overlay(&self, enabled: bool) {
@@ -330,6 +341,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::DroppedFile(path) => {
+                (self.on_input)(DisplayInputEvent::DropFile(path));
+            }
             WindowEvent::Resized(size) => {
                 self.win_w = size.width.max(1);
                 self.win_h = size.height.max(1);
@@ -351,6 +365,14 @@ impl ApplicationHandler<UserEvent> for App {
                             ));
                         }
                         (self.on_input)(DisplayInputEvent::Rotate { clockwise });
+                        return;
+                    }
+                    if event.state == ElementState::Pressed
+                        && !event.repeat
+                        && self.super_held
+                        && code == KeyCode::KeyV
+                    {
+                        (self.on_input)(DisplayInputEvent::PasteClipboard);
                         return;
                     }
                     if let Some(evdev) = map_keycode(code) {
@@ -503,7 +525,25 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl App {
     fn draw_frame(&mut self) {
-        if self.sink.debug_overlay.load(Ordering::Relaxed) {
+        let active_banner = {
+            let mut b = self.sink.status_banner.lock().unwrap();
+            match b.as_ref() {
+                Some((msg, t0)) if t0.elapsed().as_secs_f64() < 4.0 => Some(msg.clone()),
+                Some(_) => {
+                    *b = None;
+                    if let Some(ref win) = self.window {
+                        win.set_title(&self.title);
+                    }
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(ref msg) = active_banner {
+            if let Some(ref win) = self.window {
+                win.set_title(&format!("{} — {msg}", self.title));
+            }
+        } else if self.sink.debug_overlay.load(Ordering::Relaxed) {
             let elapsed = self.fps_t0.elapsed().as_secs_f64();
             if elapsed >= 0.5 {
                 let total = self.sink.frame_count();

@@ -885,14 +885,25 @@ fn run_boot(args: BootArgs) -> Result<()> {
             res
         })?;
 
+    let banner_sink = sink.clone();
     run_window_loop_with_scale(
         "Amulator",
         display_width,
         display_height,
         args.scale,
         sink.clone(),
-        move |ev| {
-            let _ = input_tx.send(ev);
+        move |ev| match ev {
+            DisplayInputEvent::PasteClipboard => {
+                let b = banner_sink.clone();
+                std::thread::spawn(move || handle_clipboard_paste(&b));
+            }
+            DisplayInputEvent::DropFile(path) => {
+                let b = banner_sink.clone();
+                std::thread::spawn(move || handle_dropped_file(&path, &b));
+            }
+            other => {
+                let _ = input_tx.send(other);
+            }
         },
     )
     .map_err(|e| anyhow::anyhow!("display window error: {e}"))?;
@@ -1063,5 +1074,125 @@ impl io::Write for ConsoleObserver {
 
     fn flush(&mut self) -> io::Result<()> {
         io::stdout().lock().flush()
+    }
+}
+
+fn is_apk_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+}
+
+fn escape_adb_input_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => out.push_str("%s"),
+            '\'' => out.push_str("'\\''"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => {}
+        }
+        if out.len() >= 4096 {
+            break;
+        }
+    }
+    out
+}
+
+fn handle_clipboard_paste(sink: &WindowDisplaySink) {
+    let Some(adb) = find_adb_binary() else {
+        sink.set_status_banner("Paste failed: adb not found");
+        return;
+    };
+    let Ok(pb) = Command::new("pbpaste").output() else {
+        sink.set_status_banner("Paste failed: pbpaste error");
+        return;
+    };
+    let raw = String::from_utf8_lossy(&pb.stdout);
+    let escaped = escape_adb_input_text(&raw);
+    if escaped.is_empty() {
+        sink.set_status_banner("Clipboard empty (ASCII only)");
+        return;
+    }
+    let _ = Command::new(&adb)
+        .args(["connect", "127.0.0.1:5555"])
+        .output();
+    let cmd = format!("input text '{escaped}'");
+    match Command::new(&adb)
+        .args(["-s", "127.0.0.1:5555", "shell", &cmd])
+        .output()
+    {
+        Ok(o) if o.status.success() => sink.set_status_banner("Clipboard pasted"),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let line = err.lines().next().unwrap_or("adb error");
+            sink.set_status_banner(format!("Paste failed: {line}"));
+        }
+        Err(e) => sink.set_status_banner(format!("Paste failed: {e}")),
+    }
+}
+
+fn handle_dropped_file(path: &std::path::Path, sink: &WindowDisplaySink) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    if !is_apk_file(path) {
+        sink.set_status_banner(format!("Rejected non-APK: {name}"));
+        return;
+    }
+    let Some(adb) = find_adb_binary() else {
+        sink.set_status_banner("Install failed: adb not found");
+        return;
+    };
+    sink.set_status_banner(format!("Installing {name}..."));
+    let _ = Command::new(&adb)
+        .args(["connect", "127.0.0.1:5555"])
+        .output();
+    match Command::new(&adb)
+        .args(["-s", "127.0.0.1:5555", "install", "-r"])
+        .arg(path)
+        .output()
+    {
+        Ok(o) if o.status.success() => sink.set_status_banner(format!("Installed {name}")),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let out = String::from_utf8_lossy(&o.stdout);
+            let line = err
+                .lines()
+                .chain(out.lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("adb install error");
+            sink.set_status_banner(format!("Install failed: {line}"));
+        }
+        Err(e) => sink.set_status_banner(format!("Install failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_adb_input_neutralizes_shell_metachars() {
+        assert_eq!(escape_adb_input_text("hello world"), "hello%sworld");
+        assert_eq!(
+            escape_adb_input_text("a'; rm -rf /; $(id) `uname`"),
+            "a'\\'';%srm%s-rf%s/;%s$(id)%s`uname`"
+        );
+        assert_eq!(escape_adb_input_text("hi\n\tthere"), "hi%s%sthere");
+    }
+
+    #[test]
+    fn apk_validation_rejects_non_apk() {
+        let dir = std::env::temp_dir();
+        let txt = dir.join("amulator_test_not_apk.txt");
+        let apk = dir.join("amulator_test_app.APK");
+        std::fs::write(&txt, b"hi").unwrap();
+        std::fs::write(&apk, b"pk").unwrap();
+        assert!(!is_apk_file(&txt));
+        assert!(is_apk_file(&apk));
+        assert!(!is_apk_file(&dir));
+        let _ = std::fs::remove_file(&txt);
+        let _ = std::fs::remove_file(&apk);
     }
 }
