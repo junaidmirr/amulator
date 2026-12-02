@@ -12,6 +12,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install native build dependencies
+        run: brew install libslirp zstd virglrenderer
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -21,10 +24,23 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        env:
+          VIRGLRENDERER_LIB_DIR: /usr/local/opt/virglrenderer/lib
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build
+        env:
+          VIRGLRENDERER_LIB_DIR: /usr/local/opt/virglrenderer/lib
         run: cargo build --workspace
 
-      - name: Test
-        run: cargo test --workspace
+      - name: Unit tests
+        # Note: Hosted macOS runners do not expose Hypervisor.framework (kern.hv_support=0).
+        # Run `./scripts/run-hvf-tests.sh` locally on a Mac Intel host for HVF guest tests.
+        env:
+          VIRGLRENDERER_LIB_DIR: /usr/local/opt/virglrenderer/lib
+        run: cargo test --workspace --lib
+
+      - name: cargo-deny (licenses & advisories)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check advisories licenses sources
