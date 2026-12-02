@@ -18,8 +18,13 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", angle_dir.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", angle_dir.display());
         println!("cargo:rustc-link-lib=dylib=EGL");
+        println!("cargo:rustc-link-lib=dylib=GLESv2");
     }
     println!("cargo:rustc-link-lib=dylib=virglrenderer");
     #[cfg(target_os = "macos")]
-    println!("cargo:rustc-link-lib=framework=OpenGL");
+    {
+        println!("cargo:rustc-link-lib=framework=OpenGL");
+        println!("cargo:rustc-link-lib=framework=IOSurface");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    }
 }

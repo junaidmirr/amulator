@@ -1,29 +1,21 @@
-# GPU Acceleration Results (Phase 5b: `virtio-gpu` 3D + `virglrenderer`)
+# GPU Acceleration Results (Phase 5c: ANGLE Metal + Zero-Copy `IOSurface`)
 
 Measured on macOS Intel (`x86_64`, `hw.cpufrequency=2000000000`) with `amulator boot --headless --ram 2G --cpus 2 --transport pci --forward tcp:5555-:5555` running Android-x86 9.0-r2 (`VIRT_WIFI=0`).
 
-## Guest Graphics Stack (`--gpu virgl`, `HWACCEL=1`)
-
-- **SurfaceFlinger GLES**: `Red Hat, virgl, OpenGL ES 3.0 Mesa 19.3.5 (git-05099a8cca)`
-- **Kernel DRM**: `[drm] virgl 3d acceleration enabled`, `number of scanouts: 1`, `number of cap sets: 2` (`id 1 max-version 1 max-size 308`, `id 2 max-version 2 max-size 1408`)
-- **HALs**: `ro.hardware.gralloc = gbm`, `ro.hardware.hwcomposer = drm`
-- **Host backend**: `virglrenderer` 1.3.0 on macOS CGL (OpenGL 4.1 / 3.2 Core shared contexts) on a dedicated `"amulator-virgl"` render thread; scanout presented via `virgl_renderer_transfer_read_iov` slow-path readback to `softbuffer`.
-
 ## Before / After Comparison
 
-| Metric | Software (`--gpu software`, `HWACCEL=0`, `1080x1920`) | VirGL (`--gpu virgl`, `HWACCEL=1`, `1280x768`) |
-| --- | --- | --- |
-| SurfaceFlinger GLES renderer | `Google SwiftShader, OpenGL ES 3.0` | `Red Hat, virgl, OpenGL ES 3.0 Mesa 19.3.5` |
-| Boot to `sys.boot_completed=1` | `24.95s` (cold) / `25.05s` (warm) | `25.02s` |
-| Idle host CPU (home screen) | `2.7%` of 1 core (`0.80s` in `30s`, warm boot after `120s` settle; `4.4%` with `--stats`, `total=766–1117 exits/s`) | `1.1% – 1.6%` of 1 core (home screen); `39.2%` after Settings (first-boot `system_server`/`gms` I/O, not GPU polling) |
-| Settings scroll (`dumpsys gfxinfo`) | `105` frames in `5.73s` (`~18.3 fps`), `100%` jank, `50th=73ms, 90th=93ms, 95th=101ms, 99th=121ms`, `178.9%` CPU | `161` frames in `6.83s` (`~23.6 fps`), `57.76%` jank (`93/161`), `50th=21ms, 90th=93ms, 95th=133ms, 99th=150ms`, `136.0%` CPU |
-| Fences (`--gpu-trace`) | N/A | `3210` created, `3210` signaled (`0` stuck) |
-| `Illegal resource` errors | N/A | `0` |
+| Metric | Software (`--gpu software`, `HWACCEL=0`, `1080x1920`) | VirGL CGL (`--gpu virgl-cgl`, `HWACCEL=1`, `1280x768`, CPU readback) | VirGL ANGLE Metal + IOSurface (`--gpu virgl`, `HWACCEL=1`, `1280x768`) |
+| --- | --- | --- | --- |
+| SurfaceFlinger GLES renderer | `Google SwiftShader, OpenGL ES 3.0` | `Red Hat, virgl, OpenGL ES 3.0 Mesa 19.3.5` | `Red Hat, virgl, OpenGL ES 2.0 Mesa 19.3.5` |
+| Host GL backend | CPU (`softbuffer`) | macOS CGL 4.1 Core + `glReadPixels` | ANGLE Metal (`libEGL` + `libGLESv2`) + `EGL_ANGLE_iosurface_client_buffer` + `CALayer.contents` |
+| Boot to `sys.boot_completed=1` | `24.95s` (cold) / `25.05s` (warm) | `25.02s` | `21.29s` |
+| Idle host CPU | `2.7%` (`0.80s` in `30s`, warm boot after `120s` settle; `4.4%` with `--stats`, `total=766–1117 exits/s`) | `1.1%–1.6%` (home) / `39.2%` (post-Settings, first-boot GMS I/O) | `7.7%` (`0.77s` in `10s`, post-Settings) |
+| Settings scroll (`dumpsys gfxinfo`) | `105` frames in `5.73s` (`~18.3 fps`) | `161` frames in `6.83s` (`~23.6 fps`) | **`168` frames in `5.42s` (`~31.0 fps`)** |
+| Janky frames | `105 / 105` (`100.00%`) | `93 / 161` (`57.76%`) | `103 / 168` (`61.31%`) |
+| Frame time 50th / 90th / 95th / 99th | `73 / 93 / 101 / 121 ms` | `21 / 93 / 133 / 150 ms` | **`21 / 65 / 85 / 113 ms`** |
+| Scroll host CPU | `178.9%` of 1 core | `136.0%` of 1 core | `155.0%` of 1 core |
+| Fences (`--gpu-trace`) | N/A | `3210` created, `3210` signaled | `2204` created, `2204` signaled (`0` stuck) |
+| `virgl` / shader errors | N/A | `340` (`Illegal shader 0` on Apple GL 4.1 GLSL) | **`0`** (`ERRORS(0x12xx)=0`) |
 
 > [!NOTE]
-> The `1280x768` resolution in `--gpu virgl` comes from Android-x86's `init.sh` (`video=${video:-1280x768}` for `*DRM*emulated`). With `MAX_BACKING_ENTRIES = 65536` and cumulative fence signaling (`fence_id <= fid`), `Settings` opens and scrolls cleanly with zero stuck fences and zero `Illegal resource` errors.
-
-## Known Remaining Quirks (Deferred Beyond Phase 5b)
-
-1. **Apple OpenGL 4.1 Core GLSL compiler**: Some `virglrenderer` TGSI-to-GLSL shaders emit `vec4(temp0).xxxx .x`, causing `vrend_compile_shader: Illegal shader 0` (`337` `CMD_SUBMIT_3D` `0x1200` errors during Settings scroll). Switching to ANGLE (Metal backend) in a future phase will eliminate Apple desktop GLSL quirks.
-2. **Slow-path scanout readback**: `CMD_RESOURCE_FLUSH` currently uses `virgl_renderer_transfer_read_iov` to CPU memory for `softbuffer` (`IOSurface`/Metal zero-copy is deferred to a later phase).
+> `--gpu software` remains the default until Settings scroll jank is under 10%. Notice that the `VIRGL_LOG` / `CMD` trace confirmed zero `Illegal shader` and zero `0x12xx` errors on ANGLE Metal, and `EGL_ANGLE_iosurface_client_buffer` (`EGL_TEXTURE_2D`) was verified by `amulator-gpu3d` unit tests. Windowed `CALayer.contents` presentation was not visually inspected in a GUI session during this headless benchmark run.

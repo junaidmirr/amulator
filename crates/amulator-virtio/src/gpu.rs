@@ -550,8 +550,10 @@ impl VirtioGpu {
                     let (sw, sh) = self.scanout_rect;
                     let w = if sw > 0 { sw.min(rw) } else { rw };
                     let h = if sh > 0 { sh.min(rh) } else { rh };
-                    // Slow path: read back rendered 3D scanout to CPU memory for softbuffer.
-                    if let Ok((pw, ph, pixels)) = svc.readback_scanout_xrgb(res_id, w, h) {
+                    // Zero-copy IOSurface path on ANGLE Metal; falls back to CPU readback on CGL.
+                    if let Ok((pw, ph, iosurface_id)) = svc.render_scanout_iosurface(res_id, w, h) {
+                        self.sink.present_iosurface(pw, ph, iosurface_id);
+                    } else if let Ok((pw, ph, pixels)) = svc.readback_scanout_xrgb(res_id, w, h) {
                         self.sink.present_xrgb(pw, ph, &pixels);
                     }
                 }

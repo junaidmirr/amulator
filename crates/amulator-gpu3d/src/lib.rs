@@ -133,11 +133,27 @@ extern "C" {
         iovec_cnt: u32,
     ) -> c_int;
     fn virgl_renderer_create_fence(client_fence_id: c_int, ctx_id: u32) -> c_int;
+    fn virgl_renderer_resource_get_info(res_handle: c_int, info: *mut VirglResourceInfo) -> c_int;
     fn virgl_set_log_callback(
         cb: Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void)>,
         user_data: *mut c_void,
         free_cb: Option<unsafe extern "C" fn(*mut c_void)>,
     );
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VirglResourceInfo {
+    handle: u32,
+    virgl_format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    flags: u32,
+    tex_id: u32,
+    stride: u32,
+    drm_fourcc: c_int,
+    fd: c_int,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -159,27 +175,52 @@ trait GlContextBackend: Send + Sync {
     /// # Safety
     /// `ctx` must be null or created by `create_context` on this backend.
     unsafe fn make_current(&self, ctx: *mut c_void) -> c_int;
+    /// Zero-copy blit of `tex_id` into a cached `IOSurface` (ANGLE Metal only).
+    fn present_iosurface(&self, _tex_id: u32, _w: u32, _h: u32) -> Result<u32, Gpu3dError> {
+        Err(Gpu3dError::Virgl(-1))
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod angle_egl {
     use std::ffi::{c_int, c_uint, c_void};
     use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::Mutex;
 
     const EGL_PLATFORM_ANGLE_ANGLE: c_uint = 0x3202;
     const EGL_PLATFORM_ANGLE_TYPE_ANGLE: c_int = 0x3203;
     const EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE: c_int = 0x3489;
     const EGL_NONE: c_int = 0x3038;
+    const EGL_WIDTH: c_int = 0x3057;
+    const EGL_HEIGHT: c_int = 0x3056;
+    const EGL_TEXTURE_FORMAT: c_int = 0x3080;
+    const EGL_TEXTURE_TARGET: c_int = 0x3081;
+    const EGL_TEXTURE_RGBA: c_int = 0x305E;
+    const EGL_TEXTURE_2D: c_int = 0x305F;
     const EGL_RED_SIZE: c_int = 0x3024;
     const EGL_GREEN_SIZE: c_int = 0x3023;
     const EGL_BLUE_SIZE: c_int = 0x3022;
     const EGL_ALPHA_SIZE: c_int = 0x3021;
     const EGL_SURFACE_TYPE: c_int = 0x3033;
     const EGL_PBUFFER_BIT: c_int = 0x0001;
+    const EGL_BIND_TO_TEXTURE_RGBA: c_int = 0x303A;
+    const EGL_TRUE: c_int = 1;
     const EGL_RENDERABLE_TYPE: c_int = 0x3040;
     const EGL_OPENGL_ES3_BIT: c_int = 0x0040;
     const EGL_OPENGL_ES_API: c_uint = 0x30A0;
     const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
+    const EGL_IOSURFACE_ANGLE: c_uint = 0x3454;
+    const EGL_IOSURFACE_PLANE_ANGLE: c_int = 0x345A;
+    const EGL_TEXTURE_TYPE_ANGLE: c_int = 0x345C;
+    const EGL_TEXTURE_INTERNAL_FORMAT_ANGLE: c_int = 0x345D;
+    const GL_BGRA_EXT: c_int = 0x80E1;
+    const GL_UNSIGNED_BYTE: c_int = 0x1401;
+    const GL_TEXTURE_2D: c_uint = 0x0DE1;
+    const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
+    const GL_READ_FRAMEBUFFER: c_uint = 0x8CA8;
+    const GL_DRAW_FRAMEBUFFER: c_uint = 0x8CA9;
+    const GL_COLOR_BUFFER_BIT: c_uint = 0x00004000;
+    const GL_NEAREST: c_uint = 0x2600;
     const VIRGL_RENDERER_USE_GLES: c_int = 1 << 4;
 
     type EGLDisplay = *mut c_void;
@@ -217,12 +258,88 @@ mod angle_egl {
             read: EGLSurface,
             ctx: EGLContext,
         ) -> c_uint;
+        fn eglGetCurrentContext() -> EGLContext;
+        fn eglCreatePbufferFromClientBuffer(
+            dpy: EGLDisplay,
+            buftype: c_uint,
+            buffer: *mut c_void,
+            config: EGLConfig,
+            attrib_list: *const c_int,
+        ) -> EGLSurface;
+        fn eglDestroySurface(dpy: EGLDisplay, surface: EGLSurface) -> c_uint;
+    }
+
+    #[link(name = "GLESv2")]
+    extern "C" {
+        fn glGenFramebuffers(n: c_int, framebuffers: *mut c_uint);
+        fn glDeleteFramebuffers(n: c_int, framebuffers: *const c_uint);
+        fn glBindFramebuffer(target: c_uint, framebuffer: c_uint);
+        fn glFramebufferTexture2D(
+            target: c_uint,
+            attachment: c_uint,
+            textarget: c_uint,
+            texture: c_uint,
+            level: c_int,
+        );
+        fn glBlitFramebuffer(
+            src_x0: c_int,
+            src_y0: c_int,
+            src_x1: c_int,
+            src_y1: c_int,
+            dst_x0: c_int,
+            dst_y0: c_int,
+            dst_x1: c_int,
+            dst_y1: c_int,
+            mask: c_uint,
+            filter: c_uint,
+        );
+        fn glFlush();
+    }
+
+    #[link(name = "IOSurface", kind = "framework")]
+    extern "C" {
+        static kIOSurfaceWidth: *const c_void;
+        static kIOSurfaceHeight: *const c_void;
+        static kIOSurfaceBytesPerElement: *const c_void;
+        static kIOSurfacePixelFormat: *const c_void;
+        fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
+        fn IOSurfaceGetID(buffer: *mut c_void) -> u32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFNumberCreate(
+            allocator: *const c_void,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct IosurfaceTarget {
+        iosurface: *mut c_void,
+        iosurface_id: u32,
+        egl_surface: EGLSurface,
+        src_fbo: c_uint,
+        w: u32,
+        h: u32,
     }
 
     pub struct AngleMetalBackend {
         dpy: EGLDisplay,
         config: EGLConfig,
         root_ctx: AtomicPtr<c_void>,
+        scanout: Mutex<Option<IosurfaceTarget>>,
     }
 
     // SAFETY: `AngleMetalBackend` is only used on the dedicated `"amulator-virgl"` render thread.
@@ -264,6 +381,8 @@ mod angle_egl {
                 EGL_PBUFFER_BIT,
                 EGL_RENDERABLE_TYPE,
                 EGL_OPENGL_ES3_BIT,
+                EGL_BIND_TO_TEXTURE_RGBA,
+                EGL_TRUE,
                 EGL_RED_SIZE,
                 8,
                 EGL_GREEN_SIZE,
@@ -294,6 +413,7 @@ mod angle_egl {
                 dpy,
                 config,
                 root_ctx: AtomicPtr::new(std::ptr::null_mut()),
+                scanout: Mutex::new(None),
             })
         }
     }
@@ -302,6 +422,15 @@ mod angle_egl {
         fn drop(&mut self) {
             // SAFETY: `self.dpy` was initialized in `AngleMetalBackend::new`.
             unsafe {
+                if let Ok(mut guard) = self.scanout.lock() {
+                    if let Some(t) = guard.take() {
+                        if t.src_fbo != 0 {
+                            glDeleteFramebuffers(1, &t.src_fbo);
+                        }
+                        eglDestroySurface(self.dpy, t.egl_surface);
+                        CFRelease(t.iosurface);
+                    }
+                }
                 eglMakeCurrent(
                     self.dpy,
                     std::ptr::null_mut(),
@@ -370,6 +499,158 @@ mod angle_egl {
             } else {
                 -1
             }
+        }
+
+        fn present_iosurface(&self, tex_id: u32, w: u32, h: u32) -> Result<u32, super::Gpu3dError> {
+            let root = self.root_ctx.load(Ordering::Acquire);
+            if root.is_null() || tex_id == 0 || w == 0 || h == 0 {
+                return Err(super::Gpu3dError::Virgl(-1));
+            }
+            let mut guard = self.scanout.lock().unwrap();
+            let need_new = guard.as_ref().is_none_or(|t| t.w != w || t.h != h);
+            if need_new {
+                if let Some(old) = guard.take() {
+                    // SAFETY: `old` is owned by `self.scanout` and replaced on resize.
+                    unsafe {
+                        if old.src_fbo != 0 {
+                            glDeleteFramebuffers(1, &old.src_fbo);
+                        }
+                        eglDestroySurface(self.dpy, old.egl_surface);
+                        CFRelease(old.iosurface);
+                    }
+                }
+                let wi = w as i32;
+                let hi = h as i32;
+                let bpe: i32 = 4;
+                let fmt: i32 = 0x4247_5241; // 'BGRA'
+                const KCF_NUMBER_SINT32: isize = 3;
+                // SAFETY: CoreFoundation dictionary keys/values are valid until `CFRelease`.
+                let iosurface = unsafe {
+                    let nw =
+                        CFNumberCreate(std::ptr::null(), KCF_NUMBER_SINT32, (&raw const wi).cast());
+                    let nh =
+                        CFNumberCreate(std::ptr::null(), KCF_NUMBER_SINT32, (&raw const hi).cast());
+                    let nb = CFNumberCreate(
+                        std::ptr::null(),
+                        KCF_NUMBER_SINT32,
+                        (&raw const bpe).cast(),
+                    );
+                    let nf = CFNumberCreate(
+                        std::ptr::null(),
+                        KCF_NUMBER_SINT32,
+                        (&raw const fmt).cast(),
+                    );
+                    let keys = [
+                        kIOSurfaceWidth,
+                        kIOSurfaceHeight,
+                        kIOSurfaceBytesPerElement,
+                        kIOSurfacePixelFormat,
+                    ];
+                    let vals = [nw, nh, nb, nf];
+                    let dict = CFDictionaryCreate(
+                        std::ptr::null(),
+                        keys.as_ptr(),
+                        vals.as_ptr(),
+                        4,
+                        &raw const kCFTypeDictionaryKeyCallBacks,
+                        &raw const kCFTypeDictionaryValueCallBacks,
+                    );
+                    let surf = IOSurfaceCreate(dict);
+                    CFRelease(dict);
+                    CFRelease(nw);
+                    CFRelease(nh);
+                    CFRelease(nb);
+                    CFRelease(nf);
+                    surf
+                };
+                if iosurface.is_null() {
+                    return Err(super::Gpu3dError::Virgl(-2));
+                }
+                // SAFETY: `iosurface` is valid and `EGL_NONE`-terminated attribs match ANGLE spec.
+                let egl_surface = unsafe {
+                    let attribs = [
+                        EGL_WIDTH,
+                        wi,
+                        EGL_HEIGHT,
+                        hi,
+                        EGL_IOSURFACE_PLANE_ANGLE,
+                        0,
+                        EGL_TEXTURE_TARGET,
+                        EGL_TEXTURE_2D,
+                        EGL_TEXTURE_INTERNAL_FORMAT_ANGLE,
+                        GL_BGRA_EXT,
+                        EGL_TEXTURE_FORMAT,
+                        EGL_TEXTURE_RGBA,
+                        EGL_TEXTURE_TYPE_ANGLE,
+                        GL_UNSIGNED_BYTE,
+                        EGL_NONE,
+                    ];
+                    eglCreatePbufferFromClientBuffer(
+                        self.dpy,
+                        EGL_IOSURFACE_ANGLE,
+                        iosurface,
+                        self.config,
+                        attribs.as_ptr(),
+                    )
+                };
+                if egl_surface.is_null() {
+                    // SAFETY: `iosurface` was created above and pbuffer creation failed.
+                    unsafe { CFRelease(iosurface) };
+                    return Err(super::Gpu3dError::Virgl(-3));
+                }
+                // SAFETY: `iosurface` is valid.
+                let iosurface_id = unsafe { IOSurfaceGetID(iosurface) };
+                *guard = Some(IosurfaceTarget {
+                    iosurface,
+                    iosurface_id,
+                    egl_surface,
+                    src_fbo: 0,
+                    w,
+                    h,
+                });
+            }
+
+            let target = guard.as_mut().unwrap();
+            // SAFETY: running on the render thread with valid `dpy`, `egl_surface`, `root`, and `tex_id`.
+            unsafe {
+                let prev_ctx = eglGetCurrentContext();
+                if eglMakeCurrent(self.dpy, target.egl_surface, target.egl_surface, root) == 0 {
+                    return Err(super::Gpu3dError::Virgl(-4));
+                }
+                if target.src_fbo == 0 {
+                    glGenFramebuffers(1, &raw mut target.src_fbo);
+                }
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, target.src_fbo);
+                glFramebufferTexture2D(
+                    GL_READ_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    tex_id,
+                    0,
+                );
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                glBlitFramebuffer(
+                    0,
+                    0,
+                    w as c_int,
+                    h as c_int,
+                    0,
+                    0,
+                    w as c_int,
+                    h as c_int,
+                    GL_COLOR_BUFFER_BIT,
+                    GL_NEAREST,
+                );
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                glFlush();
+                eglMakeCurrent(
+                    self.dpy,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    prev_ctx,
+                );
+            }
+            Ok(target.iosurface_id)
         }
     }
 }
@@ -1048,9 +1329,38 @@ impl RenderState {
             .collect();
         Ok((w, h, pixels))
     }
+
+    fn render_scanout_iosurface(
+        &self,
+        res_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, u32), Gpu3dError> {
+        let Some(res) = self.resources.get(&res_id) else {
+            return Err(Gpu3dError::InvalidResource(res_id));
+        };
+        let mut info = VirglResourceInfo::default();
+        // SAFETY: `res_id` is valid and `info` is a stack struct.
+        let rc = unsafe { virgl_renderer_resource_get_info(res_id as c_int, &raw mut info) };
+        if rc != 0 || info.tex_id == 0 {
+            return Err(Gpu3dError::Virgl(rc));
+        }
+        let w = width.min(res.width).max(1);
+        let h = height.min(res.height).max(1);
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `self.renderer.cookie` is valid on the render thread.
+            let state = unsafe { &*(self.renderer.cookie as *const CookieState) };
+            let id = state.backend.present_iosurface(info.tex_id, w, h)?;
+            Ok((w, h, id))
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(Gpu3dError::Virgl(-1))
+    }
 }
 
 type ScanoutReply = mpsc::SyncSender<Result<(u32, u32, Vec<u32>), Gpu3dError>>;
+type IosurfaceReply = mpsc::SyncSender<Result<(u32, u32, u32), Gpu3dError>>;
 
 enum RenderMsg {
     Caps(u32, mpsc::SyncSender<VirglCaps>),
@@ -1067,6 +1377,7 @@ enum RenderMsg {
     Submit3d(u32, Vec<u8>, mpsc::SyncSender<Result<(), Gpu3dError>>),
     CreateFence(u32, u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
     ReadbackScanout(u32, u32, u32, ScanoutReply),
+    PresentIosurface(u32, u32, u32, IosurfaceReply),
     Poll,
     Shutdown,
 }
@@ -1170,6 +1481,9 @@ impl VirglService {
                         RenderMsg::ReadbackScanout(res_id, w, h, reply) => {
                             let _ = reply.send(state.readback_scanout_xrgb(res_id, w, h));
                         }
+                        RenderMsg::PresentIosurface(res_id, w, h, reply) => {
+                            let _ = reply.send(state.render_scanout_iosurface(res_id, w, h));
+                        }
                         RenderMsg::Poll => {
                             // SAFETY: on dedicated render thread.
                             unsafe { virgl_renderer_poll() };
@@ -1259,6 +1573,15 @@ impl VirglService {
     ) -> Result<(u32, u32, Vec<u32>), Gpu3dError> {
         self.call(|r| RenderMsg::ReadbackScanout(res_id, width, height, r))?
     }
+
+    pub fn render_scanout_iosurface(
+        &self,
+        res_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, u32), Gpu3dError> {
+        self.call(|r| RenderMsg::PresentIosurface(res_id, width, height, r))?
+    }
 }
 
 impl Drop for VirglService {
@@ -1340,6 +1663,12 @@ mod tests {
         assert_eq!(svc.resource_unref(42), Err(Gpu3dError::InvalidResource(42)));
         let valid = ResourceCreateArgs { width: 64, ..huge };
         svc.resource_create(valid).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let (w, h, iosurface_id) = svc.render_scanout_iosurface(1, 64, 64).unwrap();
+            assert_eq!((w, h), (64, 64));
+            assert_ne!(iosurface_id, 0);
+        }
         svc.resource_unref(1).unwrap();
         assert_eq!(svc.resource_unref(1), Err(Gpu3dError::InvalidResource(1)));
 

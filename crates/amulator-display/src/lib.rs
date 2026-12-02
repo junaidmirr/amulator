@@ -10,9 +10,12 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-/// Receives 32-bit `0x00RRGGBB` frames from `virtio-gpu`.
+/// Receives 32-bit `0x00RRGGBB` frames or zero-copy `IOSurface` IDs from `virtio-gpu`.
 pub trait DisplaySink: Send + Sync {
     fn present_xrgb(&self, width: u32, height: u32, pixels: &[u32]);
+    fn present_iosurface(&self, width: u32, height: u32, iosurface_id: u32) {
+        let _ = (width, height, iosurface_id);
+    }
     fn frame_count(&self) -> u64;
 }
 
@@ -47,6 +50,11 @@ impl DisplaySink for HeadlessDisplay {
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn present_iosurface(&self, width: u32, height: u32, _iosurface_id: u32) {
+        *self.last_size.lock().unwrap() = (width, height);
+        self.frames.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn frame_count(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
@@ -56,6 +64,7 @@ struct Framebuffer {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+    iosurface_id: Option<u32>,
 }
 
 /// Shared framebuffer + `winit` wakeup proxy.
@@ -79,6 +88,7 @@ impl WindowDisplaySink {
                 width,
                 height,
                 pixels: vec![0; len],
+                iosurface_id: None,
             })),
             frames: AtomicU64::new(0),
             proxy: Mutex::new(None),
@@ -98,8 +108,22 @@ impl DisplaySink for WindowDisplaySink {
             let mut fb = self.fb.lock().unwrap();
             fb.width = width;
             fb.height = height;
+            fb.iosurface_id = None;
             fb.pixels.clear();
             fb.pixels.extend_from_slice(pixels);
+        }
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref p) = *self.proxy.lock().unwrap() {
+            let _ = p.send_event(UserEvent::Redraw);
+        }
+    }
+
+    fn present_iosurface(&self, width: u32, height: u32, iosurface_id: u32) {
+        {
+            let mut fb = self.fb.lock().unwrap();
+            fb.width = width;
+            fb.height = height;
+            fb.iosurface_id = Some(iosurface_id);
         }
         self.frames.fetch_add(1, Ordering::Relaxed);
         if let Some(ref p) = *self.proxy.lock().unwrap() {
@@ -241,6 +265,16 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl App {
     fn draw_frame(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let iosurface_id = self.sink.fb.lock().unwrap().iosurface_id;
+            if let Some(id) = iosurface_id {
+                if let Some(ref win) = self.window {
+                    present_nsview_iosurface(win, id);
+                }
+                return;
+            }
+        }
         let Some(ref mut surface) = self.surface else {
             return;
         };
@@ -273,6 +307,57 @@ impl App {
             }
         }
         let _ = buf.present();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn present_nsview_iosurface(win: &Window, iosurface_id: u32) {
+    use std::ffi::{c_char, c_void};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "IOSurface", kind = "framework")]
+    extern "C" {
+        fn IOSurfaceLookup(csid: u32) -> *mut c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *mut c_void);
+    }
+    #[link(name = "objc")]
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    let Ok(handle) = win.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let ns_view = appkit.ns_view.as_ptr();
+    // SAFETY: `IOSurfaceLookup` returns a retained `IOSurfaceRef` or null; released below.
+    let surface = unsafe { IOSurfaceLookup(iosurface_id) };
+    if surface.is_null() {
+        return;
+    }
+    // SAFETY: `ns_view` is a valid AppKit `NSView*` on the main thread; selectors are standard Cocoa/QuartzCore methods.
+    unsafe {
+        let set_wants_layer: extern "C" fn(*mut c_void, *mut c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let get_layer: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let set_contents: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let sel_wants = sel_registerName(c"setWantsLayer:".as_ptr());
+        set_wants_layer(ns_view, sel_wants, 1);
+        let sel_layer = sel_registerName(c"layer".as_ptr());
+        let layer = get_layer(ns_view, sel_layer);
+        if !layer.is_null() {
+            let sel_contents = sel_registerName(c"setContents:".as_ptr());
+            set_contents(layer, sel_contents, surface);
+        }
+        CFRelease(surface);
     }
 }
 
