@@ -139,6 +139,9 @@ struct RunArgs {
     /// Initial window scale factor (e.g. 0.5 or 1.0).
     #[arg(long)]
     scale: Option<f32>,
+    /// Android image to run (android9 or bliss).
+    #[arg(long, value_enum, default_value_t = ImageArg::Android9)]
+    image: ImageArg,
 }
 
 #[derive(Subcommand)]
@@ -193,11 +196,17 @@ enum TransportArg {
     Pci,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum GpuArg {
     Software,
     Virgl,
     VirglCgl,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ImageArg {
+    Android9,
+    Bliss,
 }
 
 fn main() -> Result<()> {
@@ -350,7 +359,7 @@ fn run_doctor() -> Result<()> {
         }
     );
 
-    let android_dir = default_android_dir();
+    let android_dir = default_android_dir(ImageArg::Android9);
     let iso_ok = android_dir.join("android-x86_64-9.0-r2.iso").exists()
         && android_dir.join("kernel").exists()
         && android_dir.join("initrd.img").exists();
@@ -402,14 +411,70 @@ fn run_doctor() -> Result<()> {
     Ok(())
 }
 
-fn default_android_dir() -> PathBuf {
-    let local = PathBuf::from("target/android");
+fn default_android_dir(image: ImageArg) -> PathBuf {
+    let (local_rel, home_rel) = match image {
+        ImageArg::Android9 => ("target/android", ".amulator/android"),
+        ImageArg::Bliss => ("target/android-modern", ".amulator/android-modern"),
+    };
+    let local = PathBuf::from(local_rel);
     if local.exists() {
         return local;
     }
     std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".amulator/android"))
+        .map(|h| PathBuf::from(h).join(home_rel))
         .unwrap_or(local)
+}
+
+fn ensure_bliss_assets(dir: &Path) -> Result<()> {
+    const BLISS_ISO: &str = "Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso";
+    let iso_path = dir.join(BLISS_ISO);
+    let kernel_path = dir.join("kernel");
+    let initrd_path = dir.join("initrd.img");
+    let data_path = dir.join("data.img");
+
+    if !iso_path.exists() || !kernel_path.exists() || !initrd_path.exists() {
+        if Path::new("scripts/fetch-android-modern.sh").exists()
+            && dir == Path::new("target/android-modern")
+        {
+            println!("[amulator run] fetching BlissOS 16.9.7 assets...");
+            let status = Command::new("bash")
+                .arg("scripts/fetch-android-modern.sh")
+                .status()
+                .context("failed to run scripts/fetch-android-modern.sh")?;
+            if !status.success() {
+                bail!("scripts/fetch-android-modern.sh failed");
+            }
+        } else {
+            bail!(
+                "BlissOS 16.9.7 assets missing in {} (expected kernel, initrd.img, {BLISS_ISO}). Run ./scripts/fetch-android-modern.sh first.",
+                dir.display()
+            );
+        }
+    }
+
+    if !data_path.exists() {
+        println!(
+            "[amulator run] creating 8192 MiB ext4 data disk {}...",
+            data_path.display()
+        );
+        if Path::new("scripts/make-data-disk.sh").exists() {
+            let status = Command::new("bash")
+                .arg("scripts/make-data-disk.sh")
+                .arg(&data_path)
+                .arg("8192")
+                .status()
+                .context("failed to run scripts/make-data-disk.sh")?;
+            if !status.success() {
+                bail!("scripts/make-data-disk.sh failed");
+            }
+        } else {
+            bail!(
+                "data.img missing at {} and scripts/make-data-disk.sh not found",
+                data_path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn ensure_android_assets(dir: &Path) -> Result<()> {
@@ -494,8 +559,17 @@ fn ensure_android_assets(dir: &Path) -> Result<()> {
 }
 
 fn run_android(args: RunArgs) -> Result<()> {
-    let dir = args.dir.clone().unwrap_or_else(default_android_dir);
-    let default_snap = resolve_snapshot_dir(Path::new("default"));
+    let is_bliss = args.image == ImageArg::Bliss;
+    if is_bliss && args.gpu == Some(GpuArg::Software) {
+        bail!("BlissOS 16.9.7 requires --gpu virgl (software rendering is not supported)");
+    }
+
+    let dir = args
+        .dir
+        .clone()
+        .unwrap_or_else(|| default_android_dir(args.image));
+    let snap_name = if is_bliss { "bliss-default" } else { "default" };
+    let default_snap = resolve_snapshot_dir(Path::new(snap_name));
     if args.reset {
         println!(
             "[amulator run] resetting snapshot {} and {}",
@@ -506,7 +580,11 @@ fn run_android(args: RunArgs) -> Result<()> {
         let _ = std::fs::remove_file(dir.join("data.img"));
     }
 
-    ensure_android_assets(&dir)?;
+    if is_bliss {
+        ensure_bliss_assets(&dir)?;
+    } else {
+        ensure_android_assets(&dir)?;
+    }
 
     let forwards = if args.forwards.is_empty() {
         vec!["tcp:5555-:5555".to_string()]
@@ -515,15 +593,33 @@ fn run_android(args: RunArgs) -> Result<()> {
     };
 
     let saved = EmulatorSettings::load_or_default();
-    let ram = args.ram.unwrap_or_else(|| saved.ram.clone());
-    let cpus = args.cpus.or(Some(saved.cpus));
+    let ram = args.ram.unwrap_or_else(|| {
+        if is_bliss {
+            "4G".to_string()
+        } else {
+            saved.ram.clone()
+        }
+    });
+    let cpus = args.cpus.or(Some(if is_bliss {
+        saved.cpus.max(4)
+    } else {
+        saved.cpus
+    }));
     let scale = args.scale.or(Some(saved.scale));
     let mic = args.mic || saved.mic;
-    let display = saved.display.clone();
+    let display = if is_bliss {
+        "1080x1920".to_string()
+    } else {
+        saved.display.clone()
+    };
 
     let use_restore = !args.cold && args.quick && default_snap.join("state.amsnap").exists();
     let gpu_choice = match args.gpu {
         Some(g) => g,
+        None if is_bliss => {
+            println!("[gpu] using virgl (ANGLE Metal) for BlissOS 16.9.7");
+            GpuArg::Virgl
+        }
         None if args.quick => {
             println!("[gpu] using software (2D) because --quick was requested (snapshots require software GPU)");
             GpuArg::Software
@@ -541,17 +637,23 @@ fn run_android(args: RunArgs) -> Result<()> {
         GpuArg::Software => 0,
         GpuArg::Virgl | GpuArg::VirglCgl => 1,
     };
+    let iso_name = if is_bliss {
+        "Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso"
+    } else {
+        "android-x86_64-9.0-r2.iso"
+    };
 
     if use_restore {
         println!(
-            "[amulator run] restoring 'default' snapshot from {}...",
+            "[amulator run] restoring '{}' snapshot from {}...",
+            snap_name,
             default_snap.display()
         );
         return run_boot(BootArgs {
             kernel: None,
             initrd: None,
             disks: vec![
-                format!("{}:ro", dir.join("android-x86_64-9.0-r2.iso").display()),
+                format!("{}:ro", dir.join(iso_name).display()),
                 dir.join("data.img").to_string_lossy().into_owned(),
             ],
             ro: false,
@@ -628,11 +730,21 @@ fn run_android(args: RunArgs) -> Result<()> {
         None
     };
 
+    let cmdline = if is_bliss {
+        format!(
+            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWC=drm_minigbm GRALLOC=minigbm_arcvm video={display} NO_SUSPEND=1 SETUPWIZARD=0 quiet mitigations=off tsc=reliable"
+        )
+    } else {
+        format!(
+            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 video={display} quiet mitigations=off tsc=reliable"
+        )
+    };
+
     let res = run_boot(BootArgs {
         kernel: Some(dir.join("kernel")),
         initrd: Some(dir.join("initrd.img")),
         disks: vec![
-            format!("{}:ro", dir.join("android-x86_64-9.0-r2.iso").display()),
+            format!("{}:ro", dir.join(iso_name).display()),
             dir.join("data.img").to_string_lossy().into_owned(),
         ],
         ro: false,
@@ -648,9 +760,7 @@ fn run_android(args: RunArgs) -> Result<()> {
         stats: false,
         exec: None,
         script: None,
-        cmdline: format!(
-            "root=/dev/ram0 androidboot.selinux=permissive SRC=/ DATA=/dev/vdb HWACCEL={hwaccel} VIRT_WIFI=0 video={display} quiet mitigations=off tsc=reliable"
-        ),
+        cmdline,
         control: Some(args.control),
         restore: None,
         quick: args.quick,

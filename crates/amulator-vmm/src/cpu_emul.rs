@@ -259,11 +259,21 @@ pub fn emulate_mmio<V: Vcpu>(
     let cr0 = vcpu.read_reg(Reg::Cr0)?;
     let rip = translate_gva(mem, cr3, cr0, rip_va).ok_or(VmmError::UnmappedGpa(gpa))?;
     let mut insn = [0u8; 15];
-    let read_len = insn.len().min(mem.size().saturating_sub(rip as usize));
+    let mut read_len = 0usize;
+    if mem.read_bytes(rip, &mut insn).is_ok() {
+        read_len = insn.len();
+    } else {
+        while read_len < insn.len()
+            && mem
+                .read_bytes(rip + read_len as u64, &mut insn[read_len..read_len + 1])
+                .is_ok()
+        {
+            read_len += 1;
+        }
+    }
     if read_len == 0 {
         return Err(VmmError::UnmappedGpa(gpa));
     }
-    mem.read_bytes(rip, &mut insn[..read_len])?;
 
     let mut idx = 0usize;
     let mut rex_r = 0u8;
