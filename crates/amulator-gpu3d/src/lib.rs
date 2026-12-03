@@ -6,9 +6,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
-pub const MAX_RESOURCES: usize = 4096;
+pub const MAX_RESOURCES: usize = 8192;
 pub const MAX_CONTEXTS: usize = 256;
-pub const MAX_RESOURCE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_RESOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_SUBMIT_BYTES: usize = 1024 * 1024;
 pub const MAX_DIM: u32 = 16_384;
 
