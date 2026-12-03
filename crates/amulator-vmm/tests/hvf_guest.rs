@@ -1800,7 +1800,7 @@ fn hvf_android_20_restore_cycles() {
 #[ignore = "requires signed HVF entitlement and BlissOS 16.9.7 assets"]
 fn hvf_bliss_virgl_20_restore_cycles() {
     let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .unwrap();
@@ -1816,7 +1816,7 @@ fn hvf_bliss_virgl_20_restore_cycles() {
         );
         return;
     }
-    let Some(adb) = find_adb() else {
+    let Some(adb) = find_adb_for_test() else {
         eprintln!("SKIP hvf_bliss_virgl_20_restore_cycles: adb not found");
         return;
     };
