@@ -22,6 +22,10 @@ pub trait DisplaySink: Send + Sync {
         let _ = (width, height, iosurface_id);
     }
     fn frame_count(&self) -> u64;
+    fn iosurface_frame_count(&self) -> u64 {
+        0
+    }
+    fn set_status_banner(&self, _msg: &str) {}
 }
 
 /// Input event forwarded from the display window to `virtio-input` or host handlers.
@@ -364,6 +368,14 @@ impl DisplaySink for WindowDisplaySink {
 
     fn frame_count(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    fn iosurface_frame_count(&self) -> u64 {
+        self.iosurface_frames.load(Ordering::Relaxed)
+    }
+
+    fn set_status_banner(&self, msg: &str) {
+        WindowDisplaySink::set_status_banner(self, msg);
     }
 }
 

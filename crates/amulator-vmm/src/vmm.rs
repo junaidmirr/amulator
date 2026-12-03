@@ -770,6 +770,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         None
     };
 
+    let sink_for_recover = display_sink.clone();
     if let Some(sink) = display_sink {
         let base_slot = 3 + effective_config.disks.len() as u8;
         let base_mmio = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
@@ -882,7 +883,66 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     let control_socket = effective_config.control_socket.clone();
     let snap_vcpus = loaded_snap.as_ref().map(|s| s.vcpu_snaps.clone());
 
+    if loaded_snap.is_some() && effective_config.gpu_mode == GpuMode::Virgl {
+        if let Some(ref sink) = sink_for_recover {
+            sink.set_status_banner("restoring graphics...");
+        }
+    }
+
     let stats = std::thread::scope(|scope| {
+        if loaded_snap.is_some() && effective_config.gpu_mode == GpuMode::Virgl {
+            if let Some(adb_port) = effective_config
+                .net_forwards
+                .iter()
+                .find(|f| f.guest_port == 5555)
+                .map(|f| f.host_port)
+            {
+                let sink_opt = sink_for_recover.clone();
+                let shut_ref = &shutdown;
+                let recover_t0 = restore_t0;
+                let _ = std::thread::Builder::new()
+                    .name("virgl-surface-recover".to_string())
+                    .spawn_scoped(scope, move || {
+                        let adb_bin = find_adb_binary();
+                        let target = format!("127.0.0.1:{adb_port}");
+                        let mut restarted = false;
+                        for _ in 0..40 {
+                            if shut_ref.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let _ = std::process::Command::new(&adb_bin)
+                                .args(["connect", &target])
+                                .output();
+                            if let Ok(out) = std::process::Command::new(&adb_bin)
+                                .args(["-s", &target, "shell", "setprop", "ctl.restart", "surfaceflinger"])
+                                .output()
+                            {
+                                if out.status.success() {
+                                    restarted = true;
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        if restarted {
+                            if let Some(ref sink) = sink_opt {
+                                for _ in 0..150 {
+                                    if shut_ref.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    if sink.iosurface_frame_count() > 0 {
+                                        let ms = recover_t0.elapsed().as_secs_f64() * 1000.0;
+                                        eprintln!("[restore] virgl_active={ms:.1}ms");
+                                        sink.set_status_banner("graphics restored");
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                            }
+                        }
+                    });
+            }
+        }
         if let Some(ref sock_path) = control_socket {
             let ctrl_ref = &control;
             let devs_ref = &devs;
@@ -1260,6 +1320,16 @@ fn apply_loaded_snapshot(devs: &PlatformDevices, snap: &LoadedSnapshot) -> Resul
         ar.finish()?;
     }
     Ok(())
+}
+
+fn find_adb_binary() -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let sdk_adb = format!("{home}/Library/Android/sdk/platform-tools/adb");
+        if std::path::Path::new(&sdk_adb).exists() {
+            return sdk_adb;
+        }
+    }
+    "adb".to_string()
 }
 
 fn save_vm_snapshot(
