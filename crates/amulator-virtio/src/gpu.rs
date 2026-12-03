@@ -915,27 +915,64 @@ impl VirtioDevice for VirtioGpu {
         self.pending_rotate.store(false, Ordering::Release);
     }
 
-    fn prepare_snapshot(&mut self, _queues: &mut [VirtQueue]) -> SnapResult<()> {
-        if self.mode.is_virgl() {
-            return Err(SnapshotError::InvalidData(
-                "snapshots are only supported with --gpu software (virgl 3D state cannot be serialized)".into(),
-            ));
+    fn prepare_snapshot(&mut self, queues: &mut [VirtQueue]) -> SnapResult<()> {
+        if self.mode.is_virgl() && self.virgl.is_some() {
+            let deadline = Instant::now() + std::time::Duration::from_millis(100);
+            while !self.pending_fences.is_empty() && Instant::now() < deadline {
+                if let Some(ref virgl) = self.virgl {
+                    virgl.poll();
+                }
+                let _ = self.poll(queues);
+                if !self.pending_fences.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
         }
         Ok(())
     }
 
     fn save_device_state(&self, w: &mut SnapshotWriter) -> SnapResult<()> {
-        if self.mode.is_virgl() {
-            return Err(SnapshotError::InvalidData(
-                "snapshots are only supported with --gpu software".into(),
-            ));
-        }
         w.write_u32(self.width);
         w.write_u32(self.height);
         w.write_bool(self.scanout_resource.is_some());
         w.write_u32(self.scanout_resource.unwrap_or(0));
         w.write_u32(self.scanout_rect.0);
         w.write_u32(self.scanout_rect.1);
+        if self.mode.is_virgl() {
+            if let (Some(ref virgl), Some(res_id)) = (&self.virgl, self.scanout_resource) {
+                let sw = if self.scanout_rect.0 > 0 {
+                    self.scanout_rect.0
+                } else {
+                    self.width
+                };
+                let sh = if self.scanout_rect.1 > 0 {
+                    self.scanout_rect.1
+                } else {
+                    self.height
+                };
+                if let Ok((rw, rh, xrgb)) = virgl.readback_scanout_xrgb(res_id, sw, sh) {
+                    if rw > 0 && rh > 0 && !xrgb.is_empty() {
+                        let mut pixels = Vec::with_capacity(xrgb.len() * 4);
+                        for px in xrgb {
+                            pixels.push((px & 0xff) as u8);
+                            pixels.push(((px >> 8) & 0xff) as u8);
+                            pixels.push(((px >> 16) & 0xff) as u8);
+                            pixels.push(0xff);
+                        }
+                        w.write_u32(1);
+                        w.write_u32(res_id);
+                        w.write_u32(rw);
+                        w.write_u32(rh);
+                        w.write_u32(1); // BGRA
+                        w.write_bytes(&pixels)?;
+                        w.write_u32(0); // no backing iovecs
+                        return Ok(());
+                    }
+                }
+            }
+            w.write_u32(0);
+            return Ok(());
+        }
         w.write_u32(self.resources.len() as u32);
         for (&res_id, res) in &self.resources {
             w.write_u32(res_id);
@@ -958,11 +995,6 @@ impl VirtioDevice for VirtioGpu {
                 expected: 1,
                 got: version,
             });
-        }
-        if self.mode.is_virgl() {
-            return Err(SnapshotError::InvalidData(
-                "snapshots cannot be restored into --gpu virgl; pass --gpu software".into(),
-            ));
         }
         self.width = r.read_u32()?;
         self.height = r.read_u32()?;
@@ -1005,6 +1037,16 @@ impl VirtioDevice for VirtioGpu {
                     backing,
                 },
             );
+        }
+        if self.mode.is_virgl() {
+            self.virgl_res_dims.clear();
+            self.pending_fences.clear();
+            self.completed_fences.lock().unwrap().clear();
+            if let Some(ref virgl) = self.virgl {
+                virgl.reset().map_err(|e| {
+                    SnapshotError::InvalidData(format!("virgl reset failed on restore: {e}"))
+                })?;
+            }
         }
         Ok(())
     }
@@ -1493,5 +1535,45 @@ mod tests {
         gpu.write_config(4, &VIRTIO_GPU_EVENT_DISPLAY.to_le_bytes());
         gpu.read_config(0, &mut cfg);
         assert_eq!(u32::from_le_bytes(cfg), 0);
+    }
+
+    #[test]
+    fn gpu_virgl_snapshot_roundtrip_and_bounds_check() {
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4_0000)]).unwrap());
+        let sink = Arc::new(HeadlessDisplay::new());
+        let mut gpu = VirtioGpu::new_with_mode(mem.clone(), 1080, 1920, sink, GpuMode::Virgl, None);
+        gpu.scanout_resource = Some(7);
+        gpu.scanout_rect = (1080, 1920);
+        gpu.virgl_res_dims.insert(7, (1080, 1920));
+
+        let mut w = SnapshotWriter::new();
+        gpu.save_device_state(&mut w).unwrap();
+        let bytes = w.into_vec();
+
+        // Restore onto the same Virgl-mode device after mutating state (VirglService is process-wide).
+        gpu.width = 800;
+        gpu.height = 600;
+        gpu.scanout_resource = None;
+        gpu.virgl_res_dims.insert(99, (800, 600));
+        let mut r = SnapshotReader::new(&bytes);
+        gpu.restore_device_state(&mut r, 1).unwrap();
+        assert_eq!((gpu.width, gpu.height), (1080, 1920));
+        assert_eq!(gpu.scanout_resource, Some(7));
+        if gpu.mode.is_virgl() {
+            assert!(gpu.virgl_res_dims.is_empty());
+        }
+
+        // Corrupt res_count > 256 must be rejected.
+        let mut bad = SnapshotWriter::new();
+        bad.write_u32(1080);
+        bad.write_u32(1920);
+        bad.write_bool(false);
+        bad.write_u32(0);
+        bad.write_u32(0);
+        bad.write_u32(0);
+        bad.write_u32(999);
+        let bad_bytes = bad.into_vec();
+        let mut r_bad = SnapshotReader::new(&bad_bytes);
+        assert!(gpu.restore_device_state(&mut r_bad, 1).is_err());
     }
 }

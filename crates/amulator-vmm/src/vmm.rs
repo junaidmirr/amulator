@@ -1107,10 +1107,13 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
     let use_zstd = (dec.flags & FLAG_ZSTD_RAM) != 0;
 
     let vmm_meta = decode_vmm_meta(dec.find(*b"VMM0")?.payload)?;
-    if vmm_meta.gpu_mode != 0 || config.gpu_mode != GpuMode::Software {
-        return Err(
-            SnapshotError::InvalidData("snapshots only support --gpu software".into()).into(),
-        );
+    let expected_gpu_mode = u8::from(config.gpu_mode == GpuMode::Virgl);
+    if vmm_meta.gpu_mode != expected_gpu_mode {
+        return Err(SnapshotError::InvalidData(format!(
+            "snapshot gpu_mode ({}) does not match current --gpu mode ({expected_gpu_mode})",
+            vmm_meta.gpu_mode
+        ))
+        .into());
     }
     config.cpus = vmm_meta.cpus;
     config.transport = if vmm_meta.transport_pci {
@@ -1267,9 +1270,6 @@ fn save_vm_snapshot(
     mem: &GuestMemory,
     config: &BootConfig,
 ) -> std::result::Result<(), String> {
-    if config.gpu_mode != GpuMode::Software {
-        return Err("snapshots are only supported with --gpu software".to_string());
-    }
     for (_, dev) in &devs.virtio_devs {
         dev.lock()
             .unwrap()
@@ -1366,7 +1366,7 @@ fn save_vm_snapshot(
         display_width: config.display_width,
         display_height: config.display_height,
         has_display: true,
-        gpu_mode: 0,
+        gpu_mode: u8::from(config.gpu_mode == GpuMode::Virgl),
     });
     let mut sections = vec![
         OwnedSection {

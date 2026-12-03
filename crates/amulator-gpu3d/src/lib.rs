@@ -134,6 +134,7 @@ extern "C" {
     ) -> c_int;
     fn virgl_renderer_create_fence(client_fence_id: c_int, ctx_id: u32) -> c_int;
     fn virgl_renderer_resource_get_info(res_handle: c_int, info: *mut VirglResourceInfo) -> c_int;
+    fn virgl_renderer_reset();
     fn virgl_set_log_callback(
         cb: Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void)>,
         user_data: *mut c_void,
@@ -1154,6 +1155,14 @@ impl RenderState {
         }
     }
 
+    fn reset(&mut self) {
+        self.contexts.clear();
+        self.resources.clear();
+        self.total_resource_bytes = 0;
+        // SAFETY: called on the dedicated render thread with initialized virglrenderer.
+        unsafe { virgl_renderer_reset() };
+    }
+
     fn ctx_create(&mut self, ctx_id: u32, name: &[u8]) -> Result<(), Gpu3dError> {
         if ctx_id == 0 || self.contexts.contains(&ctx_id) || self.contexts.len() >= MAX_CONTEXTS {
             return Err(Gpu3dError::InvalidContext(ctx_id));
@@ -1494,6 +1503,7 @@ enum RenderMsg {
     CreateFence(u32, u32, mpsc::SyncSender<Result<(), Gpu3dError>>),
     ReadbackScanout(u32, u32, u32, ScanoutReply),
     PresentIosurface(u32, u32, u32, IosurfaceReply),
+    Reset(mpsc::SyncSender<()>),
     Poll,
     Shutdown,
 }
@@ -1600,6 +1610,10 @@ impl VirglService {
                         RenderMsg::PresentIosurface(res_id, w, h, reply) => {
                             let _ = reply.send(state.render_scanout_iosurface(res_id, w, h));
                         }
+                        RenderMsg::Reset(reply) => {
+                            state.reset();
+                            let _ = reply.send(());
+                        }
                         RenderMsg::Poll => {
                             // SAFETY: on dedicated render thread.
                             unsafe { virgl_renderer_poll() };
@@ -1697,6 +1711,11 @@ impl VirglService {
         height: u32,
     ) -> Result<(u32, u32, u32), Gpu3dError> {
         self.call(|r| RenderMsg::PresentIosurface(res_id, width, height, r))?
+    }
+
+    /// Resets all VirGL contexts and resources so a restored VM starts with a clean 3D slate.
+    pub fn reset(&self) -> Result<(), Gpu3dError> {
+        self.call(RenderMsg::Reset)
     }
 }
 
