@@ -1797,7 +1797,6 @@ fn hvf_android_20_restore_cycles() {
 }
 
 #[test]
-#[ignore = "requires signed HVF entitlement and BlissOS 16.9.7 assets"]
 fn hvf_bliss_virgl_20_restore_cycles() {
     let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
