@@ -454,7 +454,7 @@ fn run_vcpu_loop<V: Vcpu>(
                 vcpu.advance_rip(insn_len)?;
             }
             VmExit::EptViolation { gpa, is_write, .. } => {
-                if gpa < mem.size() as u64 {
+                if mem.is_ram_gpa(gpa) {
                     if last_ept_gpa == Some(gpa) {
                         ept_streak += 1;
                     } else {
@@ -532,7 +532,9 @@ pub fn run_hello_guest<H: Hypervisor, W: Write>(
     let mut vcpu = vm.create_vcpu()?;
     // SAFETY: `mem` outlives `vcpu` and is explicitly unmapped before drop.
     unsafe {
-        vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
+        for (ptr, gpa, len) in mem.regions() {
+            vm.map_memory(ptr, gpa, len, MemPerm::RWX)?;
+        }
     }
 
     match mode {
@@ -640,7 +642,9 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     let mut vcpu = vm.create_vcpu()?;
     // SAFETY: `mem` outlives `vcpu` and is explicitly unmapped before drop.
     unsafe {
-        vm.map_memory(mem.host_ptr(), mem.base_addr(), mem.size(), MemPerm::RWX)?;
+        for (ptr, gpa, len) in mem.regions() {
+            vm.map_memory(ptr, gpa, len, MemPerm::RWX)?;
+        }
     }
 
     let num_cpus = effective_config.cpus.max(1);
@@ -1003,9 +1007,10 @@ pub fn boot_linux_with_display<H: Hypervisor>(
         }
     }
     drop(vcpu);
-    vm.into_inner()
-        .unwrap()
-        .unmap_memory(mem.base_addr(), mem.size())?;
+    let mut vm_inner = vm.into_inner().unwrap();
+    for (_, gpa, len) in mem.regions() {
+        vm_inner.unmap_memory(gpa, len)?;
+    }
     Ok(stats)
 }
 

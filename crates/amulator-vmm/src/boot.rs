@@ -55,11 +55,26 @@ pub fn build_e820(ram_size: u64) -> Vec<E820Entry> {
         });
     }
     if ram_size > 0x10_0000 {
+        let hole_start = 0xc000_0000u64;
+        let hole_end = 0x1_0000_0000u64;
+        let low_high = ram_size.min(hole_start);
         entries.push(E820Entry {
             addr: 0x10_0000,
-            size: ram_size - 0x10_0000,
+            size: low_high - 0x10_0000,
             kind: E820_RAM,
         });
+        if ram_size > hole_start {
+            entries.push(E820Entry {
+                addr: hole_start,
+                size: hole_end - hole_start,
+                kind: E820_RESERVED,
+            });
+            entries.push(E820Entry {
+                addr: hole_end,
+                size: ram_size - hole_start,
+                kind: E820_RAM,
+            });
+        }
     }
     entries
 }
@@ -201,8 +216,10 @@ pub fn load_bzimage(
         .copy_from_slice(&(CMDLINE_ADDR as u32).to_le_bytes());
 
     if let Some(rd) = initrd {
-        // Place initrd well above the decompressed kernel (init_size); 64 MiB when RAM >= 96 MiB.
-        let rd_addr = if mem.size() >= 96 * 1024 * 1024 {
+        // Place initrd well above the decompressed kernel (init_size); 128 MiB when RAM >= 192 MiB.
+        let rd_addr = if mem.size() >= 192 * 1024 * 1024 {
+            0x0800_0000u64
+        } else if mem.size() >= 96 * 1024 * 1024 {
             0x0400_0000u64
         } else {
             (code32_start + (payload.len() as u64)).next_multiple_of(4096)

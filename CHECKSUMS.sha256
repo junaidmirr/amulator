@@ -4,6 +4,9 @@
 # Android-x86 9.0-r2 (x86_64)
 f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e  android-x86_64-9.0-r2.iso  # https://sourceforge.net/projects/android-x86/files/Release%209.0/android-x86_64-9.0-r2.iso/download
 
+# BlissOS 16.9.7 FOSS (Android 13, x86_64)
+735cb962ec6bd92b62eb82a812831a38d79a0dfdf12b7973d2d0f7ab001ba68e  Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso  # https://sourceforge.net/projects/blissos-x86/files/Official/BlissOS16/FOSS/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso/download
+
 # ANGLE Metal (macOS x86_64, Google Chrome 123.0.6312.107 prebuilt)
 fd06e44f8a34b337087f2c6c84bbe4eeec259137adcd39867fc44bdd04eef4cf  libEGL.dylib
 dec6c79cd9fe47818ba1316aec3975c4279c6bdb65caa0acd2a40719fc406912  libGLESv2.dylib

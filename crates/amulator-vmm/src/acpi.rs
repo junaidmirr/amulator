@@ -49,16 +49,88 @@ pub fn write_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<()> {
     write_sdt_header(&mut xsdt, b"XSDT", 1);
     mem.write_bytes(XSDT_ADDR, &xsdt)?;
 
-    // 3. Minimal DSDT (36-byte header + AML `_S5_` + `_SB_.PCI0` for ACPI poweroff & PCI root)
-    const AML: &[u8] = &[
-        // Name (_S5_, Package (0x04) { 0x05, 0x05, 0x00, 0x00 })
-        0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0a, 0x05, 0x0a, 0x05, 0x00, 0x00,
-        // Scope (_SB_) { Device (PCI0) { Name (_HID, EisaId ("PNP0A03")) Name (_BBN, Zero) } }
-        0x10, 0x1c, b'_', b'S', b'B', b'_', 0x5b, 0x82, 0x15, b'P', b'C', b'I', b'0', 0x08, b'_',
-        b'H', b'I', b'D', 0x0c, 0x41, 0xd0, 0x0a, 0x03, 0x08, b'_', b'B', b'B', b'N', 0x00,
-    ];
-    let mut dsdt = vec![0u8; 36 + AML.len()];
-    dsdt[36..].copy_from_slice(AML);
+    fn aml_pkg_len(len: usize) -> Vec<u8> {
+        if len < 63 {
+            vec![(len + 1) as u8]
+        } else {
+            let total = len + 2;
+            vec![0x40 | ((total & 0x0f) as u8), (total >> 4) as u8]
+        }
+    }
+
+    fn build_pci0_crs() -> Vec<u8> {
+        let mut r = Vec::new();
+        // WordBusNumber: Bus 0x0000..0x00ff
+        r.extend_from_slice(&[
+            0x88, 0x0d, 0x00, 0x02, 0x0c, 0x00, // WordBusNumber, Bus, Consumer
+            0x00, 0x00, // Granularity
+            0x00, 0x00, // Min
+            0xff, 0x00, // Max
+            0x00, 0x00, // Translation
+            0x00, 0x01, // Length = 256
+        ]);
+        // WordIO: 0x0000..0xffff
+        r.extend_from_slice(&[
+            0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03, // WordIO, IO, Consumer, EntireRange
+            0x00, 0x00, // Granularity
+            0x00, 0x00, // Min
+            0xff, 0xff, // Max
+            0x00, 0x00, // Translation
+            0x00, 0x00, // Length (0x10000 wrapped? Use 0x0000..0xfffe len 0xffff)
+        ]);
+        // Fix WordIO max=0xfffe, len=0xffff so length != 0
+        let io_off = r.len() - 6;
+        r[io_off] = 0xfe;
+        r[io_off + 1] = 0xff;
+        r[io_off + 4] = 0xff;
+        r[io_off + 5] = 0xff;
+        // DWordMemory: 0xc000_0000..0xfebf_ffff (len = 0x3ec0_0000)
+        r.extend_from_slice(&[
+            0x87, 0x17, 0x00, 0x00, 0x0c, 0x01, // DWordMemory, Mem, Consumer, RW
+        ]);
+        r.extend_from_slice(&0x0000_0000u32.to_le_bytes()); // Granularity
+        r.extend_from_slice(&0xc000_0000u32.to_le_bytes()); // Min
+        r.extend_from_slice(&0xfebf_ffffu32.to_le_bytes()); // Max
+        r.extend_from_slice(&0x0000_0000u32.to_le_bytes()); // Translation
+        r.extend_from_slice(&0x3ec0_0000u32.to_le_bytes()); // Length
+                                                            // EndTag
+        r.extend_from_slice(&[0x79, 0x00]);
+
+        let mut buf_inner = vec![0x0a, r.len() as u8]; // BytePrefix + len
+        buf_inner.extend_from_slice(&r);
+        let mut out = vec![0x08, b'_', b'C', b'R', b'S', 0x11]; // Name (_CRS, Buffer ...)
+        out.extend_from_slice(&aml_pkg_len(buf_inner.len()));
+        out.extend_from_slice(&buf_inner);
+        out
+    }
+
+    fn build_dsdt_aml() -> Vec<u8> {
+        let mut aml = vec![
+            // Name (_S5_, Package (0x04) { 0x05, 0x05, 0x00, 0x00 })
+            0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0a, 0x05, 0x0a, 0x05, 0x00, 0x00,
+        ];
+        let mut dev_body = vec![
+            b'P', b'C', b'I', b'0', 0x08, b'_', b'H', b'I', b'D', 0x0c, 0x41, 0xd0, 0x0a, 0x03,
+            0x08, b'_', b'B', b'B', b'N', 0x00,
+        ];
+        dev_body.extend_from_slice(&build_pci0_crs());
+
+        let mut dev = vec![0x5b, 0x82]; // DeviceOp
+        dev.extend_from_slice(&aml_pkg_len(dev_body.len()));
+        dev.extend_from_slice(&dev_body);
+
+        let mut scope_body = b"_SB_".to_vec();
+        scope_body.extend_from_slice(&dev);
+
+        aml.push(0x10); // ScopeOp
+        aml.extend_from_slice(&aml_pkg_len(scope_body.len()));
+        aml.extend_from_slice(&scope_body);
+        aml
+    }
+    // 3. Minimal DSDT (36-byte header + AML `_S5_` + `_SB_.PCI0` with `_CRS`)
+    let aml = build_dsdt_aml();
+    let mut dsdt = vec![0u8; 36 + aml.len()];
+    dsdt[36..].copy_from_slice(&aml);
     write_sdt_header(&mut dsdt, b"DSDT", 2);
     mem.write_bytes(DSDT_ADDR, &dsdt)?;
 
