@@ -65,6 +65,14 @@ See [`docs/gpu-results.md`](docs/gpu-results.md) for full per-thread CPU, vCPU s
 
 See [`docs/snapshots.md`](docs/snapshots.md) for the snapshot format, `drop_caches` / `MADV_WILLNEED` timings, and VirGL snapshot design options.
 
+## Experimental: BlissOS 16.9.7 (Android 13, `x86_64`)
+
+BlissOS 16.9.7 FOSS (`x86_64`) is supported as an **experimental** target via [`scripts/fetch-android-modern.sh`](scripts/fetch-android-modern.sh) and [`scripts/run-bliss.sh`](scripts/run-bliss.sh):
+- **VirGL only:** Requires `--gpu virgl` (no SwiftShader/software GLESv2+ in the image; `--gpu software` is refused).
+- **Memory footprint:** Requires `4 GiB` guest RAM (`~5.0 GiB` host RSS).
+- **Snapshots:** VirGL snapshots save a placeholder scanout frame and reset `virglrenderer` on restore, then automatically restart `surfaceflinger` over ADB (`~0.57s` pre-run raw, `~6.0s` to first live VirGL frame). Open Android apps restart rather than preserving in-memory surfaces. Raw snapshot is `4.0 GiB` (`7.6s` save); `--zstd` is `1.8 GiB` (`35.1s` save, `12.0s` restore).
+- **ARM translation:** The upstream BlissOS image ships Google's third-party `libndk_translation.so` v0.2.3 (`ro.product.cpu.abilist` includes `arm64-v8a`/`armeabi-v7a`); Amulator does not bundle or redistribute it.
+
 ## Architecture
 
 ```text
@@ -86,7 +94,7 @@ See [`docs/architecture.md`](docs/architecture.md) for threading and device deta
 
 - **Host OS & CPU:** macOS on Intel (`x86_64`) only. Requires `kern.hv_support=1` and `com.apple.security.hypervisor` entitlement.
 - **Guest OS:** Primarily tested with Android-x86 9.0-r2 (`x86_64`) and Alpine Linux 3.21 (`x86_64`).
-- **VirGL vs. Snapshots:** Snapshots save/restore 2D framebuffer state (`--gpu software`); VirGL 3D GPU state serialization is not yet implemented, so `amulator run --quick` automatically selects `--gpu software` while cold `amulator run` defaults to `--gpu virgl`.
+- **VirGL vs. Snapshots:** `--gpu software` saves/restores full 2D framebuffer state; `--gpu virgl` snapshots (experimental) save a placeholder scanout frame, reset `virglrenderer` on restore, and automatically trigger `surfaceflinger` recovery over ADB (restarting app surfaces).
 
 ## Roadmap
 

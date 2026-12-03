@@ -65,7 +65,11 @@ Try **`Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso`** first:
 - **Idle CPU / RAM:** `2.8%`–`34.3%` CPU (4 vCPUs), `~4.85 GiB` RSS (`~5.09M` KiB). (Note: Android's default screen-off timeout puts the guest into idle sleep after ~30–60s unless `svc power stayon true` is set.)
 - **Settings scroll jank (5-run median, `dumpsys gfxinfo com.android.settings`):**
   - Runs 1–5 jank: `5.17%`, `0.00%`, `0.00%`, `0.00%`, `0.85%` -> **Median: 0.00% jank**, **p50 = 5ms**, **p90 = 8ms**, **p95 = 9ms**, **p99 = 12ms**.
-- **Snapshots with `--ram 4G`:** Split-RAM snapshot save/restore (`snapshot.rs`) works and is tested with Alpine Linux at 4 GiB (`hvf_snapshot_alpine_4g_roundtrip`). *Not verified:* full BlissOS 16.9.7 VirGL snapshot save/restore (VirGL GPU state is not serialized across snapshots).
+- **Snapshots with `--ram 4G` & `--gpu virgl` (Phase 8b prototype):**
+  - Launch with [`scripts/run-bliss.sh`](../scripts/run-bliss.sh) (`--gpu virgl --ram 4G --cpus 4 --transport pci`, `HWC=drm_minigbm GRALLOC=minigbm_arcvm video=1080x1920 NO_SUSPEND=1 SETUPWIZARD=0`; `--gpu software` refused).
+  - **VirGL resource cap:** `MAX_RESOURCE_BYTES` raised to `2 GiB` (`MAX_RESOURCES = 8192`) so Android 13's `BootAnimation` + `Wallpaper` + `SystemUI` surfaces do not OOM after boot.
+  - **Snapshot sizes & timings (`4 GiB` RAM):** Raw (`4.0 GiB` disk usage; `7.59s` save, `0.57s` pre-run restore, `~6.0s` to first live VirGL frame); `--zstd` (`1.8 GiB` disk usage / `1.5 GiB` `ram.zst`; `35.14s` save, `11.99s` pre-run restore). Note: `echo 3 > /proc/sys/vm/drop_caches` returns `Permission denied` for non-root `adb shell` on BlissOS (`--no-drop-caches` skips the call).
+  - **Limits:** Automatic `surfaceflinger` recovery over ADB restarts `zygote`, so open apps restart rather than preserving in-memory surfaces. BlissOS 16.9.7 ships third-party `libndk_translation.so` v0.2.3 (not bundled by Amulator).
 
 ### 6. Go / No-Go Decision
 **Decision: NO-GO for replacing Android-x86 9 as the default image right now (GO as an opt-in experimental target with `--gpu virgl`).**

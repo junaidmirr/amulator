@@ -1796,6 +1796,195 @@ fn hvf_android_20_restore_cycles() {
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
+#[test]
+#[ignore = "requires signed HVF entitlement and BlissOS 16.9.7 assets"]
+fn hvf_bliss_virgl_20_restore_cycles() {
+    let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let modern = root.join("target/android-modern");
+    let kernel = modern.join("kernel");
+    let initrd = modern.join("initrd.img");
+    let iso = modern.join("Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso");
+    let data = modern.join("data.img");
+    if !kernel.exists() || !initrd.exists() || !iso.exists() || !data.exists() {
+        eprintln!(
+            "SKIP hvf_bliss_virgl_20_restore_cycles: BlissOS 16.9.7 assets missing under {}",
+            modern.display()
+        );
+        return;
+    }
+    let Some(adb) = find_adb() else {
+        eprintln!("SKIP hvf_bliss_virgl_20_restore_cycles: adb not found");
+        return;
+    };
+    let amulator = root.join("target/release/amulator");
+    assert!(
+        amulator.exists(),
+        "missing {}, run scripts/run-hvf-tests.sh",
+        amulator.display()
+    );
+
+    let tmp_root = std::env::temp_dir().join(format!("amulator-bliss-20cyc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let snap_dir = tmp_root.join("snap");
+    let boot_sock = tmp_root.join("boot.sock");
+    let iso_ro = format!("{}:ro", iso.display());
+    let cmdline = "console=ttyS0 earlyprintk=serial,ttyS0 nokaslr root=/dev/ram0 SRC=/ DATA=/dev/vdb HWC=drm_minigbm GRALLOC=minigbm_arcvm video=1080x1920 SETUPWIZARD=0 NO_SUSPEND=1";
+
+    let mut boot = std::process::Command::new(&amulator)
+        .args([
+            "boot",
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--initrd",
+            initrd.to_str().unwrap(),
+            "--disk",
+            &iso_ro,
+            "--disk",
+            data.to_str().unwrap(),
+            "--ram",
+            "4G",
+            "--cpus",
+            "4",
+            "--transport",
+            "pci",
+            "--gpu",
+            "virgl",
+            "--headless",
+            "--forward",
+            "tcp:5559-:5555",
+            "--control",
+            boot_sock.to_str().unwrap(),
+            "--cmdline",
+            cmdline,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn bliss boot");
+
+    let _ = std::process::Command::new(&adb)
+        .args(["disconnect", "127.0.0.1:5559"])
+        .output();
+    let boot_t0 = std::time::Instant::now();
+    let mut booted = false;
+    while boot_t0.elapsed().as_secs() < 90 {
+        let _ = std::process::Command::new(&adb)
+            .args(["connect", "127.0.0.1:5559"])
+            .output();
+        if let Ok(o) = std::process::Command::new(&adb)
+            .args([
+                "-s",
+                "127.0.0.1:5559",
+                "shell",
+                "getprop",
+                "sys.boot_completed",
+            ])
+            .output()
+        {
+            if String::from_utf8_lossy(&o.stdout).trim() == "1" {
+                booted = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    assert!(booted, "BlissOS did not reach sys.boot_completed=1 in 90s");
+
+    let save_out = std::process::Command::new(&amulator)
+        .args([
+            "snapshot",
+            "save",
+            "--no-drop-caches",
+            "--control",
+            boot_sock.to_str().unwrap(),
+            snap_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run snapshot save");
+    assert!(
+        save_out.status.success(),
+        "bliss snapshot save failed: {}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    let _ = boot.kill();
+    let _ = boot.wait();
+
+    let mut adb_s_all = Vec::with_capacity(20);
+    for cycle in 1..=20 {
+        let _ = std::process::Command::new(&adb)
+            .args(["disconnect", "127.0.0.1:5559"])
+            .output();
+        let t0 = std::time::Instant::now();
+        let mut child = std::process::Command::new(&amulator)
+            .args([
+                "boot",
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--initrd",
+                initrd.to_str().unwrap(),
+                "--disk",
+                &iso_ro,
+                "--disk",
+                data.to_str().unwrap(),
+                "--ram",
+                "4G",
+                "--cpus",
+                "4",
+                "--transport",
+                "pci",
+                "--gpu",
+                "virgl",
+                "--headless",
+                "--restore",
+                snap_dir.to_str().unwrap(),
+                "--forward",
+                "tcp:5559-:5555",
+                "--cmdline",
+                cmdline,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn bliss --restore");
+
+        let mut adb_s = None;
+        while t0.elapsed().as_secs() < 15 {
+            let _ = std::process::Command::new(&adb)
+                .args(["connect", "127.0.0.1:5559"])
+                .output();
+            let ok = std::process::Command::new(&adb)
+                .args(["-s", "127.0.0.1:5559", "shell", "echo", "ok"])
+                .output()
+                .ok()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok");
+            if ok {
+                adb_s = Some(t0.elapsed().as_secs_f64());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let adb_ready = adb_s.unwrap_or_else(|| {
+            panic!("bliss cycle {cycle} did not reach ADB within 15s; stderr={stderr}")
+        });
+        adb_s_all.push(adb_ready);
+    }
+
+    adb_s_all.sort_by(f64::total_cmp);
+    eprintln!(
+        "hvf_bliss_virgl_20_restore_cycles: adb min={:.3}s median={:.3}s max={:.3}s",
+        adb_s_all[0], adb_s_all[10], adb_s_all[19],
+    );
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
 fn process_cpu_secs() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `usage` is a valid out-pointer for `getrusage(RUSAGE_SELF, ...)`.
