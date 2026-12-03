@@ -1002,6 +1002,15 @@ fn android_x86_boots_with_virgl_renderer() {
 
 #[test]
 fn hvf_snapshot_alpine_roundtrip() {
+    run_alpine_snapshot_roundtrip(256 * 1024 * 1024, "256m");
+}
+
+#[test]
+fn hvf_snapshot_alpine_4g_roundtrip() {
+    run_alpine_snapshot_roundtrip(4 * 1024 * 1024 * 1024, "4g");
+}
+
+fn run_alpine_snapshot_roundtrip(ram_size: usize, tag: &str) {
     let _guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hv = HvfHypervisor::new();
     if !hv.is_supported() {
@@ -1019,9 +1028,12 @@ fn hvf_snapshot_alpine_roundtrip() {
 
     let kernel = std::fs::read(&kernel_path).unwrap();
     let initrd = std::fs::read(&initrd_path).unwrap();
-    let sock = std::env::temp_dir().join(format!("amulator_alp_snap_{}.sock", std::process::id()));
+    let sock = std::env::temp_dir().join(format!(
+        "amulator_alp_snap_{tag}_{}.sock",
+        std::process::id()
+    ));
     let snap_dir =
-        std::env::temp_dir().join(format!("amulator_alp_snapdir_{}", std::process::id()));
+        std::env::temp_dir().join(format!("amulator_alp_snapdir_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&snap_dir);
 
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -1033,7 +1045,7 @@ fn hvf_snapshot_alpine_roundtrip() {
     let h = std::thread::spawn(move || {
         let hv = HvfHypervisor::new();
         let cfg = BootConfig {
-            ram_size: 256 * 1024 * 1024,
+            ram_size,
             cpus: 2,
             control_socket: Some(sock_c),
             ..Default::default()
@@ -1077,14 +1089,16 @@ fn hvf_snapshot_alpine_roundtrip() {
     let out2 = Arc::new(Mutex::new(Vec::new()));
     let out2_c = out2.clone();
     let (tx2, rx2) = std::sync::mpsc::channel::<Vec<u8>>();
-    let sock2 =
-        std::env::temp_dir().join(format!("amulator_alp_snap2_{}.sock", std::process::id()));
+    let sock2 = std::env::temp_dir().join(format!(
+        "amulator_alp_snap2_{tag}_{}.sock",
+        std::process::id()
+    ));
     let sock2_c = sock2.clone();
     let snap_c = snap_dir.clone();
     let h2 = std::thread::spawn(move || {
         let hv = HvfHypervisor::new();
         let cfg = BootConfig {
-            ram_size: 256 * 1024 * 1024,
+            ram_size,
             cpus: 2,
             control_socket: Some(sock2_c),
             restore_from: Some(snap_c),

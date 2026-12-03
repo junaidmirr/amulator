@@ -227,22 +227,46 @@ fn is_zero_page(page: &[u8]) -> bool {
     page.chunks_exact(8).all(|c| c == [0u8; 8])
 }
 
+/// Locates `(region_ptr, offset_within_region)` for a concatenated logical PFN.
+fn region_page_ptr(regions: &[(*const u8, u64, usize)], pfn: u64) -> Option<(*const u8, usize)> {
+    let mut off = (pfn as usize).checked_mul(PAGE_SIZE)?;
+    for &(ptr, _gpa, len) in regions {
+        if off < len {
+            return Some((ptr, off));
+        }
+        off -= len;
+    }
+    None
+}
+
 /// Builds the sparse `AMRAM001` byte stream in memory or writes it directly to `ram.bin` / `ram.zst`.
 pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapResult<()> {
     let ram_size = mem.size();
     if ram_size == 0 || !ram_size.is_multiple_of(PAGE_SIZE) || (ram_size as u64) > MAX_RAM_BYTES {
         return Err(SnapshotError::InvalidBounds("invalid guest RAM size"));
     }
-    let total_pages = ram_size / PAGE_SIZE;
-    // SAFETY: `mem.host_ptr()` points to `ram_size` valid bytes of guest RAM while VM is paused.
-    let ram = unsafe { std::slice::from_raw_parts(mem.host_ptr(), ram_size) };
+    let regions = mem.regions();
+    let total_region_bytes: usize = regions.iter().map(|r| r.2).sum();
+    if total_region_bytes != ram_size {
+        return Err(SnapshotError::InvalidBounds("RAM region sum mismatch"));
+    }
 
     let mut pfns: Vec<u64> = Vec::new();
-    for pfn in 0..total_pages {
-        let off = pfn * PAGE_SIZE;
-        if !is_zero_page(&ram[off..off + PAGE_SIZE]) {
-            pfns.push(pfn as u64);
+    let mut pfn_base = 0u64;
+    for &(ptr, _gpa, len) in &regions {
+        if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
+            return Err(SnapshotError::InvalidBounds("unaligned RAM region"));
         }
+        // SAFETY: `ptr` points to `len` valid bytes of guest RAM while VM is paused.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let pages = len / PAGE_SIZE;
+        for pfn in 0..pages {
+            let off = pfn * PAGE_SIZE;
+            if !is_zero_page(&slice[off..off + PAGE_SIZE]) {
+                pfns.push(pfn_base + pfn as u64);
+            }
+        }
+        pfn_base += pages as u64;
     }
 
     let mut index_bytes = Vec::with_capacity(pfns.len() * 8);
@@ -272,13 +296,24 @@ pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapRes
             .map_err(|e| SnapshotError::InvalidData(format!("truncate ram.bin: {e}")))?;
         let mut i = 0usize;
         while i < pfns.len() {
-            let start_pfn = pfns[i] as usize;
+            let start_pfn = pfns[i];
+            let Some((ptr, reg_off)) = region_page_ptr(&regions, start_pfn) else {
+                return Err(SnapshotError::InvalidBounds("PFN out of RAM regions"));
+            };
             let mut run = 1usize;
-            while i + run < pfns.len() && pfns[i + run] == (start_pfn + run) as u64 {
+            while i + run < pfns.len() && pfns[i + run] == start_pfn + run as u64 {
+                let Some((next_ptr, _)) = region_page_ptr(&regions, start_pfn + run as u64) else {
+                    break;
+                };
+                if next_ptr != ptr {
+                    break;
+                }
                 run += 1;
             }
-            let off = start_pfn * PAGE_SIZE;
-            f.write_all_at(&ram[off..off + run * PAGE_SIZE], off as u64)
+            // SAFETY: `ptr + reg_off` is within the same contiguous region for `run * PAGE_SIZE` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(ptr.add(reg_off), run * PAGE_SIZE) };
+            let file_off = start_pfn * (PAGE_SIZE as u64);
+            f.write_all_at(slice, file_off)
                 .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin run: {e}")))?;
             i += run;
         }
@@ -291,8 +326,12 @@ pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapRes
     raw.extend_from_slice(&index_bytes);
     raw.resize(data_offset, 0);
     for &pfn in &pfns {
-        let off = (pfn as usize) * PAGE_SIZE;
-        raw.extend_from_slice(&ram[off..off + PAGE_SIZE]);
+        let Some((ptr, reg_off)) = region_page_ptr(&regions, pfn) else {
+            return Err(SnapshotError::InvalidBounds("PFN out of RAM regions"));
+        };
+        // SAFETY: `ptr + reg_off` is valid for `PAGE_SIZE` bytes.
+        let page = unsafe { std::slice::from_raw_parts(ptr.add(reg_off), PAGE_SIZE) };
+        raw.extend_from_slice(page);
     }
     // SAFETY: `ZSTD_compressBound` computes worst-case compressed size for `raw.len()`.
     let bound = unsafe { ZSTD_compressBound(raw.len()) };
@@ -398,6 +437,11 @@ fn parse_and_validate_ram_header(
 
 /// Restores guest RAM from `ram.bin` (lazy `mmap(MAP_PRIVATE | MAP_FIXED)`) or `ram.zst`.
 pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapResult<()> {
+    let regions = mem.regions();
+    let total_region_bytes: usize = regions.iter().map(|r| r.2).sum();
+    if total_region_bytes != mem.size() {
+        return Err(SnapshotError::InvalidBounds("RAM region sum mismatch"));
+    }
     if !use_zstd {
         let path = dir.join("ram.bin");
         let f = File::open(&path)
@@ -409,43 +453,62 @@ pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> Snap
         if file_len != mem.size() as u64 {
             return Err(SnapshotError::InvalidBounds("ram.bin size mismatch"));
         }
-        let host_base = mem.host_ptr() as *mut c_void;
-        // SAFETY: `host_base` is page-aligned for `mem.size()` bytes inside `GuestMemory`,
-        // and `file_len == mem.size()`. `MAP_PRIVATE | MAP_FIXED` maps the sparse file lazily.
-        let mapped = unsafe {
-            libc::mmap(
-                host_base,
-                mem.size(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_FIXED,
-                f.as_raw_fd(),
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(SnapshotError::InvalidData(format!(
-                "mmap(MAP_FIXED) failed: {}",
-                std::io::Error::last_os_error()
-            )));
+        let mut file_off = 0u64;
+        let mut prefetch_regions = Vec::with_capacity(regions.len());
+        for &(ptr, _gpa, len) in &regions {
+            if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
+                return Err(SnapshotError::InvalidBounds("unaligned RAM region"));
+            }
+            let end_off = file_off
+                .checked_add(len as u64)
+                .ok_or(SnapshotError::InvalidBounds(
+                    "ram.bin region offset overflow",
+                ))?;
+            if end_off > file_len {
+                return Err(SnapshotError::InvalidBounds("ram.bin region exceeds file"));
+            }
+            // SAFETY: `ptr` is page-aligned for `len` bytes inside `GuestMemory`,
+            // and `file_off + len <= file_len`. `MAP_PRIVATE | MAP_FIXED` maps lazily.
+            let mapped = unsafe {
+                libc::mmap(
+                    ptr as *mut c_void,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED,
+                    f.as_raw_fd(),
+                    file_off as libc::off_t,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(SnapshotError::InvalidData(format!(
+                    "mmap(MAP_FIXED) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            prefetch_regions.push((ptr as usize, len));
+            file_off = end_off;
         }
         // Background page-cache prefetch of `ram.bin` via `MADV_WILLNEED` while the guest runs.
-        // Keep `f` alive in the prefetch thread so the file descriptor stays valid during madvise.
-        let addr_usize = host_base as usize;
-        let len = mem.size();
         let _ = std::thread::Builder::new()
             .name("amulator-ram-prefetch".to_string())
             .spawn(move || {
                 let _keep_fd = f;
                 let chunk = 16 * 1024 * 1024;
-                let mut off = 0usize;
-                while off < len {
-                    let n = (len - off).min(chunk);
-                    // SAFETY: `addr_usize + off` is within the `MAP_PRIVATE` guest RAM mapping
-                    // for `n` bytes; `MADV_WILLNEED` is a non-destructive kernel hint.
-                    unsafe {
-                        libc::madvise((addr_usize + off) as *mut c_void, n, libc::MADV_WILLNEED);
+                for (addr_usize, len) in prefetch_regions {
+                    let mut off = 0usize;
+                    while off < len {
+                        let n = (len - off).min(chunk);
+                        // SAFETY: `addr_usize + off` is within the `MAP_PRIVATE` guest RAM mapping
+                        // for `n` bytes; `MADV_WILLNEED` is a non-destructive kernel hint.
+                        unsafe {
+                            libc::madvise(
+                                (addr_usize + off) as *mut c_void,
+                                n,
+                                libc::MADV_WILLNEED,
+                            );
+                        }
+                        off += n;
                     }
-                    off += n;
                 }
             });
         return Ok(());
@@ -485,12 +548,15 @@ pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> Snap
         return Err(SnapshotError::InvalidBounds("truncated zstd RAM payloads"));
     }
     let _ = parsed.ram_size;
-    // SAFETY: `mem.host_ptr()` points to `mem.size()` writable bytes.
-    let dst = unsafe { std::slice::from_raw_parts_mut(mem.host_ptr() as *mut u8, mem.size()) };
     for (idx, &pfn) in parsed.pfns.iter().enumerate() {
         let src_off = parsed.data_offset + idx * PAGE_SIZE;
-        let dst_off = (pfn as usize) * PAGE_SIZE;
-        dst[dst_off..dst_off + PAGE_SIZE].copy_from_slice(&raw[src_off..src_off + PAGE_SIZE]);
+        let Some((ptr, reg_off)) = region_page_ptr(&regions, pfn) else {
+            return Err(SnapshotError::InvalidBounds("zstd PFN out of RAM regions"));
+        };
+        // SAFETY: `ptr + reg_off` points to `PAGE_SIZE` writable bytes inside `GuestMemory`.
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(reg_off), PAGE_SIZE) };
+        dst.copy_from_slice(&raw[src_off..src_off + PAGE_SIZE]);
     }
     Ok(())
 }
@@ -808,6 +874,62 @@ mod tests {
         // force_verify=true recomputes real hash and refreshes sidecar.
         assert_eq!(sha256_file_cached(&img, true).unwrap(), h1);
         assert_eq!(sha256_file_cached(&img, false).unwrap(), h1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_4g_ram_snapshot_roundtrip_and_corrupt_rejection() {
+        let dir = std::env::temp_dir().join(format!("amulator_split4g_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let four_gb = 4usize * 1024 * 1024 * 1024;
+        let mut mem = GuestMemory::new(four_gb).unwrap();
+        assert_eq!(mem.regions().len(), 2);
+        mem.write_bytes(0x2000, b"low-region-data").unwrap();
+        mem.write_bytes(0x1_0000_2000, b"high-region-data").unwrap();
+
+        // Raw sparse mmap roundtrip
+        save_sparse_ram(&mem, &dir, false).unwrap();
+        let mem2 = GuestMemory::new(four_gb).unwrap();
+        restore_sparse_ram(&mem2, &dir, false).unwrap();
+        let mut low = [0u8; 15];
+        let mut high = [0u8; 16];
+        mem2.read_bytes(0x2000, &mut low).unwrap();
+        mem2.read_bytes(0x1_0000_2000, &mut high).unwrap();
+        assert_eq!(&low, b"low-region-data");
+        assert_eq!(&high, b"high-region-data");
+
+        // Zstd roundtrip
+        save_sparse_ram(&mem, &dir, true).unwrap();
+        let mem3 = GuestMemory::new(four_gb).unwrap();
+        restore_sparse_ram(&mem3, &dir, true).unwrap();
+        mem3.read_bytes(0x2000, &mut low).unwrap();
+        mem3.read_bytes(0x1_0000_2000, &mut high).unwrap();
+        assert_eq!(&low, b"low-region-data");
+        assert_eq!(&high, b"high-region-data");
+
+        // Corrupt zstd header / OOB PFN rejected
+        let mut bad_raw = vec![0u8; 4096];
+        bad_raw[0..8].copy_from_slice(RAM_MAGIC);
+        bad_raw[8..12].copy_from_slice(&RAM_VERSION.to_le_bytes());
+        bad_raw[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+        bad_raw[16..24].copy_from_slice(&(four_gb as u64).to_le_bytes());
+        bad_raw[24..32].copy_from_slice(&1u64.to_le_bytes()); // 1 PFN
+        let bad_pfn = ((four_gb / PAGE_SIZE) as u64 + 10).to_le_bytes();
+        bad_raw[RAM_HEADER_LEN..RAM_HEADER_LEN + 8].copy_from_slice(&bad_pfn);
+        bad_raw[32..36].copy_from_slice(&crc32(&bad_pfn).to_le_bytes());
+        bad_raw[36..40].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(parse_and_validate_ram_header(&bad_raw, four_gb).is_err());
+
+        // Mismatched ram.bin size rejected
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("ram.bin"))
+            .unwrap();
+        f.set_len(1024 * 1024).unwrap();
+        assert!(restore_sparse_ram(&mem2, &dir, false).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
