@@ -1,26 +1,29 @@
-//! Native macOS AppKit floating emulator toolbar & settings panel (windowed mode only).
+//! macOS AppKit attached vibrancy toolbar (Lucide SVG template icons) + Settings panel.
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void, CStr};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use winit::event_loop::EventLoopProxy;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use crate::svg_icons::{make_template_icon, IconId};
 use crate::{EmulatorSettings, UserEvent};
 
+const TOOLBAR_W: f64 = 48.0;
+const BTN_SIZE: f64 = 36.0;
+const BTN_GAP: f64 = 8.0;
+const GROUP_GAP: f64 = 16.0;
+const PAD_X: f64 = 6.0;
+const PAD_Y: f64 = 10.0;
+const DIV_H: f64 = 1.0;
+
+const NS_WINDOW_STYLE_NONACTIVATING_PANEL: usize = 1 << 7;
 const NS_WINDOW_STYLE_TITLED: usize = 1 << 0;
 const NS_WINDOW_STYLE_CLOSABLE: usize = 1 << 1;
-const NS_WINDOW_STYLE_BORDERLESS: usize = 0;
-const NS_WINDOW_STYLE_FULLSCREEN: usize = 1 << 14;
-const NS_BACKING_STORE_BUFFERED: usize = 2;
 const NS_WINDOW_ABOVE: isize = 1;
-const NS_BUTTON_SWITCH: usize = 3; // NSButtonTypeSwitch (checkbox)
-
-const TOOLBAR_W: f64 = 46.0;
-const BTN_SIZE: f64 = 34.0;
-const BTN_GAP: f64 = 4.0;
-const PAD: f64 = 6.0;
+const NS_BUTTON_SWITCH: usize = 3;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -43,19 +46,16 @@ struct CGRect {
     size: CGSize,
 }
 
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayPixelsHigh(display: u32) -> usize;
-    fn CGColorCreateGenericRGB(r: f64, g: f64, b: f64, a: f64) -> *mut c_void;
 }
 
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFRelease(cf: *mut c_void);
-}
-
-#[link(name = "objc")]
+#[link(name = "objc", kind = "dylib")]
 extern "C" {
     fn objc_getClass(name: *const c_char) -> *mut c_void;
     fn objc_allocateClassPair(
@@ -76,10 +76,9 @@ extern "C" {
 
 struct UiShared {
     proxy: EventLoopProxy<UserEvent>,
-    muted: bool,
     power_long_fired: bool,
-    mute_btn: usize,
     settings_win: usize,
+    more_btn: usize,
     gpu_popup: usize,
     res_popup: usize,
     scale_popup: usize,
@@ -97,12 +96,11 @@ fn ui_state() -> &'static Mutex<Option<UiShared>> {
     UI_STATE.get_or_init(|| Mutex::new(None))
 }
 
-/// Objective-C target action handler (`onToolbarAction:`) invoked on the main thread.
 extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *mut c_void) {
     if sender.is_null() {
         return;
     }
-    // SAFETY: `sender` is a valid `NSButton` whose `tag` returns `NSInteger`.
+    // SAFETY: `sender` is a valid `NSButton` or `NSMenuItem` whose `tag` returns `NSInteger`.
     let tag: isize = unsafe {
         let get_tag: extern "C" fn(*mut c_void, *mut c_void) -> isize =
             std::mem::transmute(objc_msgSend as *const ());
@@ -118,9 +116,7 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
             // NSEventType: 1 = LeftMouseDown, 2 = LeftMouseUp, 16 = Periodic (held >= 0.55s)
             let ev_type = unsafe { current_event_type() };
             match ev_type {
-                1 => {
-                    st.power_long_fired = false;
-                }
+                1 => st.power_long_fired = false,
                 16 => {
                     if !st.power_long_fired {
                         st.power_long_fired = true;
@@ -136,10 +132,6 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
             }
         }
         2 => {
-            st.muted = !st.muted;
-            let label = if st.muted { "🔇" } else { "🔊" };
-            // SAFETY: `mute_btn` is a live `NSButton*` on the main thread.
-            unsafe { set_button_title(st.mute_btn as *mut c_void, label) };
             let _ = st.proxy.send_event(UserEvent::ToggleMute);
         }
         3 => {
@@ -167,37 +159,37 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
             let _ = st.proxy.send_event(UserEvent::PasteClipboard);
         }
         11 => {
-            // Toggle settings panel visibility.
+            // Open More NSMenu anchored at the More button
+            let btn = st.more_btn as *mut c_void;
+            let dock_side = st.orig_settings.toolbar_side.clone();
+            drop(guard);
+            if !btn.is_null() {
+                unsafe { show_more_menu(btn, &dock_side) };
+            }
+        }
+        30 => {
+            // Settings... from More menu
             sync_settings_buttons(st);
             let win = st.settings_win as *mut c_void;
             if !win.is_null() {
-                // SAFETY: `settings_win` is a valid `NSPanel*` on the main thread.
                 unsafe {
-                    let is_vis: extern "C" fn(*mut c_void, *mut c_void) -> i8 =
-                        std::mem::transmute(objc_msgSend as *const ());
                     let call_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                         std::mem::transmute(objc_msgSend as *const ());
-                    if is_vis(win, sel_registerName(c"isVisible".as_ptr())) != 0 {
-                        call_ptr(
-                            win,
-                            sel_registerName(c"orderOut:".as_ptr()),
-                            std::ptr::null_mut(),
-                        );
-                    } else {
-                        call_ptr(
-                            win,
-                            sel_registerName(c"makeKeyAndOrderFront:".as_ptr()),
-                            std::ptr::null_mut(),
-                        );
-                    }
+                    call_ptr(
+                        win,
+                        sel_registerName(c"makeKeyAndOrderFront:".as_ptr()),
+                        std::ptr::null_mut(),
+                    );
                 }
             }
+        }
+        31 => {
+            let _ = st.proxy.send_event(UserEvent::ToggleToolbar);
         }
         12 | 14 => {
             let new_settings = read_settings_from_controls(st);
             let swin = st.settings_win as *mut c_void;
             if !swin.is_null() {
-                // SAFETY: `swin` is a valid `NSPanel*`.
                 unsafe {
                     let call_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                         std::mem::transmute(objc_msgSend as *const ());
@@ -228,9 +220,6 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
         16 => {
             let _ = st.proxy.send_event(UserEvent::Screenshot);
         }
-        17 => {
-            let _ = st.proxy.send_event(UserEvent::KeyTap(139)); // KEY_MENU
-        }
         18 => {
             let cur = st.orig_settings.scale;
             let next = if cur < 0.65 {
@@ -244,6 +233,11 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
             let _ = st.proxy.send_event(UserEvent::Zoom(next));
         }
         19 => {
+            st.orig_settings.toolbar_side = if st.orig_settings.toolbar_side == "left" {
+                "right".into()
+            } else {
+                "left".into()
+            };
             let _ = st.proxy.send_event(UserEvent::DockToolbar);
         }
         20 => {
@@ -252,7 +246,59 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
         21 => {
             let _ = st.proxy.send_event(UserEvent::CopyDiagnostics);
         }
+        22 => {
+            let proxy = st.proxy.clone();
+            drop(guard);
+            if let Some(path) = unsafe { pick_apk_file() } {
+                let _ = proxy.send_event(UserEvent::DropFile(path));
+            }
+        }
         _ => {}
+    }
+}
+
+extern "C" fn on_hover_enter(this: *mut c_void, _sel: *mut c_void, _ev: *mut c_void) {
+    // SAFETY: `this` is a live `AmulatorToolbarButton*` on the main thread.
+    unsafe {
+        let is_enabled: extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const ());
+        if is_enabled(this, sel_registerName(c"isEnabled".as_ptr())) == 0 {
+            return;
+        }
+        set_button_hover_bg(this, true);
+    }
+}
+
+extern "C" fn on_hover_exit(this: *mut c_void, _sel: *mut c_void, _ev: *mut c_void) {
+    // SAFETY: `this` is a live `AmulatorToolbarButton*` on the main thread.
+    unsafe {
+        set_button_hover_bg(this, false);
+    }
+}
+
+unsafe fn set_button_hover_bg(btn: *mut c_void, hovered: bool) {
+    let get_ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_f64: extern "C" fn(*mut c_void, *mut c_void, f64) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let layer = get_ptr(btn, sel_registerName(c"layer".as_ptr()));
+    if layer.is_null() {
+        return;
+    }
+    set_f64(layer, sel_registerName(c"setCornerRadius:".as_ptr()), 8.0);
+    if hovered {
+        let nscolor = objc_getClass(c"NSColor".as_ptr());
+        let col = get_ptr(nscolor, sel_registerName(c"quaternaryLabelColor".as_ptr()));
+        let cg = get_ptr(col, sel_registerName(c"CGColor".as_ptr()));
+        set_ptr(layer, sel_registerName(c"setBackgroundColor:".as_ptr()), cg);
+    } else {
+        set_ptr(
+            layer,
+            sel_registerName(c"setBackgroundColor:".as_ptr()),
+            std::ptr::null_mut(),
+        );
     }
 }
 
@@ -320,13 +366,28 @@ fn read_settings_from_controls(st: &UiShared) -> EmulatorSettings {
     }
 }
 
+struct StripItem {
+    view: *mut c_void,
+    kind: StripItemKind,
+    guest_only: bool,
+}
+
+#[derive(Clone, Copy)]
+enum StripItemKind {
+    TopButton,
+    TopDivider,
+    BottomButton,
+    BottomDivider,
+}
+
 pub(crate) struct MacToolbar {
     toolbar_win: *mut c_void,
     settings_win: *mut c_void,
-    height: f64,
+    items: Vec<StripItem>,
     visible: bool,
     desired_visible: bool,
     side: String,
+    guest_ready: bool,
 }
 
 impl MacToolbar {
@@ -338,34 +399,35 @@ impl MacToolbar {
         self.side = side.to_string();
     }
 
+    pub(crate) fn set_guest_ready(&mut self, ready: bool) {
+        if self.guest_ready == ready {
+            return;
+        }
+        self.guest_ready = ready;
+        // SAFETY: button pointers are live `NSButton*`s on the main thread.
+        unsafe {
+            let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            for item in &self.items {
+                if item.guest_only && !item.view.is_null() {
+                    set_bool(
+                        item.view,
+                        sel_registerName(c"setEnabled:".as_ptr()),
+                        i8::from(ready),
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn new(
         win: &Window,
         proxy: EventLoopProxy<UserEvent>,
         settings: &EmulatorSettings,
     ) -> Option<Self> {
         let parent_win = ns_window_from_winit(win)?;
-        let items: &[(&str, &str, isize)] = &[
-            ("⏻", "Power (click: sleep/wake, hold: power menu)", 1),
-            ("🔊", "Mute / Unmute Audio", 2),
-            ("＋", "Volume Up (Cmd+Up)", 3),
-            ("－", "Volume Down (Cmd+Down)", 4),
-            ("↺", "Rotate Left (Cmd+Left)", 5),
-            ("↻", "Rotate Right (Cmd+Right)", 6),
-            ("📷", "Screenshot (Cmd+S)", 16),
-            ("◁", "Back (Cmd+B)", 7),
-            ("○", "Home (Cmd+H)", 8),
-            ("□", "Recents (Cmd+O)", 9),
-            ("☰", "Menu", 17),
-            ("📋", "Paste Clipboard (Cmd+V)", 10),
-            ("🔍", "Cycle Zoom (50% / 75% / 100%)", 18),
-            ("⛶", "Toggle Full Screen (Cmd+F)", 13),
-            ("⇄", "Dock Toolbar Left / Right", 19),
-            ("⚙", "More / Settings", 11),
-        ];
-        let tb_h =
-            PAD * 2.0 + (items.len() as f64) * BTN_SIZE + ((items.len() - 1) as f64) * BTN_GAP;
 
-        // SAFETY: All AppKit calls execute on the main thread; selectors and classes are standard macOS Cocoa APIs.
+        // SAFETY: All AppKit calls execute on the main thread; selectors and classes are standard Cocoa APIs.
         unsafe {
             let target = create_target_instance();
             if target.is_null() {
@@ -378,61 +440,139 @@ impl MacToolbar {
                     origin: CGPoint { x: 100.0, y: 100.0 },
                     size: CGSize {
                         width: TOOLBAR_W,
-                        height: tb_h,
+                        height: 600.0,
                     },
                 },
-                NS_WINDOW_STYLE_BORDERLESS,
+                NS_WINDOW_STYLE_NONACTIVATING_PANEL,
             );
             if tb_win.is_null() {
                 return None;
             }
-            style_dark_rounded_window(tb_win);
+            let effect_view = make_vibrancy_view(CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: TOOLBAR_W,
+                    height: 600.0,
+                },
+            });
+            let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let nscolor = objc_getClass(c"NSColor".as_ptr());
+            let get_ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let clear = get_ptr(nscolor, sel_registerName(c"clearColor".as_ptr()));
+            set_bool(tb_win, sel_registerName(c"setOpaque:".as_ptr()), 0);
+            set_ptr(tb_win, sel_registerName(c"setBackgroundColor:".as_ptr()), clear);
+            set_bool(tb_win, sel_registerName(c"setHasShadow:".as_ptr()), 1);
+            if !effect_view.is_null() {
+                set_ptr(tb_win, sel_registerName(c"setContentView:".as_ptr()), effect_view);
+            }
             let content = content_view(tb_win);
-            let mut mute_btn_ptr = std::ptr::null_mut();
+            let mut items = Vec::new();
+            let mut more_btn_ptr = std::ptr::null_mut();
 
-            for (idx, &(title, tip, tag)) in items.iter().enumerate() {
-                let y = tb_h - PAD - BTN_SIZE - (idx as f64) * (BTN_SIZE + BTN_GAP);
-                let btn = make_button(
-                    CGRect {
-                        origin: CGPoint { x: PAD, y },
-                        size: CGSize {
-                            width: BTN_SIZE,
-                            height: BTN_SIZE,
-                        },
-                    },
-                    title,
-                    tip,
-                    tag,
-                    target,
-                    action_sel,
-                );
-                if !btn.is_null() {
-                    add_subview(content, btn);
-                    if tag == 1 {
-                        // Fire LeftMouseDown (1<<1), LeftMouseUp (1<<2), and Periodic (1<<16) after 0.55s hold.
-                        let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let set_delay: extern "C" fn(*mut c_void, *mut c_void, f32, f32) =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let send_on: extern "C" fn(*mut c_void, *mut c_void, usize) =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        set_bool(btn, sel_registerName(c"setContinuous:".as_ptr()), 1);
-                        set_delay(
-                            btn,
-                            sel_registerName(c"setPeriodicDelay:interval:".as_ptr()),
-                            0.55,
-                            60.0,
-                        );
-                        send_on(
-                            btn,
-                            sel_registerName(c"sendActionOn:".as_ptr()),
-                            (1 << 1) | (1 << 2) | (1 << 16),
-                        );
-                    }
-                    if tag == 2 {
-                        mute_btn_ptr = btn;
+            let top_groups: &[&[(IconId, &str, &str, isize, bool)]] = &[
+                &[(IconId::Power, "Power", "Power — Click: Sleep/Wake, Hold: Power Menu (Cmd+P)", 1, true)],
+                &[
+                    (IconId::VolumeUp, "Volume Up", "Volume Up (Cmd+Up)", 3, true),
+                    (IconId::VolumeDown, "Volume Down", "Volume Down (Cmd+Down)", 4, true),
+                ],
+                &[
+                    (IconId::RotateLeft, "Rotate Left", "Rotate Left (Cmd+Left)", 5, true),
+                    (IconId::RotateRight, "Rotate Right", "Rotate Right (Cmd+Right)", 6, true),
+                ],
+                &[(IconId::Screenshot, "Screenshot", "Screenshot (Cmd+S)", 16, true)],
+                &[
+                    (IconId::Paste, "Paste Clipboard", "Paste Clipboard (Cmd+V)", 10, true),
+                    (IconId::InstallApk, "Install APK", "Install APK...", 22, true),
+                    (IconId::Zoom, "Zoom", "Cycle Zoom (50% / 75% / 100%)", 18, false),
+                    (IconId::Fullscreen, "Fullscreen", "Toggle Full Screen (Cmd+F)", 13, false),
+                ],
+            ];
+
+            for (g_idx, grp) in top_groups.iter().enumerate() {
+                if g_idx > 0 {
+                    let div = make_separator();
+                    if !div.is_null() {
+                        add_subview(content, div);
+                        items.push(StripItem {
+                            view: div,
+                            kind: StripItemKind::TopDivider,
+                            guest_only: false,
+                        });
                     }
                 }
+                for &(icon, a11y, tip, tag, guest_only) in *grp {
+                    let btn = make_icon_button(icon, a11y, tip, tag, target, action_sel);
+                    if !btn.is_null() {
+                        if tag == 1 {
+                            let set_delay: extern "C" fn(*mut c_void, *mut c_void, f32, f32) =
+                                std::mem::transmute(objc_msgSend as *const ());
+                            let send_on: extern "C" fn(*mut c_void, *mut c_void, usize) =
+                                std::mem::transmute(objc_msgSend as *const ());
+                            set_bool(btn, sel_registerName(c"setContinuous:".as_ptr()), 1);
+                            set_delay(btn, sel_registerName(c"setPeriodicDelay:interval:".as_ptr()), 0.55, 60.0);
+                            send_on(btn, sel_registerName(c"sendActionOn:".as_ptr()), (1 << 1) | (1 << 2) | (1 << 16));
+                        }
+                        if guest_only {
+                            set_bool(btn, sel_registerName(c"setEnabled:".as_ptr()), 0);
+                        }
+                        add_subview(content, btn);
+                        items.push(StripItem {
+                            view: btn,
+                            kind: StripItemKind::TopButton,
+                            guest_only,
+                        });
+                    }
+                }
+            }
+
+            let bottom_nav: &[(IconId, &str, &str, isize, bool)] = &[
+                (IconId::Back, "Back", "Back (Cmd+B)", 7, true),
+                (IconId::Home, "Home", "Home (Cmd+H)", 8, true),
+                (IconId::Recents, "Recents", "Recents (Cmd+O)", 9, true),
+            ];
+            for &(icon, a11y, tip, tag, guest_only) in bottom_nav {
+                let btn = make_icon_button(icon, a11y, tip, tag, target, action_sel);
+                if !btn.is_null() {
+                    if guest_only {
+                        set_bool(btn, sel_registerName(c"setEnabled:".as_ptr()), 0);
+                    }
+                    add_subview(content, btn);
+                    items.push(StripItem {
+                        view: btn,
+                        kind: StripItemKind::BottomButton,
+                        guest_only,
+                    });
+                }
+            }
+            let b_div = make_separator();
+            if !b_div.is_null() {
+                add_subview(content, b_div);
+                items.push(StripItem {
+                    view: b_div,
+                    kind: StripItemKind::BottomDivider,
+                    guest_only: false,
+                });
+            }
+            let more_btn = make_icon_button(
+                IconId::More,
+                "More",
+                "More (Settings, Snapshots, Dock, Shortcuts)",
+                11,
+                target,
+                action_sel,
+            );
+            if !more_btn.is_null() {
+                more_btn_ptr = more_btn;
+                add_subview(content, more_btn);
+                items.push(StripItem {
+                    view: more_btn,
+                    kind: StripItemKind::BottomButton,
+                    guest_only: false,
+                });
             }
 
             let (
@@ -449,10 +589,9 @@ impl MacToolbar {
 
             *ui_state().lock().unwrap() = Some(UiShared {
                 proxy,
-                muted: false,
                 power_long_fired: false,
-                mute_btn: mute_btn_ptr as usize,
                 settings_win: settings_win as usize,
+                more_btn: more_btn_ptr as usize,
                 gpu_popup: gpu_popup as usize,
                 res_popup: res_popup as usize,
                 scale_popup: scale_popup as usize,
@@ -467,10 +606,11 @@ impl MacToolbar {
             let mut tb = Self {
                 toolbar_win: tb_win,
                 settings_win,
-                height: tb_h,
+                items,
                 visible: false,
                 desired_visible: settings.toolbar_visible,
                 side: settings.toolbar_side.clone(),
+                guest_ready: false,
             };
             let _ = parent_win;
             tb.sync_to_window(win);
@@ -490,6 +630,8 @@ impl MacToolbar {
             let add_child: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, isize) =
                 std::mem::transmute(objc_msgSend as *const ());
             let set_frame: extern "C" fn(*mut c_void, *mut c_void, CGRect, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let set_view_frame: extern "C" fn(*mut c_void, *mut c_void, CGRect) =
                 std::mem::transmute(objc_msgSend as *const ());
 
             if is_fs || !self.desired_visible {
@@ -521,13 +663,14 @@ impl MacToolbar {
                 let size = win.outer_size();
                 let lpos = pos.to_logical::<f64>(scale);
                 let lsize = size.to_logical::<f64>(scale);
+                let tb_h = lsize.height.max(540.0);
                 let screen_h = CGDisplayPixelsHigh(CGMainDisplayID()) as f64;
                 let tb_x = if self.side == "left" {
-                    (lpos.x - TOOLBAR_W - 6.0).max(4.0)
+                    (lpos.x - TOOLBAR_W - 2.0).max(2.0)
                 } else {
-                    lpos.x + lsize.width + 6.0
+                    lpos.x + lsize.width + 2.0
                 };
-                let tb_y = (screen_h - lpos.y - self.height).max(40.0);
+                let tb_y = (screen_h - lpos.y - tb_h).max(24.0);
                 set_frame(
                     self.toolbar_win,
                     sel_registerName(c"setFrame:display:".as_ptr()),
@@ -535,11 +678,85 @@ impl MacToolbar {
                         origin: CGPoint { x: tb_x, y: tb_y },
                         size: CGSize {
                             width: TOOLBAR_W,
-                            height: self.height,
+                            height: tb_h,
                         },
                     },
                     1,
                 );
+
+                // Lay out top groups downward and bottom nav+more upward
+                let mut top_y = tb_h - PAD_Y;
+                for item in &self.items {
+                    match item.kind {
+                        StripItemKind::TopButton => {
+                            top_y -= BTN_SIZE;
+                            set_view_frame(
+                                item.view,
+                                sel_registerName(c"setFrame:".as_ptr()),
+                                CGRect {
+                                    origin: CGPoint { x: PAD_X, y: top_y },
+                                    size: CGSize {
+                                        width: BTN_SIZE,
+                                        height: BTN_SIZE,
+                                    },
+                                },
+                            );
+                            top_y -= BTN_GAP;
+                        }
+                        StripItemKind::TopDivider => {
+                            top_y -= (GROUP_GAP - BTN_GAP) * 0.5;
+                            set_view_frame(
+                                item.view,
+                                sel_registerName(c"setFrame:".as_ptr()),
+                                CGRect {
+                                    origin: CGPoint { x: 10.0, y: top_y },
+                                    size: CGSize {
+                                        width: TOOLBAR_W - 20.0,
+                                        height: DIV_H,
+                                    },
+                                },
+                            );
+                            top_y -= (GROUP_GAP - BTN_GAP) * 0.5;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut bot_y = PAD_Y;
+                for item in self.items.iter().rev() {
+                    match item.kind {
+                        StripItemKind::BottomButton => {
+                            set_view_frame(
+                                item.view,
+                                sel_registerName(c"setFrame:".as_ptr()),
+                                CGRect {
+                                    origin: CGPoint { x: PAD_X, y: bot_y },
+                                    size: CGSize {
+                                        width: BTN_SIZE,
+                                        height: BTN_SIZE,
+                                    },
+                                },
+                            );
+                            bot_y += BTN_SIZE + BTN_GAP;
+                        }
+                        StripItemKind::BottomDivider => {
+                            bot_y += (GROUP_GAP - BTN_GAP) * 0.5;
+                            set_view_frame(
+                                item.view,
+                                sel_registerName(c"setFrame:".as_ptr()),
+                                CGRect {
+                                    origin: CGPoint { x: 10.0, y: bot_y },
+                                    size: CGSize {
+                                        width: TOOLBAR_W - 20.0,
+                                        height: DIV_H,
+                                    },
+                                },
+                            );
+                            bot_y += (GROUP_GAP - BTN_GAP) * 0.5;
+                        }
+                        _ => {}
+                    }
+                }
             }
             if !self.visible {
                 add_child(
@@ -573,50 +790,165 @@ impl Drop for MacToolbar {
     }
 }
 
+unsafe fn show_more_menu(anchor_btn: *mut c_void, dock_side: &str) {
+    let menu_cls = objc_getClass(c"NSMenu".as_ptr());
+    let item_cls = objc_getClass(c"NSMenuItem".as_ptr());
+    let alloc_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let init_title: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let init_item: extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+    let set_isize: extern "C" fn(*mut c_void, *mut c_void, isize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let add_item: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let popup_menu: extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        CGPoint,
+        *mut c_void,
+    ) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+
+    let menu = init_title(
+        alloc_fn(menu_cls, sel_registerName(c"alloc".as_ptr())),
+        sel_registerName(c"initWithTitle:".as_ptr()),
+        ns_string("More"),
+    );
+    if menu.is_null() {
+        return;
+    }
+
+    let target = create_target_instance();
+    let action_sel = sel_registerName(c"onToolbarAction:".as_ptr());
+    let dock_label = if dock_side == "left" {
+        "Dock Toolbar Right"
+    } else {
+        "Dock Toolbar Left"
+    };
+
+    let entries: &[(&str, isize)] = &[
+        ("Settings...", 30),
+        ("Save Snapshot", 20),
+        ("Mute / Unmute Audio", 2),
+        (dock_label, 19),
+        ("Hide Toolbar (Cmd+T)", 31),
+        ("Copy Diagnostics", 21),
+    ];
+    for &(title, tag) in entries {
+        let mi = init_item(
+            alloc_fn(item_cls, sel_registerName(c"alloc".as_ptr())),
+            sel_registerName(c"initWithTitle:action:keyEquivalent:".as_ptr()),
+            ns_string(title),
+            action_sel,
+            ns_string(""),
+        );
+        if !mi.is_null() {
+            set_isize(mi, sel_registerName(c"setTag:".as_ptr()), tag);
+            set_ptr(mi, sel_registerName(c"setTarget:".as_ptr()), target);
+            add_item(menu, sel_registerName(c"addItem:".as_ptr()), mi);
+        }
+    }
+
+    popup_menu(
+        menu,
+        sel_registerName(c"popUpMenuPositioningItem:atLocation:inView:".as_ptr()),
+        std::ptr::null_mut(),
+        CGPoint { x: 0.0, y: 0.0 },
+        anchor_btn,
+    );
+}
+
+unsafe fn pick_apk_file() -> Option<PathBuf> {
+    let cls = objc_getClass(c"NSOpenPanel".as_ptr());
+    let call_void: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let call_isize: extern "C" fn(*mut c_void, *mut c_void) -> isize =
+        std::mem::transmute(objc_msgSend as *const ());
+    let panel = call_void(cls, sel_registerName(c"openPanel".as_ptr()));
+    if panel.is_null() {
+        return None;
+    }
+    if call_isize(panel, sel_registerName(c"runModal".as_ptr())) != 1 {
+        return None;
+    }
+    let url = call_void(panel, sel_registerName(c"URL".as_ptr()));
+    if url.is_null() {
+        return None;
+    }
+    let ns_path = call_void(url, sel_registerName(c"path".as_ptr()));
+    if ns_path.is_null() {
+        return None;
+    }
+    let utf8: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+        std::mem::transmute(objc_msgSend as *const ());
+    let cstr = utf8(ns_path, sel_registerName(c"UTF8String".as_ptr()));
+    if cstr.is_null() {
+        None
+    } else {
+        Some(PathBuf::from(CStr::from_ptr(cstr).to_string_lossy().into_owned()))
+    }
+}
+
 fn ns_window_from_winit(win: &Window) -> Option<*mut c_void> {
     let handle = win.window_handle().ok()?;
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return None;
-    };
-    let ns_view = appkit.ns_view.as_ptr();
-    // SAFETY: `ns_view` is a valid AppKit `NSView*`; `window` returns its parent `NSWindow*`.
-    let ns_win = unsafe {
-        let get_ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        get_ptr(ns_view, sel_registerName(c"window".as_ptr()))
-    };
-    (!ns_win.is_null()).then_some(ns_win)
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(appkit) => {
+            let ns_view = appkit.ns_view.as_ptr();
+            // SAFETY: `ns_view` is a live AppKit `NSView*`.
+            let ns_win = unsafe {
+                let get_win: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+                get_win(ns_view, sel_registerName(c"window".as_ptr()))
+            };
+            if ns_win.is_null() {
+                None
+            } else {
+                Some(ns_win)
+            }
+        }
+        _ => None,
+    }
 }
 
 fn is_nswindow_fullscreen(ns_win: *mut c_void) -> bool {
-    // SAFETY: `ns_win` is a valid `NSWindow*`.
+    if ns_win.is_null() {
+        return false;
+    }
+    // SAFETY: `ns_win` is a live `NSWindow*`.
     let mask: usize = unsafe {
-        let get_usize: extern "C" fn(*mut c_void, *mut c_void) -> usize =
+        let get_mask: extern "C" fn(*mut c_void, *mut c_void) -> usize =
             std::mem::transmute(objc_msgSend as *const ());
-        get_usize(ns_win, sel_registerName(c"styleMask".as_ptr()))
+        get_mask(ns_win, sel_registerName(c"styleMask".as_ptr()))
     };
-    (mask & NS_WINDOW_STYLE_FULLSCREEN) != 0
+    (mask & (1 << 14)) != 0
 }
 
 unsafe fn ns_string(s: &str) -> *mut c_void {
     let cls = objc_getClass(c"NSString".as_ptr());
-    let Ok(cstr) = CString::new(s) else {
-        return std::ptr::null_mut();
-    };
-    let fn_ptr: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+    let fn_ptr: extern "C" fn(*mut c_void, *mut c_void, *const c_char, usize) -> *mut c_void =
         std::mem::transmute(objc_msgSend as *const ());
     fn_ptr(
         cls,
         sel_registerName(c"stringWithUTF8String:".as_ptr()),
-        cstr.as_ptr(),
+        std::ffi::CString::new(s).unwrap_or_default().as_ptr(),
+        s.len(),
     )
 }
 
 unsafe fn create_target_instance() -> *mut c_void {
-    let mut cls = objc_getClass(c"AmulatorToolbarTarget".as_ptr());
-    if cls.is_null() {
+    static TARGET_PTR: OnceLock<usize> = OnceLock::new();
+    let ptr = *TARGET_PTR.get_or_init(|| {
         let ns_obj = objc_getClass(c"NSObject".as_ptr());
-        cls = objc_allocateClassPair(ns_obj, c"AmulatorToolbarTarget".as_ptr(), 0);
+        let cls = objc_allocateClassPair(ns_obj, c"AmulatorUiTarget".as_ptr(), 0);
         if !cls.is_null() {
             class_addMethod(
                 cls,
@@ -626,29 +958,56 @@ unsafe fn create_target_instance() -> *mut c_void {
             );
             objc_registerClassPair(cls);
         }
-    }
-    if cls.is_null() {
-        return std::ptr::null_mut();
-    }
-    let call: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-        std::mem::transmute(objc_msgSend as *const ());
-    let alloc = call(cls, sel_registerName(c"alloc".as_ptr()));
-    call(alloc, sel_registerName(c"init".as_ptr()))
+        let target_cls = objc_getClass(c"AmulatorUiTarget".as_ptr());
+        let alloc_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let init_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        init_fn(
+            alloc_fn(target_cls, sel_registerName(c"alloc".as_ptr())),
+            sel_registerName(c"init".as_ptr()),
+        ) as usize
+    });
+    ptr as *mut c_void
 }
 
-unsafe fn create_panel(rect: CGRect, style: usize) -> *mut c_void {
+unsafe fn toolbar_button_class() -> *mut c_void {
+    static BTN_CLS: OnceLock<usize> = OnceLock::new();
+    let ptr = *BTN_CLS.get_or_init(|| {
+        let ns_btn = objc_getClass(c"NSButton".as_ptr());
+        let cls = objc_allocateClassPair(ns_btn, c"AmulatorToolbarButton".as_ptr(), 0);
+        if !cls.is_null() {
+            class_addMethod(
+                cls,
+                sel_registerName(c"mouseEntered:".as_ptr()),
+                on_hover_enter as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel_registerName(c"mouseExited:".as_ptr()),
+                on_hover_exit as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+            objc_registerClassPair(cls);
+        }
+        objc_getClass(c"AmulatorToolbarButton".as_ptr()) as usize
+    });
+    ptr as *mut c_void
+}
+
+unsafe fn create_panel(frame: CGRect, style: usize) -> *mut c_void {
     let cls = objc_getClass(c"NSPanel".as_ptr());
     let alloc_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
         std::mem::transmute(objc_msgSend as *const ());
     let init_fn: extern "C" fn(*mut c_void, *mut c_void, CGRect, usize, usize, i8) -> *mut c_void =
         std::mem::transmute(objc_msgSend as *const ());
-    let obj = alloc_fn(cls, sel_registerName(c"alloc".as_ptr()));
     init_fn(
-        obj,
+        alloc_fn(cls, sel_registerName(c"alloc".as_ptr())),
         sel_registerName(c"initWithContentRect:styleMask:backing:defer:".as_ptr()),
-        rect,
+        frame,
         style,
-        NS_BACKING_STORE_BUFFERED,
+        2, // NSBackingStoreBuffered
         0,
     )
 }
@@ -659,44 +1018,158 @@ unsafe fn content_view(win: *mut c_void) -> *mut c_void {
     get_ptr(win, sel_registerName(c"contentView".as_ptr()))
 }
 
-unsafe fn add_subview(parent: *mut c_void, child: *mut c_void) {
-    let call_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+unsafe fn make_vibrancy_view(frame: CGRect) -> *mut c_void {
+    let cls = objc_getClass(c"NSVisualEffectView".as_ptr());
+    let alloc_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
         std::mem::transmute(objc_msgSend as *const ());
-    call_ptr(parent, sel_registerName(c"addSubview:".as_ptr()), child);
-}
-
-unsafe fn style_dark_rounded_window(win: *mut c_void) {
+    let init_fn: extern "C" fn(*mut c_void, *mut c_void, CGRect) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_isize: extern "C" fn(*mut c_void, *mut c_void, isize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
+        std::mem::transmute(objc_msgSend as *const ());
     let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
-        std::mem::transmute(objc_msgSend as *const ());
-    let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
         std::mem::transmute(objc_msgSend as *const ());
     let get_ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
         std::mem::transmute(objc_msgSend as *const ());
     let set_f64: extern "C" fn(*mut c_void, *mut c_void, f64) =
         std::mem::transmute(objc_msgSend as *const ());
 
-    set_bool(win, sel_registerName(c"setOpaque:".as_ptr()), 0);
-    set_bool(win, sel_registerName(c"setReleasedWhenClosed:".as_ptr()), 0);
-    let ns_color = objc_getClass(c"NSColor".as_ptr());
-    let clear = get_ptr(ns_color, sel_registerName(c"clearColor".as_ptr()));
-    set_ptr(
-        win,
-        sel_registerName(c"setBackgroundColor:".as_ptr()),
-        clear,
+    let v = init_fn(
+        alloc_fn(cls, sel_registerName(c"alloc".as_ptr())),
+        sel_registerName(c"initWithFrame:".as_ptr()),
+        frame,
     );
-
-    let view = content_view(win);
-    set_bool(view, sel_registerName(c"setWantsLayer:".as_ptr()), 1);
-    let layer = get_ptr(view, sel_registerName(c"layer".as_ptr()));
+    if v.is_null() {
+        return v;
+    }
+    set_isize(v, sel_registerName(c"setMaterial:".as_ptr()), 7); // NSVisualEffectMaterialSidebar
+    set_isize(v, sel_registerName(c"setBlendingMode:".as_ptr()), 0); // BehindWindow
+    set_isize(v, sel_registerName(c"setState:".as_ptr()), 0); // FollowsWindowActiveState
+    set_usize(v, sel_registerName(c"setAutoresizingMask:".as_ptr()), 18);
+    set_bool(v, sel_registerName(c"setWantsLayer:".as_ptr()), 1);
+    let layer = get_ptr(v, sel_registerName(c"layer".as_ptr()));
     if !layer.is_null() {
         set_f64(layer, sel_registerName(c"setCornerRadius:".as_ptr()), 10.0);
         set_bool(layer, sel_registerName(c"setMasksToBounds:".as_ptr()), 1);
-        let bg = CGColorCreateGenericRGB(0.12, 0.12, 0.14, 0.94);
-        if !bg.is_null() {
-            set_ptr(layer, sel_registerName(c"setBackgroundColor:".as_ptr()), bg);
-            CFRelease(bg);
-        }
     }
+    v
+}
+
+unsafe fn make_separator() -> *mut c_void {
+    let cls = objc_getClass(c"NSBox".as_ptr());
+    let alloc_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let init_fn: extern "C" fn(*mut c_void, *mut c_void, CGRect) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let b = init_fn(
+        alloc_fn(cls, sel_registerName(c"alloc".as_ptr())),
+        sel_registerName(c"initWithFrame:".as_ptr()),
+        CGRect {
+            origin: CGPoint { x: 10.0, y: 0.0 },
+            size: CGSize {
+                width: TOOLBAR_W - 20.0,
+                height: DIV_H,
+            },
+        },
+    );
+    if !b.is_null() {
+        set_usize(b, sel_registerName(c"setBoxType:".as_ptr()), 2); // NSBoxSeparator
+    }
+    b
+}
+
+unsafe fn add_subview(parent: *mut c_void, child: *mut c_void) {
+    let call_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    call_ptr(parent, sel_registerName(c"addSubview:".as_ptr()), child);
+}
+
+unsafe fn make_icon_button(
+    icon: IconId,
+    a11y_label: &str,
+    tooltip: &str,
+    tag: isize,
+    target: *mut c_void,
+    action: *mut c_void,
+) -> *mut c_void {
+    let cls = toolbar_button_class();
+    let alloc_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let init_fn: extern "C" fn(*mut c_void, *mut c_void, CGRect) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_isize: extern "C" fn(*mut c_void, *mut c_void, isize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+        std::mem::transmute(objc_msgSend as *const ());
+
+    let rect = CGRect {
+        origin: CGPoint { x: PAD_X, y: 0.0 },
+        size: CGSize {
+            width: BTN_SIZE,
+            height: BTN_SIZE,
+        },
+    };
+    let btn = init_fn(
+        alloc_fn(cls, sel_registerName(c"alloc".as_ptr())),
+        sel_registerName(c"initWithFrame:".as_ptr()),
+        rect,
+    );
+    if btn.is_null() {
+        return btn;
+    }
+    let img = make_template_icon(icon);
+    if !img.is_null() {
+        set_ptr(btn, sel_registerName(c"setImage:".as_ptr()), img);
+        set_usize(btn, sel_registerName(c"setImagePosition:".as_ptr()), 1); // NSImageOnly
+    }
+    set_bool(btn, sel_registerName(c"setBordered:".as_ptr()), 0);
+    set_bool(btn, sel_registerName(c"setRefusesFirstResponder:".as_ptr()), 1);
+    set_bool(btn, sel_registerName(c"setWantsLayer:".as_ptr()), 1);
+    set_ptr(btn, sel_registerName(c"setToolTip:".as_ptr()), ns_string(tooltip));
+    set_ptr(
+        btn,
+        sel_registerName(c"setAccessibilityLabel:".as_ptr()),
+        ns_string(a11y_label),
+    );
+    set_isize(btn, sel_registerName(c"setTag:".as_ptr()), tag);
+    set_ptr(btn, sel_registerName(c"setTarget:".as_ptr()), target);
+    set_ptr(btn, sel_registerName(c"setAction:".as_ptr()), action);
+
+    // Attach NSTrackingArea for hover highlight
+    let ta_cls = objc_getClass(c"NSTrackingArea".as_ptr());
+    let init_ta: extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        CGRect,
+        usize,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+    let ta = init_ta(
+        alloc_fn(ta_cls, sel_registerName(c"alloc".as_ptr())),
+        sel_registerName(c"initWithRect:options:owner:userInfo:".as_ptr()),
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: BTN_SIZE,
+                height: BTN_SIZE,
+            },
+        },
+        0x01 | 0x80 | 0x200, // MouseEnteredAndExited | ActiveAlways | InVisibleRect
+        btn,
+        std::ptr::null_mut(),
+    );
+    if !ta.is_null() {
+        set_ptr(btn, sel_registerName(c"addTrackingArea:".as_ptr()), ta);
+    }
+    btn
 }
 
 unsafe fn make_button(
@@ -727,27 +1200,13 @@ unsafe fn make_button(
     if btn.is_null() {
         return btn;
     }
-    set_button_title(btn, title);
-    set_ptr(
-        btn,
-        sel_registerName(c"setToolTip:".as_ptr()),
-        ns_string(tooltip),
-    );
-    set_usize(btn, sel_registerName(c"setBezelStyle:".as_ptr()), 1); // NSRoundedBezelStyle
+    set_ptr(btn, sel_registerName(c"setTitle:".as_ptr()), ns_string(title));
+    set_ptr(btn, sel_registerName(c"setToolTip:".as_ptr()), ns_string(tooltip));
+    set_usize(btn, sel_registerName(c"setBezelStyle:".as_ptr()), 1);
     set_isize(btn, sel_registerName(c"setTag:".as_ptr()), tag);
     set_ptr(btn, sel_registerName(c"setTarget:".as_ptr()), target);
     set_ptr(btn, sel_registerName(c"setAction:".as_ptr()), action);
     btn
-}
-
-unsafe fn set_button_title(btn: *mut c_void, title: &str) {
-    let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-        std::mem::transmute(objc_msgSend as *const ());
-    set_ptr(
-        btn,
-        sel_registerName(c"setTitle:".as_ptr()),
-        ns_string(title),
-    );
 }
 
 unsafe fn make_label(rect: CGRect, text: &str) -> *mut c_void {
@@ -853,6 +1312,7 @@ unsafe fn wire_control_action(ctrl: *mut c_void, target: *mut c_void, action: *m
     set_ptr(ctrl, sel_registerName(c"setAction:".as_ptr()), action);
 }
 
+#[allow(clippy::type_complexity)]
 unsafe fn build_settings_panel(
     settings: &EmulatorSettings,
     target: *mut c_void,
@@ -873,7 +1333,7 @@ unsafe fn build_settings_panel(
             origin: CGPoint { x: 240.0, y: 240.0 },
             size: CGSize {
                 width: 360.0,
-                height: 410.0,
+                height: 360.0,
             },
         },
         NS_WINDOW_STYLE_TITLED | NS_WINDOW_STYLE_CLOSABLE,
@@ -900,17 +1360,30 @@ unsafe fn build_settings_panel(
     let set_isize: extern "C" fn(*mut c_void, *mut c_void, isize) =
         std::mem::transmute(objc_msgSend as *const ());
 
-    set_ptr(
-        panel,
-        sel_registerName(c"setTitle:".as_ptr()),
-        ns_string("Amulator Settings"),
-    );
-    set_bool(
-        panel,
-        sel_registerName(c"setReleasedWhenClosed:".as_ptr()),
-        0,
-    );
+    set_ptr(panel, sel_registerName(c"setTitle:".as_ptr()), ns_string("Amulator Settings"));
+    set_bool(panel, sel_registerName(c"setReleasedWhenClosed:".as_ptr()), 0);
     let view = content_view(panel);
+
+    let sc_lbl = make_label(
+        CGRect {
+            origin: CGPoint { x: 18.0, y: 310.0 },
+            size: CGSize { width: 324.0, height: 36.0 },
+        },
+        "Shortcuts: Cmd+P Power | Cmd+Up/Dn Vol | Cmd+L/R Rotate\nCmd+S Shot | Cmd+H Home | Cmd+B Back | Cmd+O Recents | Cmd+F/T",
+    );
+    if !sc_lbl.is_null() {
+        add_subview(view, sc_lbl);
+    }
+    let unavail = make_label(
+        CGRect {
+            origin: CGPoint { x: 18.0, y: 288.0 },
+            size: CGSize { width: 324.0, height: 18.0 },
+        },
+        "GPS, sensors, battery, camera: not available yet.",
+    );
+    if !unavail.is_null() {
+        add_subview(view, unavail);
+    }
 
     let rows: &[(&str, f64)] = &[
         ("Graphics *:", 256.0),
@@ -923,10 +1396,7 @@ unsafe fn build_settings_panel(
         let l = make_label(
             CGRect {
                 origin: CGPoint { x: 18.0, y },
-                size: CGSize {
-                    width: 112.0,
-                    height: 20.0,
-                },
+                size: CGSize { width: 112.0, height: 20.0 },
             },
             lbl,
         );
@@ -939,10 +1409,7 @@ unsafe fn build_settings_panel(
     let gpu_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 252.0 },
-            size: CGSize {
-                width: 204.0,
-                height: 26.0,
-            },
+            size: CGSize { width: 204.0, height: 26.0 },
         },
         &["VirGL 3D (ANGLE Metal)", "Software 2D"],
         gpu_sel,
@@ -970,10 +1437,7 @@ unsafe fn build_settings_panel(
     let res_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 218.0 },
-            size: CGSize {
-                width: 204.0,
-                height: 26.0,
-            },
+            size: CGSize { width: 204.0, height: 26.0 },
         },
         &res_items,
         res_sel,
@@ -990,10 +1454,7 @@ unsafe fn build_settings_panel(
     let scale_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 184.0 },
-            size: CGSize {
-                width: 204.0,
-                height: 26.0,
-            },
+            size: CGSize { width: 204.0, height: 26.0 },
         },
         &["0.5x", "0.75x", "1.0x"],
         scale_sel,
@@ -1009,10 +1470,7 @@ unsafe fn build_settings_panel(
     let cpu_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 150.0 },
-            size: CGSize {
-                width: 204.0,
-                height: 26.0,
-            },
+            size: CGSize { width: 204.0, height: 26.0 },
         },
         &["2 vCPUs", "4 vCPUs", "6 vCPUs", "8 vCPUs"],
         cpu_sel,
@@ -1028,10 +1486,7 @@ unsafe fn build_settings_panel(
     let ram_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 116.0 },
-            size: CGSize {
-                width: 204.0,
-                height: 26.0,
-            },
+            size: CGSize { width: 204.0, height: 26.0 },
         },
         &["2G", "4G", "6G", "8G"],
         ram_sel,
@@ -1041,10 +1496,7 @@ unsafe fn build_settings_panel(
     let mic_check = make_button(
         CGRect {
             origin: CGPoint { x: 136.0, y: 84.0 },
-            size: CGSize {
-                width: 204.0,
-                height: 22.0,
-            },
+            size: CGSize { width: 204.0, height: 22.0 },
         },
         "Enable Host Mic * (--mic)",
         "Capture host microphone into guest AC97 mic-in",
@@ -1053,90 +1505,15 @@ unsafe fn build_settings_panel(
         std::ptr::null_mut(),
     );
     if !mic_check.is_null() {
-        set_usize(
-            mic_check,
-            sel_registerName(c"setButtonType:".as_ptr()),
-            NS_BUTTON_SWITCH,
-        );
-        set_isize(
-            mic_check,
-            sel_registerName(c"setState:".as_ptr()),
-            isize::from(settings.mic),
-        );
+        set_usize(mic_check, sel_registerName(c"setButtonType:".as_ptr()), NS_BUTTON_SWITCH);
+        set_isize(mic_check, sel_registerName(c"setState:".as_ptr()), isize::from(settings.mic));
         add_subview(view, mic_check);
-    }
-
-    let snap_btn = make_button(
-        CGRect {
-            origin: CGPoint { x: 18.0, y: 366.0 },
-            size: CGSize {
-                width: 156.0,
-                height: 28.0,
-            },
-        },
-        "Save Snapshot",
-        "Save a quick snapshot of the running VM",
-        20,
-        target,
-        action_sel,
-    );
-    if !snap_btn.is_null() {
-        add_subview(view, snap_btn);
-    }
-
-    let diag_btn = make_button(
-        CGRect {
-            origin: CGPoint { x: 184.0, y: 366.0 },
-            size: CGSize {
-                width: 156.0,
-                height: 28.0,
-            },
-        },
-        "Copy Diagnostics",
-        "Copy host, GPU, and settings report to clipboard",
-        21,
-        target,
-        action_sel,
-    );
-    if !diag_btn.is_null() {
-        add_subview(view, diag_btn);
-    }
-
-    let sc_lbl = make_label(
-        CGRect {
-            origin: CGPoint { x: 18.0, y: 318.0 },
-            size: CGSize {
-                width: 324.0,
-                height: 40.0,
-            },
-        },
-        "Shortcuts: Cmd+P Power | Cmd+Up/Dn Vol | Cmd+L/R Rotate\nCmd+S Shot | Cmd+H Home | Cmd+B Back | Cmd+O Recents | Cmd+F/T",
-    );
-    if !sc_lbl.is_null() {
-        add_subview(view, sc_lbl);
-    }
-
-    let unavail_lbl = make_label(
-        CGRect {
-            origin: CGPoint { x: 18.0, y: 292.0 },
-            size: CGSize {
-                width: 324.0,
-                height: 18.0,
-            },
-        },
-        "GPS, sensors, battery, camera: not available yet.",
-    );
-    if !unavail_lbl.is_null() {
-        add_subview(view, unavail_lbl);
     }
 
     let note = make_label(
         CGRect {
             origin: CGPoint { x: 18.0, y: 54.0 },
-            size: CGSize {
-                width: 324.0,
-                height: 18.0,
-            },
+            size: CGSize { width: 324.0, height: 18.0 },
         },
         "* Options marked with * require restarting the emulator.",
     );
@@ -1147,10 +1524,7 @@ unsafe fn build_settings_panel(
     let apply_btn = make_button(
         CGRect {
             origin: CGPoint { x: 110.0, y: 14.0 },
-            size: CGSize {
-                width: 140.0,
-                height: 30.0,
-            },
+            size: CGSize { width: 140.0, height: 30.0 },
         },
         "Apply & Save",
         "Apply scale immediately and save settings",
@@ -1166,10 +1540,7 @@ unsafe fn build_settings_panel(
     let restart_btn = make_button(
         CGRect {
             origin: CGPoint { x: 110.0, y: 14.0 },
-            size: CGSize {
-                width: 140.0,
-                height: 30.0,
-            },
+            size: CGSize { width: 140.0, height: 30.0 },
         },
         "Save & Restart",
         "Save settings and restart the emulator now",

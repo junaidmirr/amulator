@@ -386,6 +386,7 @@ pub(crate) enum UserEvent {
     DockToolbar,
     Zoom(f32),
     ToggleFullscreen,
+    DropFile(PathBuf),
     ApplySettings(EmulatorSettings),
     SaveAndRestart(EmulatorSettings),
 }
@@ -411,7 +412,17 @@ impl WindowDisplaySink {
     }
 
     pub fn set_status_banner(&self, msg: impl Into<String>) {
-        *self.status_banner.lock().unwrap() = Some((msg.into(), Instant::now()));
+        let s = msg.into();
+        *self.status_banner.lock().unwrap() = Some((s.clone(), Instant::now()));
+        {
+            let mut inst = self.install_state.lock().unwrap();
+            if inst.is_none() {
+                *inst = Some(InstallState::Success {
+                    label: s,
+                    finished: Instant::now(),
+                });
+            }
+        }
         if let Some(ref p) = *self.proxy.lock().unwrap() {
             let _ = p.send_event(UserEvent::Redraw);
         }
@@ -838,6 +849,9 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            UserEvent::DropFile(path) => {
+                (self.on_input)(DisplayInputEvent::DropFile(path));
+            }
             UserEvent::ApplySettings(new_settings) => {
                 let needs_restart = new_settings.gpu != self.settings.gpu
                     || new_settings.display != self.settings.display
@@ -1133,6 +1147,13 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl App {
     fn draw_frame(&mut self) {
+        let ready = self.sink.frame_count() > 0;
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut tb) = self.toolbar {
+            tb.set_guest_ready(ready);
+        }
+        let status_dot = if ready { "● Running" } else { "● Booting..." };
+
         let active_banner = {
             let mut b = self.sink.status_banner.lock().unwrap();
             match b.as_ref() {
@@ -1140,7 +1161,7 @@ impl App {
                 Some(_) => {
                     *b = None;
                     if let Some(ref win) = self.window {
-                        win.set_title(&self.title);
+                        win.set_title(&format!("{} {status_dot}", self.title));
                     }
                     None
                 }
@@ -1149,7 +1170,11 @@ impl App {
         };
         if let Some(ref msg) = active_banner {
             if let Some(ref win) = self.window {
-                win.set_title(&format!("{} — {msg}", self.title));
+                win.set_title(&format!("{} {status_dot} — {msg}", self.title));
+            }
+        } else if !self.sink.debug_overlay.load(Ordering::Relaxed) {
+            if let Some(ref win) = self.window {
+                win.set_title(&format!("{} {status_dot}", self.title));
             }
         } else if self.sink.debug_overlay.load(Ordering::Relaxed) {
             let elapsed = self.fps_t0.elapsed().as_secs_f64();
