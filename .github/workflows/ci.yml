@@ -29,6 +29,19 @@ jobs:
           meson setup /tmp/virglrenderer/build /tmp/virglrenderer --prefix=/usr/local/opt/virglrenderer -Dtests=false
           ninja -C /tmp/virglrenderer/build install
 
+      - name: Setup ANGLE libraries
+        run: |
+          mkdir -p target/angle-dist
+          EGL_PATH="$(find '/Applications/Google Chrome.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
+          if [[ -n "${EGL_PATH}" ]]; then
+            ANGLE_SRC="$(dirname "${EGL_PATH}")"
+            cp -L "${ANGLE_SRC}/libEGL.dylib" target/angle-dist/
+            cp -L "${ANGLE_SRC}/libGLESv2.dylib" target/angle-dist/
+          else
+            echo "ERROR: libEGL.dylib not found on runner" >&2
+            exit 1
+          fi
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
