@@ -2,6 +2,7 @@
 
 pub mod acpi;
 pub mod boot;
+pub mod control;
 pub mod cpu_emul;
 pub mod error;
 pub mod event;

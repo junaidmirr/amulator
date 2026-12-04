@@ -25,7 +25,29 @@ pub trait DisplaySink: Send + Sync {
     fn iosurface_frame_count(&self) -> u64 {
         0
     }
+    fn xrgb_frame_count(&self) -> u64 {
+        0
+    }
+    fn snapshot_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
     fn set_status_banner(&self, _msg: &str) {}
+}
+
+/// Writes an RGBA8 buffer to a PNG file.
+pub fn write_png_rgba(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = std::fs::File::create(path)?;
+    let w = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
+    writer.write_image_data(rgba).map_err(std::io::Error::other)
 }
 
 /// Input event forwarded from the display window to `virtio-input` or host handlers.
@@ -379,6 +401,31 @@ impl DisplaySink for WindowDisplaySink {
 
     fn iosurface_frame_count(&self) -> u64 {
         self.iosurface_frames.load(Ordering::Relaxed)
+    }
+
+    fn xrgb_frame_count(&self) -> u64 {
+        self.xrgb_frames.load(Ordering::Relaxed)
+    }
+
+    fn snapshot_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let fb = self.fb.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some(id) = fb.iosurface_id {
+            if let Some(out) = read_iosurface_rgba(id) {
+                return Some(out);
+            }
+        }
+        if fb.width == 0 || fb.height == 0 || fb.pixels.is_empty() {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(fb.pixels.len() * 4);
+        for &px in &fb.pixels {
+            rgba.push(((px >> 16) & 0xff) as u8);
+            rgba.push(((px >> 8) & 0xff) as u8);
+            rgba.push((px & 0xff) as u8);
+            rgba.push(0xff);
+        }
+        Some((fb.width, fb.height, rgba))
     }
 
     fn set_status_banner(&self, msg: &str) {
@@ -1045,6 +1092,63 @@ fn draw_install_overlay_xrgb(buf: &mut [u32], w: usize, h: usize, ov: &InstallOv
     };
     for y in ty..ty + 6 {
         buf[y * w + fx..y * w + fx + fw].fill(col);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_iosurface_rgba(iosurface_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+    use std::ffi::c_void;
+    #[link(name = "IOSurface", kind = "framework")]
+    extern "C" {
+        fn IOSurfaceLookup(csid: u32) -> *mut c_void;
+        fn IOSurfaceLock(buffer: *mut c_void, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceUnlock(buffer: *mut c_void, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceGetWidth(buffer: *mut c_void) -> usize;
+        fn IOSurfaceGetHeight(buffer: *mut c_void) -> usize;
+        fn IOSurfaceGetBytesPerRow(buffer: *mut c_void) -> usize;
+        fn IOSurfaceGetBaseAddress(buffer: *mut c_void) -> *const u8;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *mut c_void);
+    }
+    const K_IOSURFACE_LOCK_READ_ONLY: u32 = 1;
+    // SAFETY: `IOSurfaceLookup` returns a retained `IOSurfaceRef` or null; locked read-only and released before returning.
+    unsafe {
+        let surf = IOSurfaceLookup(iosurface_id);
+        if surf.is_null() {
+            return None;
+        }
+        if IOSurfaceLock(surf, K_IOSURFACE_LOCK_READ_ONLY, std::ptr::null_mut()) != 0 {
+            CFRelease(surf);
+            return None;
+        }
+        let w = IOSurfaceGetWidth(surf);
+        let h = IOSurfaceGetHeight(surf);
+        let bpr = IOSurfaceGetBytesPerRow(surf);
+        let base = IOSurfaceGetBaseAddress(surf);
+        let mut rgba = Vec::new();
+        if !base.is_null() && w > 0 && h > 0 && bpr >= w * 4 {
+            rgba.resize(w * h * 4, 0);
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(base.add(y * bpr), w * 4);
+                let dst = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    // IOSurface BGRA -> RGBA
+                    dst[x * 4] = row[x * 4 + 2];
+                    dst[x * 4 + 1] = row[x * 4 + 1];
+                    dst[x * 4 + 2] = row[x * 4];
+                    dst[x * 4 + 3] = row[x * 4 + 3];
+                }
+            }
+        }
+        IOSurfaceUnlock(surf, K_IOSURFACE_LOCK_READ_ONLY, std::ptr::null_mut());
+        CFRelease(surf);
+        if rgba.is_empty() {
+            None
+        } else {
+            Some((w as u32, h as u32, rgba))
+        }
     }
 }
 

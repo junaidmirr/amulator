@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+png = "0.18"
 softbuffer = "0.4"
 tracing.workspace = true
 winit = "0.30"

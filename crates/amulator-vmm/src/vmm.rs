@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -775,6 +775,9 @@ pub fn boot_linux_with_display<H: Hypervisor>(
     };
 
     let sink_for_recover = display_sink.clone();
+    let sink_for_ctrl = display_sink.clone();
+    let mut kbd_ctrl_handle = None;
+    let mut gpu_ctrl_rotate = None;
     if let Some(sink) = display_sink {
         let base_slot = 3 + effective_config.disks.len() as u8;
         let base_mmio = VIRTIO_BLK_ADDR + (effective_config.disks.len() as u64 + 2) * 0x1000;
@@ -789,12 +792,14 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             effective_config.gpu_trace.as_deref(),
         );
         let gpu_rotate = gpu.rotate_handle();
+        gpu_ctrl_rotate = Some(gpu_rotate.clone());
         register_virtio(base_slot, base_mmio, base_bar, 12, Box::new(gpu));
         let kbd = VirtioInput::new(mem.mmap(), InputKind::Keyboard);
+        let kbd_h = kbd.event_handle(waker_fn.clone());
+        kbd_ctrl_handle = Some(kbd_h.clone());
         let tablet = VirtioInput::new(mem.mmap(), InputKind::Tablet);
         let multitouch = VirtioInput::new(mem.mmap(), InputKind::MultiTouch);
         if let Some(rx_ev) = input_rx {
-            let kbd_h = kbd.event_handle(waker_fn.clone());
             let tab_h = tablet.event_handle(waker_fn.clone());
             let mt_h = multitouch.event_handle(waker_fn.clone());
             let audio_h = host_audio.clone();
@@ -955,6 +960,9 @@ pub fn boot_linux_with_display<H: Hypervisor>(
             let cfg_ref = &effective_config;
             let gate_ref = &wake_gate;
             let shut_ref = &shutdown;
+            let sink_ref = sink_for_ctrl.as_ref();
+            let kbd_ref = kbd_ctrl_handle.as_ref();
+            let rot_ref = gpu_ctrl_rotate.as_ref();
             let sock_owned = sock_path.clone();
             let _ = std::thread::Builder::new()
                 .name("amulator-control".to_string())
@@ -967,6 +975,9 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                         cfg_ref,
                         gate_ref,
                         shut_ref,
+                        sink_ref,
+                        kbd_ref,
+                        rot_ref,
                     );
                 });
         }
@@ -1530,6 +1541,9 @@ fn control_listener_loop(
     config: &BootConfig,
     wake_gate: &VcpuWakeGate,
     shutdown: &AtomicBool,
+    display_sink: Option<&Arc<dyn DisplaySink>>,
+    kbd_handle: Option<&amulator_virtio::InputEventHandle>,
+    gpu_rotate: Option<&amulator_virtio::gpu::GpuRotateHandle>,
 ) {
     let _ = std::fs::remove_file(sock_path);
     let listener = match UnixListener::bind(sock_path) {
@@ -1544,7 +1558,18 @@ fn control_listener_loop(
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
-                handle_control_client(stream, control, devs, mem, config, wake_gate, shutdown);
+                handle_control_client(
+                    stream,
+                    control,
+                    devs,
+                    mem,
+                    config,
+                    wake_gate,
+                    shutdown,
+                    display_sink,
+                    kbd_handle,
+                    gpu_rotate,
+                );
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -1555,6 +1580,7 @@ fn control_listener_loop(
     let _ = std::fs::remove_file(sock_path);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_control_client(
     mut stream: UnixStream,
     control: &VmmControl,
@@ -1563,62 +1589,173 @@ fn handle_control_client(
     config: &BootConfig,
     wake_gate: &VcpuWakeGate,
     shutdown: &AtomicBool,
+    display_sink: Option<&Arc<dyn DisplaySink>>,
+    kbd_handle: Option<&amulator_virtio::InputEventHandle>,
+    gpu_rotate: Option<&amulator_virtio::gpu::GpuRotateHandle>,
 ) {
+    use crate::control::{
+        format_reply, parse_control_line, read_bounded_line, ControlCommand, KeyAction,
+    };
+
     let _ = stream.set_nonblocking(false);
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
-    let mut line = String::new();
-    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-        let cmd = line.trim();
-        let reply = if cmd == "status" {
-            if control.paused.load(Ordering::Acquire) {
-                "OK paused\n".to_string()
-            } else {
-                "OK running\n".to_string()
+    loop {
+        let line = match read_bounded_line(&mut reader) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stream.write_all(format!("ERR {e}\n").as_bytes());
+                break;
             }
-        } else if cmd == "pause" {
-            control.pause(wake_gate, shutdown);
-            "OK paused\n".to_string()
-        } else if cmd == "resume" {
-            control.resume();
-            "OK running\n".to_string()
-        } else if cmd == "quit" {
-            shutdown.store(true, Ordering::Release);
-            control.resume();
-            wake_gate.wake();
-            let _ = stream.write_all(b"OK quitting\n");
-            break;
-        } else if let Some(rest) = cmd.strip_prefix("save ") {
-            let mut parts = rest.split_whitespace();
-            let mut use_zstd = false;
-            let mut dir_arg: Option<&str> = None;
-            for p in &mut parts {
-                if p == "--zstd" {
-                    use_zstd = true;
+        };
+        let parsed = match parse_control_line(&line) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = stream.write_all(format!("ERR {e}\n").as_bytes());
+                continue;
+            }
+        };
+        let v = parsed.versioned;
+        let reply = match parsed.cmd {
+            ControlCommand::Status => {
+                let st = if control.paused.load(Ordering::Acquire) {
+                    "paused"
                 } else {
-                    dir_arg = Some(p);
+                    "running"
+                };
+                format_reply(v, true, st)
+            }
+            ControlCommand::Stats => {
+                let frames = display_sink.map(|s| s.frame_count()).unwrap_or(0);
+                let io = display_sink.map(|s| s.iosurface_frame_count()).unwrap_or(0);
+                let xr = display_sink.map(|s| s.xrgb_frame_count()).unwrap_or(0);
+                let cpus = control.active_cpus.load(Ordering::Acquire);
+                format_reply(
+                    v,
+                    true,
+                    &format!("cpus={cpus} frames={frames} iosurface={io} xrgb={xr}"),
+                )
+            }
+            ControlCommand::Pause => {
+                control.pause(wake_gate, shutdown);
+                format_reply(v, true, "paused")
+            }
+            ControlCommand::Resume => {
+                control.resume();
+                format_reply(v, true, "running")
+            }
+            ControlCommand::Quit => {
+                shutdown.store(true, Ordering::Release);
+                control.resume();
+                wake_gate.wake();
+                let _ = stream.write_all(format_reply(v, true, "quitting").as_bytes());
+                break;
+            }
+            ControlCommand::Key { code, action } => {
+                if let Some(kbd) = kbd_handle {
+                    match action {
+                        KeyAction::Press => {
+                            kbd.push(DisplayInputEvent::Key {
+                                keycode: code,
+                                pressed: true,
+                            });
+                        }
+                        KeyAction::Release => {
+                            kbd.push(DisplayInputEvent::Key {
+                                keycode: code,
+                                pressed: false,
+                            });
+                        }
+                        KeyAction::Tap => {
+                            kbd.push(DisplayInputEvent::Key {
+                                keycode: code,
+                                pressed: true,
+                            });
+                            kbd.push(DisplayInputEvent::Key {
+                                keycode: code,
+                                pressed: false,
+                            });
+                        }
+                    }
+                    format_reply(v, true, &format!("key {code}"))
+                } else {
+                    format_reply(v, false, "keyboard device not attached")
                 }
             }
-            if let Some(dir_str) = dir_arg {
+            ControlCommand::Rotate { clockwise: _ } => {
+                if let Some(rot) = gpu_rotate {
+                    rot.trigger();
+                    format_reply(v, true, "rotated")
+                } else {
+                    format_reply(v, false, "display device not attached")
+                }
+            }
+            ControlCommand::Screenshot { path } => {
+                if let Some((w, h, rgba)) = display_sink.and_then(|s| s.snapshot_rgba()) {
+                    match amulator_display::write_png_rgba(Path::new(&path), w, h, &rgba) {
+                        Ok(()) => format_reply(v, true, &format!("screenshot {path} ({w}x{h})")),
+                        Err(e) => format_reply(v, false, &e.to_string()),
+                    }
+                } else {
+                    format_reply(v, false, "no scanout frame available")
+                }
+            }
+            ControlCommand::SnapshotSave { zstd, dir } => {
                 let initiated_pause = control.pause(wake_gate, shutdown);
-                let res =
-                    save_vm_snapshot(Path::new(dir_str), use_zstd, control, devs, mem, config);
+                let res = save_vm_snapshot(Path::new(&dir), zstd, control, devs, mem, config);
                 if initiated_pause {
                     control.resume();
                 }
                 match res {
-                    Ok(()) => format!("OK saved {dir_str}\n"),
-                    Err(e) => format!("ERR {e}\n"),
+                    Ok(()) => format_reply(v, true, &format!("saved {dir}")),
+                    Err(e) => format_reply(v, false, &e.to_string()),
                 }
-            } else {
-                "ERR usage: save [--zstd] <dir>\n".to_string()
             }
-        } else {
-            format!("ERR unknown command '{cmd}'\n")
+            ControlCommand::SnapshotRestore { dir } => {
+                format_reply(
+                    v,
+                    false,
+                    &format!("live restore not supported; restart with --restore {dir}"),
+                )
+            }
+            ControlCommand::SnapshotList { dir } => {
+                let p = Path::new(&dir);
+                if !p.exists() {
+                    format_reply(v, true, "")
+                } else {
+                    let mut names = Vec::new();
+                    if let Ok(rd) = std::fs::read_dir(p) {
+                        for entry in rd.flatten() {
+                            let ep = entry.path();
+                            if ep.is_dir() && ep.join("state.amsnap").exists() {
+                                if let Some(n) = ep.file_name().and_then(|s| s.to_str()) {
+                                    names.push(n.to_string());
+                                }
+                            }
+                        }
+                    }
+                    names.sort();
+                    format_reply(v, true, &names.join(","))
+                }
+            }
+            ControlCommand::SetClipboard { text } => {
+                if let Ok(mut child) = std::process::Command::new("pbcopy")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    let _ = child.wait();
+                    format_reply(v, true, "clipboard updated")
+                } else {
+                    format_reply(v, false, "pbcopy unavailable")
+                }
+            }
         };
         let _ = stream.write_all(reply.as_bytes());
-        line.clear();
     }
 }
