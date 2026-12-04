@@ -16,8 +16,8 @@ LIB_DIR="${STAGE_DIR}/lib"
 TARBALL="${REPO_ROOT}/dist/${PKG_NAME}.tar.gz"
 SHA_FILE="${TARBALL}.sha256"
 
-echo "==> Building release binary..."
-cargo build --release -p amulator-cli
+echo "==> Building release binaries..."
+cargo build --release -p amulator-cli -p amulator-manager
 
 rm -rf "${STAGE_DIR}"
 mkdir -p "${BIN_DIR}" "${LIB_DIR}"
@@ -113,5 +113,80 @@ mkdir -p "${REPO_ROOT}/dist"
 tar -C "${REPO_ROOT}/dist" -czf "${TARBALL}" "${PKG_NAME}"
 (cd "${REPO_ROOT}/dist" && shasum -a 256 "$(basename "${TARBALL}")" > "$(basename "${SHA_FILE}")")
 
-echo "==> Created ${TARBALL}"
-cat "${SHA_FILE}"
+echo "==> Creating Amulator.app and DMG..."
+DMG_STAGE="${REPO_ROOT}/dist/dmg-stage"
+APP_DIR="${DMG_STAGE}/Amulator.app"
+APP_MACOS="${APP_DIR}/Contents/MacOS"
+APP_LIB="${APP_DIR}/Contents/lib"
+APP_RES="${APP_DIR}/Contents/Resources"
+DMG="${REPO_ROOT}/dist/Amulator-${VERSION}-macos-x86_64.dmg"
+DMG_SHA="${DMG}.sha256"
+
+rm -rf "${DMG_STAGE}" "${DMG}"
+mkdir -p "${APP_MACOS}" "${APP_LIB}" "${APP_RES}"
+
+cp "${BIN_DIR}/amulator" "${APP_MACOS}/amulator"
+cp "${LIB_DIR}"/*.dylib "${APP_LIB}/"
+cp target/release/amulator-manager "${APP_MACOS}/amulator-manager"
+chmod 755 "${APP_MACOS}/amulator" "${APP_MACOS}/amulator-manager"
+
+while IFS= read -r rpath; do
+    [[ -z "${rpath}" ]] && continue
+    if [[ "${rpath}" != "@executable_path/../lib" ]]; then
+        install_name_tool -delete_rpath "${rpath}" "${APP_MACOS}/amulator-manager"
+    fi
+done < <(otool -l "${APP_MACOS}/amulator-manager" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+if ! otool -l "${APP_MACOS}/amulator-manager" | grep -q "@executable_path/../lib"; then
+    install_name_tool -add_rpath "@executable_path/../lib" "${APP_MACOS}/amulator-manager"
+fi
+rewrite_deps "${APP_MACOS}/amulator-manager"
+
+for doc in README.md LICENSE LICENSE-MIT LICENSE-APACHE THIRD_PARTY.md CHECKSUMS.sha256; do
+    if [[ -f "${REPO_ROOT}/${doc}" ]]; then
+        cp "${REPO_ROOT}/${doc}" "${APP_RES}/${doc}"
+    fi
+done
+
+cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>amulator-manager</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.amulator.Amulator</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Amulator</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+codesign --entitlements "${REPO_ROOT}/entitlements.plist" --force -s - "${APP_MACOS}/amulator"
+codesign --force -s - "${APP_MACOS}/amulator-manager"
+codesign --force -s - "${APP_DIR}"
+codesign -d --entitlements :- "${APP_MACOS}/amulator" 2>&1 | grep -q "com.apple.security.hypervisor" || {
+    echo "ERROR: com.apple.security.hypervisor entitlement missing on ${APP_MACOS}/amulator" >&2
+    exit 1
+}
+
+ln -s /Applications "${DMG_STAGE}/Applications"
+hdiutil create -volname "Amulator ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG}"
+(cd "${REPO_ROOT}/dist" && shasum -a 256 "$(basename "${DMG}")" > "$(basename "${DMG_SHA}")")
+
+echo "==> Created ${TARBALL} and ${DMG}"
+cat "${SHA_FILE}" "${DMG_SHA}"
