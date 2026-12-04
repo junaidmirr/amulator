@@ -1826,7 +1826,8 @@ fn hvf_bliss_virgl_20_restore_cycles() {
         amulator.display()
     );
 
-    let tmp_root = std::env::temp_dir().join(format!("amulator-bliss-20cyc-{}", std::process::id()));
+    let tmp_root =
+        std::env::temp_dir().join(format!("amulator-bliss-20cyc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_root);
     std::fs::create_dir_all(&tmp_root).unwrap();
     let snap_dir = tmp_root.join("snap");
