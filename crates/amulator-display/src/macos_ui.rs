@@ -24,6 +24,12 @@ const NS_WINDOW_STYLE_TITLED: usize = 1 << 0;
 const NS_WINDOW_STYLE_CLOSABLE: usize = 1 << 1;
 const NS_WINDOW_ABOVE: isize = 1;
 const NS_BUTTON_SWITCH: usize = 3;
+const NS_NORMAL_WINDOW_LEVEL: isize = 0;
+const NS_STATUS_WINDOW_LEVEL: isize = 25;
+const NS_COLLECTION_JOIN_ALL_SPACES: usize = 1 << 0;
+const NS_COLLECTION_FULLSCREEN_AUXILIARY: usize = 1 << 8;
+const EDGE_TRIGGER_PT: f64 = 8.0;
+const EDGE_HYSTERESIS_PT: f64 = 16.0;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -53,6 +59,13 @@ extern "C" {}
 extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayPixelsHigh(display: u32) -> usize;
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *mut c_void);
 }
 
 #[link(name = "objc", kind = "dylib")]
@@ -386,8 +399,41 @@ pub(crate) struct MacToolbar {
     items: Vec<StripItem>,
     visible: bool,
     desired_visible: bool,
+    fs_revealed: bool,
     side: String,
     guest_ready: bool,
+}
+
+pub(crate) fn fullscreen_edge_reveal_should_show(
+    mouse_x: f64,
+    win_x: f64,
+    win_w: f64,
+    side: &str,
+    currently_shown: bool,
+) -> bool {
+    let margin = if currently_shown {
+        TOOLBAR_W + EDGE_HYSTERESIS_PT
+    } else {
+        EDGE_TRIGGER_PT
+    };
+    if side == "left" {
+        mouse_x <= win_x + margin
+    } else {
+        mouse_x >= win_x + win_w - margin
+    }
+}
+
+fn current_mouse_x() -> Option<f64> {
+    // SAFETY: `CGEventCreate(NULL)` returns a fresh `CGEventRef` or null; released immediately.
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return None;
+        }
+        let pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        Some(pt.x)
+    }
 }
 
 impl MacToolbar {
@@ -397,6 +443,18 @@ impl MacToolbar {
 
     pub(crate) fn set_side(&mut self, side: &str) {
         self.side = side.to_string();
+    }
+
+    pub(crate) fn is_fullscreen_revealed(&self) -> bool {
+        self.fs_revealed
+    }
+
+    pub(crate) fn sync_fullscreen_hover(&mut self, win: &Window) {
+        if win.fullscreen().is_some()
+            || ns_window_from_winit(win).is_some_and(|w| is_nswindow_fullscreen(w))
+        {
+            self.sync_to_window(win);
+        }
     }
 
     pub(crate) fn set_guest_ready(&mut self, ready: bool) {
@@ -448,6 +506,13 @@ impl MacToolbar {
             if tb_win.is_null() {
                 return None;
             }
+            let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            set_usize(
+                tb_win,
+                sel_registerName(c"setCollectionBehavior:".as_ptr()),
+                NS_COLLECTION_JOIN_ALL_SPACES | NS_COLLECTION_FULLSCREEN_AUXILIARY,
+            );
             let effect_view = make_vibrancy_view(CGRect {
                 origin: CGPoint { x: 0.0, y: 0.0 },
                 size: CGSize {
@@ -609,6 +674,7 @@ impl MacToolbar {
                 items,
                 visible: false,
                 desired_visible: settings.toolbar_visible,
+                fs_revealed: false,
                 side: settings.toolbar_side.clone(),
                 guest_ready: false,
             };
@@ -629,33 +695,48 @@ impl MacToolbar {
                 std::mem::transmute(objc_msgSend as *const ());
             let add_child: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, isize) =
                 std::mem::transmute(objc_msgSend as *const ());
+            let set_level: extern "C" fn(*mut c_void, *mut c_void, isize) =
+                std::mem::transmute(objc_msgSend as *const ());
             let set_frame: extern "C" fn(*mut c_void, *mut c_void, CGRect, i8) =
                 std::mem::transmute(objc_msgSend as *const ());
             let set_view_frame: extern "C" fn(*mut c_void, *mut c_void, CGRect) =
                 std::mem::transmute(objc_msgSend as *const ());
 
-            if is_fs || !self.desired_visible {
-                if self.visible {
+            let hide_toolbar = |this: &mut MacToolbar| {
+                if this.visible {
                     call_ptr(
                         parent_win,
                         sel_registerName(c"removeChildWindow:".as_ptr()),
-                        self.toolbar_win,
+                        this.toolbar_win,
                     );
                     call_ptr(
-                        self.toolbar_win,
+                        this.toolbar_win,
                         sel_registerName(c"orderOut:".as_ptr()),
                         std::ptr::null_mut(),
                     );
-                    if !self.settings_win.is_null() && is_fs {
-                        call_ptr(
-                            self.settings_win,
-                            sel_registerName(c"orderOut:".as_ptr()),
-                            std::ptr::null_mut(),
-                        );
-                    }
-                    self.visible = false;
+                    this.visible = false;
                 }
+            };
+
+            if !self.desired_visible {
+                self.fs_revealed = false;
+                hide_toolbar(self);
                 return;
+            }
+
+            if !is_fs {
+                self.fs_revealed = false;
+                set_level(
+                    self.toolbar_win,
+                    sel_registerName(c"setLevel:".as_ptr()),
+                    NS_NORMAL_WINDOW_LEVEL,
+                );
+            } else if !self.settings_win.is_null() {
+                call_ptr(
+                    self.settings_win,
+                    sel_registerName(c"orderOut:".as_ptr()),
+                    std::ptr::null_mut(),
+                );
             }
 
             let scale = win.scale_factor();
@@ -663,14 +744,47 @@ impl MacToolbar {
                 let size = win.outer_size();
                 let lpos = pos.to_logical::<f64>(scale);
                 let lsize = size.to_logical::<f64>(scale);
+
+                if is_fs {
+                    let show = current_mouse_x().is_some_and(|mx| {
+                        fullscreen_edge_reveal_should_show(
+                            mx,
+                            lpos.x,
+                            lsize.width,
+                            &self.side,
+                            self.fs_revealed,
+                        )
+                    });
+                    self.fs_revealed = show;
+                    if !show {
+                        hide_toolbar(self);
+                        return;
+                    }
+                    set_level(
+                        self.toolbar_win,
+                        sel_registerName(c"setLevel:".as_ptr()),
+                        NS_STATUS_WINDOW_LEVEL,
+                    );
+                }
+
                 let tb_h = lsize.height.max(540.0);
                 let screen_h = CGDisplayPixelsHigh(CGMainDisplayID()) as f64;
-                let tb_x = if self.side == "left" {
+                let tb_x = if is_fs {
+                    if self.side == "left" {
+                        lpos.x
+                    } else {
+                        lpos.x + lsize.width - TOOLBAR_W
+                    }
+                } else if self.side == "left" {
                     (lpos.x - TOOLBAR_W - 2.0).max(2.0)
                 } else {
                     lpos.x + lsize.width + 2.0
                 };
-                let tb_y = (screen_h - lpos.y - tb_h).max(24.0);
+                let tb_y = if is_fs {
+                    (screen_h - lpos.y - tb_h).max(0.0)
+                } else {
+                    (screen_h - lpos.y - tb_h).max(24.0)
+                };
                 set_frame(
                     self.toolbar_win,
                     sel_registerName(c"setFrame:display:".as_ptr()),
@@ -1568,4 +1682,24 @@ unsafe fn build_settings_panel(
         apply_btn,
         restart_btn,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fullscreen_edge_reveal_should_show;
+
+    #[test]
+    fn fullscreen_edge_reveal_hysteresis() {
+        // Right edge on a 1920pt wide display starting at x=0:
+        assert!(!fullscreen_edge_reveal_should_show(1800.0, 0.0, 1920.0, "right", false));
+        assert!(fullscreen_edge_reveal_should_show(1915.0, 0.0, 1920.0, "right", false));
+        // Once revealed, moving onto the 48pt toolbar stays visible, then hides past 64pt:
+        assert!(fullscreen_edge_reveal_should_show(1870.0, 0.0, 1920.0, "right", true));
+        assert!(!fullscreen_edge_reveal_should_show(1840.0, 0.0, 1920.0, "right", true));
+        // Left edge on a secondary display at x=1920:
+        assert!(!fullscreen_edge_reveal_should_show(1935.0, 1920.0, 1440.0, "left", false));
+        assert!(fullscreen_edge_reveal_should_show(1924.0, 1920.0, 1440.0, "left", false));
+        assert!(fullscreen_edge_reveal_should_show(1975.0, 1920.0, 1440.0, "left", true));
+        assert!(!fullscreen_edge_reveal_should_show(2000.0, 1920.0, 1440.0, "left", true));
+    }
 }

@@ -1039,6 +1039,10 @@ impl ApplicationHandler<UserEvent> for App {
                     x_norm: x,
                     y_norm: y,
                 });
+                #[cfg(target_os = "macos")]
+                if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                    tb.sync_fullscreen_hover(win);
+                }
                 if self.left_pressed {
                     if self.alt_held {
                         self.pinch_active = true;
@@ -1146,6 +1150,21 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        let fs_revealed = if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar)
+        {
+            if tb.is_fullscreen_revealed() {
+                tb.sync_fullscreen_hover(win);
+                tb.is_fullscreen_revealed()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let fs_revealed = false;
+
         if self.sink.is_installing() {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                 Instant::now() + std::time::Duration::from_millis(33),
@@ -1153,6 +1172,10 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(ref win) = self.window {
                 win.request_redraw();
             }
+        } else if fs_revealed {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(80),
+            ));
         } else {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
         }
