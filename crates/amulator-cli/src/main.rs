@@ -1273,6 +1273,17 @@ fn run_boot(args: BootArgs) -> Result<()> {
         }
         .to_string();
     }
+    let screenshot_dir = settings.screenshot_dir.clone();
+    let diag_summary = format!(
+        "Amulator {}\nOS: {}\nHVF: {}\nGPU: {}\nDisplay: {}\nRAM: {}\nvCPUs: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        sysctl_str(c"kern.osproductversion").unwrap_or_default(),
+        sysctl_str(c"kern.hv_support").unwrap_or_default(),
+        settings.gpu,
+        settings.display,
+        settings.ram,
+        settings.cpus
+    );
     run_window_loop_with_settings(
         "Amulator",
         display_width,
@@ -1330,6 +1341,29 @@ fn run_boot(args: BootArgs) -> Result<()> {
             DisplayInputEvent::DropFile(path) => {
                 let b = banner_sink.clone();
                 std::thread::spawn(move || handle_dropped_file(adb_port, &path, &b));
+            }
+            DisplayInputEvent::Screenshot => {
+                let b = banner_sink.clone();
+                let dir = screenshot_dir.clone();
+                std::thread::spawn(move || handle_screenshot(adb_port, &b, &dir));
+            }
+            DisplayInputEvent::SaveSnapshot => {
+                let b = banner_sink.clone();
+                let sock = restart_sock.clone();
+                std::thread::spawn(move || handle_quick_snapshot(&b, sock.as_deref()));
+            }
+            DisplayInputEvent::CopyDiagnostics => {
+                let b = banner_sink.clone();
+                let summary = diag_summary.clone();
+                std::thread::spawn(move || {
+                    if let Ok(mut ch) = Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                        if let Some(mut stdin) = ch.stdin.take() {
+                            let _ = stdin.write_all(summary.as_bytes());
+                        }
+                        let _ = ch.wait();
+                        b.set_status_banner("Diagnostic report copied");
+                    }
+                });
             }
             DisplayInputEvent::SaveSettings(_) => {}
             DisplayInputEvent::RestartEmulator => {
@@ -1729,36 +1763,108 @@ fn handle_clipboard_paste(adb_port: u16, sink: &WindowDisplaySink) {
     }
 }
 
-fn handle_dropped_file(adb_port: u16, path: &std::path::Path, sink: &WindowDisplaySink) {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    if !is_apk_file(path) {
-        sink.set_install_error(&format!("Rejected non-APK: {name}"));
-        return;
+fn handle_screenshot(adb_port: u16, sink: &WindowDisplaySink, dir: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let out_dir = PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&out_dir);
+    let out_path = out_dir.join(format!("amulator-{ts}.png"));
+
+    let saved = if let Some((w, h, rgba)) = sink.snapshot_rgba() {
+        amulator_display::write_png_rgba(&out_path, w, h, &rgba).is_ok()
+    } else if let Some(adb) = find_adb_binary() {
+        let target = format!("127.0.0.1:{adb_port}");
+        let _ = Command::new(&adb).args(["connect", &target]).output();
+        Command::new(&adb)
+            .args(["-s", &target, "exec-out", "screencap", "-p"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success() && !o.stdout.is_empty())
+            .is_some_and(|o| std::fs::write(&out_path, &o.stdout).is_ok())
+    } else {
+        false
+    };
+
+    if saved {
+        let script = format!(
+            "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
+            out_path.display()
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).output();
+        sink.set_status_banner(format!("Screenshot saved & copied: {}", out_path.display()));
+    } else {
+        sink.set_status_banner("Screenshot failed: no scanout frame");
     }
-    let Some(adb) = find_adb_binary() else {
-        sink.set_install_error("Install failed: adb not found");
+}
+
+fn handle_quick_snapshot(sink: &WindowDisplaySink, control: Option<&std::path::Path>) {
+    let Some(sock) = control else {
+        sink.set_status_banner("Snapshot unavailable (no control socket)");
         return;
     };
-    sink.set_install_installing(name);
+    let dir = resolve_snapshot_dir(Path::new("quick"));
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) {
+        use std::io::{BufRead, BufReader};
+        let _ = writeln!(stream, "v1 snapshot save --zstd {}", dir.display());
+        let mut reply = String::new();
+        let _ = BufReader::new(stream).read_line(&mut reply);
+        sink.set_status_banner(format!("Snapshot: {}", reply.trim()));
+    } else {
+        sink.set_status_banner("Snapshot failed: control socket unreachable");
+    }
+}
+
+fn handle_dropped_file(adb_port: u16, path: &std::path::Path, sink: &WindowDisplaySink) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let Some(adb) = find_adb_binary() else {
+        sink.set_install_error("Transfer failed: adb not found");
+        return;
+    };
     let target = format!("127.0.0.1:{adb_port}");
     let _ = Command::new(&adb).args(["connect", &target]).output();
-    match Command::new(&adb)
-        .args(["-s", &target, "install", "-r"])
-        .arg(path)
-        .output()
-    {
-        Ok(o) if o.status.success() => sink.set_install_success(name),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            let out = String::from_utf8_lossy(&o.stdout);
-            let line = err
-                .lines()
-                .chain(out.lines())
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("adb install error");
-            sink.set_install_error(&format!("Install failed: {line}"));
+
+    if is_apk_file(path) {
+        sink.set_install_installing(name);
+        match Command::new(&adb)
+            .args(["-s", &target, "install", "-r"])
+            .arg(path)
+            .output()
+        {
+            Ok(o) if o.status.success() => sink.set_install_success(name),
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let out = String::from_utf8_lossy(&o.stdout);
+                let line = err
+                    .lines()
+                    .chain(out.lines())
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("adb install error");
+                sink.set_install_error(&format!("Install failed: {line}"));
+            }
+            Err(e) => sink.set_install_error(&format!("Install failed: {e}")),
         }
-        Err(e) => sink.set_install_error(&format!("Install failed: {e}")),
+    } else {
+        sink.set_install_installing(name);
+        let remote = format!("/sdcard/Download/{name}");
+        match Command::new(&adb)
+            .args(["-s", &target, "push"])
+            .arg(path)
+            .arg(&remote)
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                sink.set_install_success(&format!("{name} -> /sdcard/Download"))
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let line = err.lines().next().unwrap_or("adb push error");
+                sink.set_install_error(&format!("Push failed: {line}"));
+            }
+            Err(e) => sink.set_install_error(&format!("Push failed: {e}")),
+        }
     }
 }
 
@@ -1801,6 +1907,7 @@ mod tests {
             cpus: 4,
             ram: "4G".into(),
             mic: true,
+            ..EmulatorSettings::default()
         };
         let orig: Vec<std::ffi::OsString> = [
             "boot",

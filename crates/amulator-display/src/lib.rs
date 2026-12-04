@@ -81,9 +81,47 @@ pub enum DisplayInputEvent {
     ToggleMute,
     Recents,
     PasteClipboard,
+    Screenshot,
+    SaveSnapshot,
+    CopyDiagnostics,
     DropFile(PathBuf),
     SaveSettings(EmulatorSettings),
     RestartEmulator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutConfig {
+    pub power: String,
+    pub vol_up: String,
+    pub vol_down: String,
+    pub rotate_left: String,
+    pub rotate_right: String,
+    pub screenshot: String,
+    pub home: String,
+    pub back: String,
+    pub recents: String,
+    pub paste: String,
+    pub fullscreen: String,
+    pub toggle_toolbar: String,
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self {
+            power: "P".into(),
+            vol_up: "Up".into(),
+            vol_down: "Down".into(),
+            rotate_left: "Left".into(),
+            rotate_right: "Right".into(),
+            screenshot: "S".into(),
+            home: "H".into(),
+            back: "B".into(),
+            recents: "O".into(),
+            paste: "V".into(),
+            fullscreen: "F".into(),
+            toggle_toolbar: "T".into(),
+        }
+    }
 }
 
 /// Persisted emulator settings (`~/.amulator/settings.conf`).
@@ -95,10 +133,22 @@ pub struct EmulatorSettings {
     pub cpus: u8,
     pub ram: String,
     pub mic: bool,
+    pub toolbar_side: String,
+    pub toolbar_visible: bool,
+    pub screenshot_dir: String,
+    pub device_frame: bool,
+    pub win_x: Option<i32>,
+    pub win_y: Option<i32>,
+    pub win_w: Option<u32>,
+    pub win_h: Option<u32>,
+    pub shortcuts: ShortcutConfig,
 }
 
 impl Default for EmulatorSettings {
     fn default() -> Self {
+        let shot_dir = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Pictures/Amulator").display().to_string())
+            .unwrap_or_else(|| "/tmp/amulator-screenshots".to_string());
         Self {
             gpu: "virgl".to_string(),
             display: "1080x1920".to_string(),
@@ -106,6 +156,15 @@ impl Default for EmulatorSettings {
             cpus: 4,
             ram: "2G".to_string(),
             mic: false,
+            toolbar_side: "right".to_string(),
+            toolbar_visible: true,
+            screenshot_dir: shot_dir,
+            device_frame: false,
+            win_x: None,
+            win_y: None,
+            win_w: None,
+            win_h: None,
+            shortcuts: ShortcutConfig::default(),
         }
     }
 }
@@ -158,6 +217,30 @@ impl EmulatorSettings {
                 }
                 "ram" if !v.is_empty() => s.ram = v.to_string(),
                 "mic" => s.mic = matches!(v, "true" | "1"),
+                "toolbar_side" if matches!(v, "left" | "right") => s.toolbar_side = v.to_string(),
+                "toolbar_visible" => s.toolbar_visible = matches!(v, "true" | "1"),
+                "screenshot_dir" if !v.is_empty() && !v.contains('\0') => {
+                    s.screenshot_dir = v.to_string()
+                }
+                "device_frame" => s.device_frame = matches!(v, "true" | "1"),
+                "win_x" => s.win_x = v.parse().ok(),
+                "win_y" => s.win_y = v.parse().ok(),
+                "win_w" => s.win_w = v.parse().ok(),
+                "win_h" => s.win_h = v.parse().ok(),
+                "sc_power" if !v.is_empty() => s.shortcuts.power = v.to_string(),
+                "sc_vol_up" if !v.is_empty() => s.shortcuts.vol_up = v.to_string(),
+                "sc_vol_down" if !v.is_empty() => s.shortcuts.vol_down = v.to_string(),
+                "sc_rotate_left" if !v.is_empty() => s.shortcuts.rotate_left = v.to_string(),
+                "sc_rotate_right" if !v.is_empty() => s.shortcuts.rotate_right = v.to_string(),
+                "sc_screenshot" if !v.is_empty() => s.shortcuts.screenshot = v.to_string(),
+                "sc_home" if !v.is_empty() => s.shortcuts.home = v.to_string(),
+                "sc_back" if !v.is_empty() => s.shortcuts.back = v.to_string(),
+                "sc_recents" if !v.is_empty() => s.shortcuts.recents = v.to_string(),
+                "sc_paste" if !v.is_empty() => s.shortcuts.paste = v.to_string(),
+                "sc_fullscreen" if !v.is_empty() => s.shortcuts.fullscreen = v.to_string(),
+                "sc_toggle_toolbar" if !v.is_empty() => {
+                    s.shortcuts.toggle_toolbar = v.to_string()
+                }
                 _ => {}
             }
         }
@@ -165,10 +248,47 @@ impl EmulatorSettings {
     }
 
     pub fn serialize(&self) -> String {
-        format!(
-            "gpu={}\ndisplay={}\nscale={:.2}\ncpus={}\nram={}\nmic={}\n",
-            self.gpu, self.display, self.scale, self.cpus, self.ram, self.mic
-        )
+        let mut out = format!(
+            "gpu={}\ndisplay={}\nscale={:.2}\ncpus={}\nram={}\nmic={}\ntoolbar_side={}\ntoolbar_visible={}\nscreenshot_dir={}\ndevice_frame={}\n",
+            self.gpu,
+            self.display,
+            self.scale,
+            self.cpus,
+            self.ram,
+            self.mic,
+            self.toolbar_side,
+            self.toolbar_visible,
+            self.screenshot_dir,
+            self.device_frame
+        );
+        if let Some(x) = self.win_x {
+            out.push_str(&format!("win_x={x}\n"));
+        }
+        if let Some(y) = self.win_y {
+            out.push_str(&format!("win_y={y}\n"));
+        }
+        if let Some(w) = self.win_w {
+            out.push_str(&format!("win_w={w}\n"));
+        }
+        if let Some(h) = self.win_h {
+            out.push_str(&format!("win_h={h}\n"));
+        }
+        out.push_str(&format!(
+            "sc_power={}\nsc_vol_up={}\nsc_vol_down={}\nsc_rotate_left={}\nsc_rotate_right={}\nsc_screenshot={}\nsc_home={}\nsc_back={}\nsc_recents={}\nsc_paste={}\nsc_fullscreen={}\nsc_toggle_toolbar={}\n",
+            self.shortcuts.power,
+            self.shortcuts.vol_up,
+            self.shortcuts.vol_down,
+            self.shortcuts.rotate_left,
+            self.shortcuts.rotate_right,
+            self.shortcuts.screenshot,
+            self.shortcuts.home,
+            self.shortcuts.back,
+            self.shortcuts.recents,
+            self.shortcuts.paste,
+            self.shortcuts.fullscreen,
+            self.shortcuts.toggle_toolbar,
+        ));
+        out
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -258,6 +378,12 @@ pub(crate) enum UserEvent {
     ToggleMute,
     Recents,
     PasteClipboard,
+    Screenshot,
+    SaveSnapshot,
+    CopyDiagnostics,
+    ToggleToolbar,
+    DockToolbar,
+    Zoom(f32),
     ToggleFullscreen,
     ApplySettings(EmulatorSettings),
     SaveAndRestart(EmulatorSettings),
@@ -651,6 +777,52 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PasteClipboard => {
                 (self.on_input)(DisplayInputEvent::PasteClipboard);
             }
+            UserEvent::Screenshot => {
+                (self.on_input)(DisplayInputEvent::Screenshot);
+            }
+            UserEvent::SaveSnapshot => {
+                (self.on_input)(DisplayInputEvent::SaveSnapshot);
+            }
+            UserEvent::CopyDiagnostics => {
+                (self.on_input)(DisplayInputEvent::CopyDiagnostics);
+            }
+            UserEvent::ToggleToolbar => {
+                self.settings.toolbar_visible = !self.settings.toolbar_visible;
+                let _ = self.settings.save();
+                #[cfg(target_os = "macos")]
+                if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                    tb.set_visible(self.settings.toolbar_visible);
+                    tb.sync_to_window(win);
+                }
+            }
+            UserEvent::DockToolbar => {
+                self.settings.toolbar_side = if self.settings.toolbar_side == "left" {
+                    "right".to_string()
+                } else {
+                    "left".to_string()
+                };
+                let _ = self.settings.save();
+                #[cfg(target_os = "macos")]
+                if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                    tb.set_side(&self.settings.toolbar_side);
+                    tb.sync_to_window(win);
+                }
+                self.sink
+                    .set_status_banner(format!("Toolbar docked {}", self.settings.toolbar_side));
+            }
+            UserEvent::Zoom(scale) => {
+                let s = scale.clamp(0.25, 4.0);
+                self.settings.scale = s;
+                let _ = self.settings.save();
+                if let Some(ref win) = self.window {
+                    if win.fullscreen().is_none() {
+                        let lw = ((self.guest_w as f32) * s).round().max(160.0) as u32;
+                        let lh = ((self.guest_h as f32) * s).round().max(160.0) as u32;
+                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(lw, lh));
+                    }
+                }
+                self.sink.set_status_banner(format!("Zoom: {}%", (s * 100.0).round() as u32));
+            }
             UserEvent::ToggleFullscreen => {
                 if let Some(ref win) = self.window {
                     let next = if win.fullscreen().is_some() {
@@ -700,7 +872,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                let _ = self.settings.save();
+                event_loop.exit();
+            }
             WindowEvent::DroppedFile(path) => {
                 (self.on_input)(DisplayInputEvent::DropFile(path));
             }
@@ -723,30 +898,76 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if event.state == ElementState::Pressed
-                        && !event.repeat
-                        && self.super_held
-                        && matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
-                    {
-                        let clockwise = code == KeyCode::ArrowRight;
-                        std::mem::swap(&mut self.guest_w, &mut self.guest_h);
-                        if let Some(ref win) = self.window {
-                            let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
-                            let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
-                                logical.height,
-                                logical.width,
-                            ));
+                    if event.state == ElementState::Pressed && !event.repeat && self.super_held {
+                        let sc = &self.settings.shortcuts;
+                        if matches_shortcut(code, &sc.rotate_left) {
+                            std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                            if let Some(ref win) = self.window {
+                                let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                                let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+                                    logical.height,
+                                    logical.width,
+                                ));
+                            }
+                            (self.on_input)(DisplayInputEvent::Rotate { clockwise: false });
+                            return;
                         }
-                        (self.on_input)(DisplayInputEvent::Rotate { clockwise });
-                        return;
-                    }
-                    if event.state == ElementState::Pressed
-                        && !event.repeat
-                        && self.super_held
-                        && code == KeyCode::KeyV
-                    {
-                        (self.on_input)(DisplayInputEvent::PasteClipboard);
-                        return;
+                        if matches_shortcut(code, &sc.rotate_right) {
+                            std::mem::swap(&mut self.guest_w, &mut self.guest_h);
+                            if let Some(ref win) = self.window {
+                                let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                                let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
+                                    logical.height,
+                                    logical.width,
+                                ));
+                            }
+                            (self.on_input)(DisplayInputEvent::Rotate { clockwise: true });
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.power) {
+                            (self.on_input)(DisplayInputEvent::Power);
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.vol_up) {
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 115, pressed: true });
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 115, pressed: false });
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.vol_down) {
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 114, pressed: true });
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 114, pressed: false });
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.screenshot) {
+                            (self.on_input)(DisplayInputEvent::Screenshot);
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.home) {
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 172, pressed: true });
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 172, pressed: false });
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.back) {
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 158, pressed: true });
+                            (self.on_input)(DisplayInputEvent::Key { keycode: 158, pressed: false });
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.recents) {
+                            (self.on_input)(DisplayInputEvent::Recents);
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.paste) {
+                            (self.on_input)(DisplayInputEvent::PasteClipboard);
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.fullscreen) {
+                            let _ = self.proxy.send_event(UserEvent::ToggleFullscreen);
+                            return;
+                        }
+                        if matches_shortcut(code, &sc.toggle_toolbar) {
+                            let _ = self.proxy.send_event(UserEvent::ToggleToolbar);
+                            return;
+                        }
                     }
                     if let Some(evdev) = map_keycode(code) {
                         (self.on_input)(DisplayInputEvent::Key {
@@ -1597,6 +1818,42 @@ const fn map_keycode(code: KeyCode) -> Option<u16> {
     })
 }
 
+pub fn matches_shortcut(code: KeyCode, name: &str) -> bool {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "A" => code == KeyCode::KeyA,
+        "B" => code == KeyCode::KeyB,
+        "C" => code == KeyCode::KeyC,
+        "D" => code == KeyCode::KeyD,
+        "E" => code == KeyCode::KeyE,
+        "F" => code == KeyCode::KeyF,
+        "G" => code == KeyCode::KeyG,
+        "H" => code == KeyCode::KeyH,
+        "I" => code == KeyCode::KeyI,
+        "J" => code == KeyCode::KeyJ,
+        "K" => code == KeyCode::KeyK,
+        "L" => code == KeyCode::KeyL,
+        "M" => code == KeyCode::KeyM,
+        "N" => code == KeyCode::KeyN,
+        "O" => code == KeyCode::KeyO,
+        "P" => code == KeyCode::KeyP,
+        "Q" => code == KeyCode::KeyQ,
+        "R" => code == KeyCode::KeyR,
+        "S" => code == KeyCode::KeyS,
+        "T" => code == KeyCode::KeyT,
+        "U" => code == KeyCode::KeyU,
+        "V" => code == KeyCode::KeyV,
+        "W" => code == KeyCode::KeyW,
+        "X" => code == KeyCode::KeyX,
+        "Y" => code == KeyCode::KeyY,
+        "Z" => code == KeyCode::KeyZ,
+        "UP" => code == KeyCode::ArrowUp,
+        "DOWN" => code == KeyCode::ArrowDown,
+        "LEFT" => code == KeyCode::ArrowLeft,
+        "RIGHT" => code == KeyCode::ArrowRight,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1637,11 +1894,34 @@ mod tests {
             cpus: 2,
             ram: "4G".to_string(),
             mic: true,
+            toolbar_side: "left".to_string(),
+            toolbar_visible: false,
+            ..EmulatorSettings::default()
         };
         let parsed = EmulatorSettings::parse(&s.serialize());
         assert_eq!(parsed, s);
 
         let fallback = EmulatorSettings::parse("gpu=invalid\nscale=999\ncpus=0\n");
         assert_eq!(fallback, EmulatorSettings::default());
+    }
+
+    #[test]
+    fn shortcut_and_key_mapping_table_covers_defaults() {
+        assert_eq!(map_keycode(KeyCode::KeyA), Some(30));
+        assert_eq!(map_keycode(KeyCode::Escape), Some(1));
+        assert_eq!(map_keycode(KeyCode::Space), Some(57));
+        let sc = ShortcutConfig::default();
+        assert!(matches_shortcut(KeyCode::KeyP, &sc.power));
+        assert!(matches_shortcut(KeyCode::ArrowUp, &sc.vol_up));
+        assert!(matches_shortcut(KeyCode::ArrowDown, &sc.vol_down));
+        assert!(matches_shortcut(KeyCode::ArrowLeft, &sc.rotate_left));
+        assert!(matches_shortcut(KeyCode::ArrowRight, &sc.rotate_right));
+        assert!(matches_shortcut(KeyCode::KeyS, &sc.screenshot));
+        assert!(matches_shortcut(KeyCode::KeyH, &sc.home));
+        assert!(matches_shortcut(KeyCode::KeyB, &sc.back));
+        assert!(matches_shortcut(KeyCode::KeyO, &sc.recents));
+        assert!(matches_shortcut(KeyCode::KeyV, &sc.paste));
+        assert!(matches_shortcut(KeyCode::KeyF, &sc.fullscreen));
+        assert!(matches_shortcut(KeyCode::KeyT, &sc.toggle_toolbar));
     }
 }

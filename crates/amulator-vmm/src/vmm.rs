@@ -827,6 +827,9 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                             | DisplayInputEvent::PasteClipboard
                             | DisplayInputEvent::DropFile(_)
                             | DisplayInputEvent::SaveSettings(_)
+                            | DisplayInputEvent::Screenshot
+                            | DisplayInputEvent::SaveSnapshot
+                            | DisplayInputEvent::CopyDiagnostics
                             | DisplayInputEvent::RestartEmulator => {}
                         }
                     }

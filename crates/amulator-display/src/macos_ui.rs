@@ -225,6 +225,33 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
         15 => {
             sync_settings_buttons(st);
         }
+        16 => {
+            let _ = st.proxy.send_event(UserEvent::Screenshot);
+        }
+        17 => {
+            let _ = st.proxy.send_event(UserEvent::KeyTap(139)); // KEY_MENU
+        }
+        18 => {
+            let cur = st.orig_settings.scale;
+            let next = if cur < 0.65 {
+                0.75
+            } else if cur < 0.9 {
+                1.0
+            } else {
+                0.5
+            };
+            st.orig_settings.scale = next;
+            let _ = st.proxy.send_event(UserEvent::Zoom(next));
+        }
+        19 => {
+            let _ = st.proxy.send_event(UserEvent::DockToolbar);
+        }
+        20 => {
+            let _ = st.proxy.send_event(UserEvent::SaveSnapshot);
+        }
+        21 => {
+            let _ = st.proxy.send_event(UserEvent::CopyDiagnostics);
+        }
         _ => {}
     }
 }
@@ -288,6 +315,7 @@ fn read_settings_from_controls(st: &UiShared) -> EmulatorSettings {
             cpus,
             ram: ram.to_string(),
             mic: mic_on,
+            ..st.orig_settings.clone()
         }
     }
 }
@@ -297,9 +325,19 @@ pub(crate) struct MacToolbar {
     settings_win: *mut c_void,
     height: f64,
     visible: bool,
+    desired_visible: bool,
+    side: String,
 }
 
 impl MacToolbar {
+    pub(crate) fn set_visible(&mut self, v: bool) {
+        self.desired_visible = v;
+    }
+
+    pub(crate) fn set_side(&mut self, side: &str) {
+        self.side = side.to_string();
+    }
+
     pub(crate) fn new(
         win: &Window,
         proxy: EventLoopProxy<UserEvent>,
@@ -309,16 +347,20 @@ impl MacToolbar {
         let items: &[(&str, &str, isize)] = &[
             ("⏻", "Power (click: sleep/wake, hold: power menu)", 1),
             ("🔊", "Mute / Unmute Audio", 2),
-            ("＋", "Volume Up", 3),
-            ("－", "Volume Down", 4),
+            ("＋", "Volume Up (Cmd+Up)", 3),
+            ("－", "Volume Down (Cmd+Down)", 4),
             ("↺", "Rotate Left (Cmd+Left)", 5),
             ("↻", "Rotate Right (Cmd+Right)", 6),
-            ("◁", "Back", 7),
-            ("○", "Home", 8),
-            ("□", "Overview / Recents", 9),
+            ("📷", "Screenshot (Cmd+S)", 16),
+            ("◁", "Back (Cmd+B)", 7),
+            ("○", "Home (Cmd+H)", 8),
+            ("□", "Recents (Cmd+O)", 9),
+            ("☰", "Menu", 17),
             ("📋", "Paste Clipboard (Cmd+V)", 10),
-            ("⛶", "Toggle Full Screen (Tablet Mode)", 13),
-            ("⚙", "Emulator Settings", 11),
+            ("🔍", "Cycle Zoom (50% / 75% / 100%)", 18),
+            ("⛶", "Toggle Full Screen (Cmd+F)", 13),
+            ("⇄", "Dock Toolbar Left / Right", 19),
+            ("⚙", "More / Settings", 11),
         ];
         let tb_h =
             PAD * 2.0 + (items.len() as f64) * BTN_SIZE + ((items.len() - 1) as f64) * BTN_GAP;
@@ -427,6 +469,8 @@ impl MacToolbar {
                 settings_win,
                 height: tb_h,
                 visible: false,
+                desired_visible: settings.toolbar_visible,
+                side: settings.toolbar_side.clone(),
             };
             let _ = parent_win;
             tb.sync_to_window(win);
@@ -448,7 +492,7 @@ impl MacToolbar {
             let set_frame: extern "C" fn(*mut c_void, *mut c_void, CGRect, i8) =
                 std::mem::transmute(objc_msgSend as *const ());
 
-            if is_fs {
+            if is_fs || !self.desired_visible {
                 if self.visible {
                     call_ptr(
                         parent_win,
@@ -460,7 +504,7 @@ impl MacToolbar {
                         sel_registerName(c"orderOut:".as_ptr()),
                         std::ptr::null_mut(),
                     );
-                    if !self.settings_win.is_null() {
+                    if !self.settings_win.is_null() && is_fs {
                         call_ptr(
                             self.settings_win,
                             sel_registerName(c"orderOut:".as_ptr()),
@@ -478,7 +522,11 @@ impl MacToolbar {
                 let lpos = pos.to_logical::<f64>(scale);
                 let lsize = size.to_logical::<f64>(scale);
                 let screen_h = CGDisplayPixelsHigh(CGMainDisplayID()) as f64;
-                let tb_x = lpos.x + lsize.width + 6.0;
+                let tb_x = if self.side == "left" {
+                    (lpos.x - TOOLBAR_W - 6.0).max(4.0)
+                } else {
+                    lpos.x + lsize.width + 6.0
+                };
                 let tb_y = (screen_h - lpos.y - self.height).max(40.0);
                 set_frame(
                     self.toolbar_win,
@@ -825,7 +873,7 @@ unsafe fn build_settings_panel(
             origin: CGPoint { x: 240.0, y: 240.0 },
             size: CGSize {
                 width: 360.0,
-                height: 300.0,
+                height: 410.0,
             },
         },
         NS_WINDOW_STYLE_TITLED | NS_WINDOW_STYLE_CLOSABLE,
@@ -1016,6 +1064,70 @@ unsafe fn build_settings_panel(
             isize::from(settings.mic),
         );
         add_subview(view, mic_check);
+    }
+
+    let snap_btn = make_button(
+        CGRect {
+            origin: CGPoint { x: 18.0, y: 366.0 },
+            size: CGSize {
+                width: 156.0,
+                height: 28.0,
+            },
+        },
+        "Save Snapshot",
+        "Save a quick snapshot of the running VM",
+        20,
+        target,
+        action_sel,
+    );
+    if !snap_btn.is_null() {
+        add_subview(view, snap_btn);
+    }
+
+    let diag_btn = make_button(
+        CGRect {
+            origin: CGPoint { x: 184.0, y: 366.0 },
+            size: CGSize {
+                width: 156.0,
+                height: 28.0,
+            },
+        },
+        "Copy Diagnostics",
+        "Copy host, GPU, and settings report to clipboard",
+        21,
+        target,
+        action_sel,
+    );
+    if !diag_btn.is_null() {
+        add_subview(view, diag_btn);
+    }
+
+    let sc_lbl = make_label(
+        CGRect {
+            origin: CGPoint { x: 18.0, y: 318.0 },
+            size: CGSize {
+                width: 324.0,
+                height: 40.0,
+            },
+        },
+        "Shortcuts: Cmd+P Power | Cmd+Up/Dn Vol | Cmd+L/R Rotate\nCmd+S Shot | Cmd+H Home | Cmd+B Back | Cmd+O Recents | Cmd+F/T",
+    );
+    if !sc_lbl.is_null() {
+        add_subview(view, sc_lbl);
+    }
+
+    let unavail_lbl = make_label(
+        CGRect {
+            origin: CGPoint { x: 18.0, y: 292.0 },
+            size: CGSize {
+                width: 324.0,
+                height: 18.0,
+            },
+        },
+        "GPS, sensors, battery, camera: not available yet.",
+    );
+    if !unavail_lbl.is_null() {
+        add_subview(view, unavail_lbl);
     }
 
     let note = make_label(
