@@ -1248,8 +1248,9 @@ fn run_boot(args: BootArgs) -> Result<()> {
     let adb_port = adb_host_port(&args.forwards);
     let stop_boot_tweak = Arc::new(AtomicBool::new(false));
     let tweak_stop = stop_boot_tweak.clone();
+    let boot_sink = sink.clone();
     let boot_tweak_handle = std::thread::spawn(move || {
-        ensure_screen_stay_awake(adb_port, &tweak_stop);
+        ensure_screen_stay_awake(adb_port, &tweak_stop, &boot_sink);
     });
 
     let banner_sink = sink.clone();
@@ -1602,8 +1603,19 @@ fn adb_host_port(forwards: &[String]) -> u16 {
     5555
 }
 
-fn ensure_screen_stay_awake(adb_port: u16, stop: &AtomicBool) {
+fn ensure_screen_stay_awake(
+    adb_port: u16,
+    stop: &AtomicBool,
+    sink: &amulator_display::WindowDisplaySink,
+) {
     let Some(adb) = find_adb_binary() else {
+        for _ in 0..25 {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        sink.set_guest_ready(true);
         return;
     };
     let target = format!("127.0.0.1:{adb_port}");
@@ -1616,6 +1628,7 @@ fn ensure_screen_stay_awake(adb_port: u16, stop: &AtomicBool) {
             .ok()
             .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
         if booted {
+            sink.set_guest_ready(true);
             let cur = Command::new(&adb)
                 .args([
                     "-s",
@@ -1651,6 +1664,9 @@ fn ensure_screen_stay_awake(adb_port: u16, stop: &AtomicBool) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    if !stop.load(Ordering::Acquire) && sink.frame_count() > 0 {
+        sink.set_guest_ready(true);
     }
 }
 

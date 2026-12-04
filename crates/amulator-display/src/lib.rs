@@ -363,6 +363,7 @@ pub struct WindowDisplaySink {
     iosurface_frames: AtomicU64,
     xrgb_frames: AtomicU64,
     debug_overlay: AtomicBool,
+    guest_ready: AtomicBool,
     status_banner: Mutex<Option<(String, Instant)>>,
     install_state: Mutex<Option<InstallState>>,
     proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
@@ -405,10 +406,23 @@ impl WindowDisplaySink {
             iosurface_frames: AtomicU64::new(0),
             xrgb_frames: AtomicU64::new(0),
             debug_overlay: AtomicBool::new(false),
+            guest_ready: AtomicBool::new(false),
             status_banner: Mutex::new(None),
             install_state: Mutex::new(None),
             proxy: Mutex::new(None),
         })
+    }
+
+    pub fn set_guest_ready(&self, ready: bool) {
+        if self.guest_ready.swap(ready, Ordering::Release) != ready {
+            if let Some(ref p) = *self.proxy.lock().unwrap() {
+                let _ = p.send_event(UserEvent::Redraw);
+            }
+        }
+    }
+
+    pub fn is_guest_ready(&self) -> bool {
+        self.guest_ready.load(Ordering::Acquire)
     }
 
     pub fn set_status_banner(&self, msg: impl Into<String>) {
@@ -1147,7 +1161,7 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl App {
     fn draw_frame(&mut self) {
-        let ready = self.sink.frame_count() > 0;
+        let ready = self.sink.is_guest_ready();
         #[cfg(target_os = "macos")]
         if let Some(ref mut tb) = self.toolbar {
             tb.set_guest_ready(ready);

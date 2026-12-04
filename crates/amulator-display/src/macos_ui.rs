@@ -12,11 +12,11 @@ use crate::svg_icons::{make_template_icon, IconId};
 use crate::{EmulatorSettings, UserEvent};
 
 const TOOLBAR_W: f64 = 48.0;
-const BTN_SIZE: f64 = 36.0;
-const BTN_GAP: f64 = 8.0;
-const GROUP_GAP: f64 = 16.0;
-const PAD_X: f64 = 6.0;
-const PAD_Y: f64 = 10.0;
+const BTN_SIZE: f64 = 30.0;
+const BTN_GAP: f64 = 4.0;
+const GROUP_GAP: f64 = 10.0;
+const PAD_X: f64 = 9.0;
+const PAD_Y: f64 = 8.0;
 const DIV_H: f64 = 1.0;
 
 const NS_WINDOW_STYLE_NONACTIVATING_PANEL: usize = 1 << 7;
