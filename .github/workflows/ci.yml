@@ -64,12 +64,12 @@ jobs:
         run: cargo build --workspace
 
       - name: Unit tests
-        # Note: Hosted macOS runners do not expose Hypervisor.framework (kern.hv_support=0).
-        # Run `./scripts/run-hvf-tests.sh` locally on a Mac Intel host for HVF guest tests.
+        # Note: Hosted macOS runners do not expose Hypervisor.framework (kern.hv_support=0)
+        # or a Metal/OpenGL GPU for virglrenderer_init. Run full tests + `./scripts/run-hvf-tests.sh` locally.
         env:
           VIRGLRENDERER_LIB_DIR: /usr/local/opt/virglrenderer/lib
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/angle-dist:/usr/local/opt/virglrenderer/lib
-        run: cargo test --workspace --lib
+        run: cargo test --workspace --lib -- --skip virgl_
 
       - name: cargo-deny (licenses & advisories)
         uses: EmbarkStudios/cargo-deny-action@v2
