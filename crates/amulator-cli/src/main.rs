@@ -1286,13 +1286,46 @@ fn run_boot(args: BootArgs) -> Result<()> {
                 std::thread::spawn(move || handle_clipboard_paste(adb_port, &b));
             }
             DisplayInputEvent::Power => {
-                std::thread::spawn(move || send_adb_keyevent(adb_port, "26", false));
+                let tx = input_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(DisplayInputEvent::Key {
+                        keycode: 116, // KEY_POWER
+                        pressed: true,
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let _ = tx.send(DisplayInputEvent::Key {
+                        keycode: 116,
+                        pressed: false,
+                    });
+                });
             }
             DisplayInputEvent::PowerLongPress => {
-                std::thread::spawn(move || send_adb_keyevent(adb_port, "26", true));
+                let tx = input_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(DisplayInputEvent::Key {
+                        keycode: 116, // KEY_POWER long-press
+                        pressed: true,
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(750));
+                    let _ = tx.send(DisplayInputEvent::Key {
+                        keycode: 116,
+                        pressed: false,
+                    });
+                });
             }
             DisplayInputEvent::Recents => {
-                std::thread::spawn(move || send_adb_keyevent(adb_port, "KEYCODE_APP_SWITCH", false));
+                let tx = input_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(DisplayInputEvent::Key {
+                        keycode: 580, // KEY_APPSELECT (Recents)
+                        pressed: true,
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let _ = tx.send(DisplayInputEvent::Key {
+                        keycode: 580,
+                        pressed: false,
+                    });
+                });
             }
             DisplayInputEvent::DropFile(path) => {
                 let b = banner_sink.clone();
@@ -1662,21 +1695,6 @@ where
         out.push("--mic".into());
     }
     out
-}
-
-fn send_adb_keyevent(adb_port: u16, keycode: &str, longpress: bool) {
-    let Some(adb) = find_adb_binary() else {
-        return;
-    };
-    let target = format!("127.0.0.1:{adb_port}");
-    let _ = Command::new(&adb).args(["connect", &target]).output();
-    let mut cmd = Command::new(&adb);
-    cmd.args(["-s", &target, "shell", "input", "keyevent"]);
-    if longpress {
-        cmd.arg("--longpress");
-    }
-    cmd.arg(keycode);
-    let _ = cmd.output();
 }
 
 fn handle_clipboard_paste(adb_port: u16, sink: &WindowDisplaySink) {

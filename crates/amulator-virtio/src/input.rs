@@ -217,9 +217,12 @@ impl VirtioDevice for VirtioInput {
                 cfg[8..8 + name.len()].copy_from_slice(name);
             }
             (0x11, 1, InputKind::Keyboard) => {
-                // EV_KEY bitmap: keys 1..=120
-                cfg[2] = 16;
+                // EV_KEY bitmap: keys 0..=127 plus Android hardware keys (MENU=139, BACK=158, HOMEPAGE=172, APPSELECT=580)
+                cfg[2] = 73;
                 cfg[8..24].fill(0xff);
+                for code in [139usize, 158, 172, 580] {
+                    cfg[8 + (code / 8)] |= 1 << (code % 8);
+                }
             }
             (0x10, 0, InputKind::Tablet | InputKind::MultiTouch) => {
                 // VIRTIO_INPUT_CFG_PROP_BITS: INPUT_PROP_DIRECT (bit 1 = 0x02)

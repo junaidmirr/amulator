@@ -155,10 +155,10 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
             let _ = st.proxy.send_event(UserEvent::Rotate(true));
         }
         7 => {
-            let _ = st.proxy.send_event(UserEvent::KeyTap(1)); // KEY_ESC (Back)
+            let _ = st.proxy.send_event(UserEvent::KeyTap(158)); // KEY_BACK
         }
         8 => {
-            let _ = st.proxy.send_event(UserEvent::KeyTap(102)); // KEY_HOME
+            let _ = st.proxy.send_event(UserEvent::KeyTap(172)); // KEY_HOMEPAGE
         }
         9 => {
             let _ = st.proxy.send_event(UserEvent::Recents);
