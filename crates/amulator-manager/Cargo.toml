@@ -1,0 +1,16 @@
+[package]
+name = "amulator-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "amulator-manager"
+path = "src/main.rs"
+
+[dependencies]
+amulator-manager-core.workspace = true
+anyhow.workspace = true
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"

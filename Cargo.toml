@@ -11,6 +11,7 @@ members = [
     "crates/amulator-vmm",
     "crates/amulator-cli",
     "crates/amulator-manager-core",
+    "crates/amulator-manager",
 ]
 
 [workspace.package]
