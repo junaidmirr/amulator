@@ -8,6 +8,7 @@ use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 mod macos_ui;
+mod svg_icons;
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
