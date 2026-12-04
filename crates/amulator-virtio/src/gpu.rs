@@ -738,7 +738,7 @@ impl VirtioGpu {
                     let is_bgra = res.format <= 4;
                     self.xrgb_scratch.clear();
                     self.xrgb_scratch.reserve(res.pixels.len() / 4);
-                    for px in res.pixels.chunks_exact(4) {
+                    for px in res.pixels.as_chunks::<4>().0 {
                         let xrgb = if is_bgra {
                             (u32::from(px[2]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[0])
                         } else {
@@ -1057,7 +1057,7 @@ impl VirtioDevice for VirtioGpu {
                 let is_bgra = res.format <= 4;
                 self.xrgb_scratch.clear();
                 self.xrgb_scratch.reserve(res.pixels.len() / 4);
-                for px in res.pixels.chunks_exact(4) {
+                for px in res.pixels.as_chunks::<4>().0 {
                     let xrgb = if is_bgra {
                         (u32::from(px[2]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[0])
                     } else {

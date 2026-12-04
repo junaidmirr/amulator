@@ -1361,8 +1361,10 @@ impl RenderState {
         }
         // Copy into `Vec<u32>` so buffer is guaranteed 4-byte aligned.
         let mut dwords: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         // SAFETY: `dwords` is 4-byte aligned and `ctx_id` exists in `self.contexts`.
         let rc = unsafe {
@@ -1443,7 +1445,9 @@ impl RenderState {
         }
         let is_bgra = res.format <= 4;
         let pixels = buf
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| {
                 if is_bgra {
                     (u32::from(px[2]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[0])

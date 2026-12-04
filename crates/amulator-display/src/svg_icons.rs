@@ -403,7 +403,7 @@ fn parse_svg_segments(svg: &str, flip_x: bool) -> Vec<Seg> {
                     .filter(|s| !s.is_empty())
                     .filter_map(|s| s.parse::<f64>().ok())
                     .collect();
-                for (i, pair) in nums.chunks_exact(2).enumerate() {
+                for (i, pair) in nums.as_chunks::<2>().0.iter().enumerate() {
                     if i == 0 {
                         segs.push(Seg::Move(pair[0], pair[1]));
                     } else {

@@ -120,7 +120,7 @@ fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = (chunk[0] as char).to_digit(16)? as u8;
         let lo = (chunk[1] as char).to_digit(16)? as u8;
         out[i] = (hi << 4) | lo;
@@ -224,7 +224,7 @@ pub fn clone_or_copy_disk(src: &Path, dst: &Path) -> SnapResult<()> {
 }
 
 fn is_zero_page(page: &[u8]) -> bool {
-    page.chunks_exact(8).all(|c| c == [0u8; 8])
+    page.as_chunks::<8>().0.iter().all(|c| *c == [0u8; 8])
 }
 
 /// Locates `(region_ptr, offset_within_region)` for a concatenated logical PFN.
@@ -414,8 +414,8 @@ fn parse_and_validate_ram_header(
     }
     let mut pfns = Vec::with_capacity(nonzero_pages);
     let mut prev: Option<u64> = None;
-    for chunk in index_slice.chunks_exact(8) {
-        let pfn = u64::from_le_bytes(chunk.try_into().unwrap());
+    for chunk in index_slice.as_chunks::<8>().0 {
+        let pfn = u64::from_le_bytes(*chunk);
         if pfn >= total_pages {
             return Err(SnapshotError::InvalidBounds("PFN out of RAM bounds"));
         }
