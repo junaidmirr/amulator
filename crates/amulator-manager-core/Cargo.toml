@@ -1,0 +1,12 @@
+[package]
+name = "amulator-manager-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde = { version = "1", features = ["derive"] }
+thiserror.workspace = true
+toml = "0.8"

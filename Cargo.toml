@@ -10,6 +10,7 @@ members = [
     "crates/amulator-audio",
     "crates/amulator-vmm",
     "crates/amulator-cli",
+    "crates/amulator-manager-core",
 ]
 
 [workspace.package]

@@ -1,0 +1,145 @@
+# Amulator device profile catalog (identity & display geometry only, not hardware).
+
+[[profiles]]
+id = "pixel-3"
+brand = "google"
+model = "Pixel 3"
+resolution = "1080x2160"
+dpi = 440
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "Google"
+device = "blueline"
+name = "blueline"
+
+[[profiles]]
+id = "pixel-3-xl"
+brand = "google"
+model = "Pixel 3 XL"
+resolution = "1440x2960"
+dpi = 523
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "Google"
+device = "crosshatch"
+name = "crosshatch"
+
+[[profiles]]
+id = "pixel-4a"
+brand = "google"
+model = "Pixel 4a"
+resolution = "1080x2340"
+dpi = 443
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "Google"
+device = "sunfish"
+name = "sunfish"
+
+[[profiles]]
+id = "pixel-7"
+brand = "google"
+model = "Pixel 7"
+resolution = "1080x2400"
+dpi = 416
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "Google"
+device = "panther"
+name = "panther"
+
+[[profiles]]
+id = "pixel-8-pro"
+brand = "google"
+model = "Pixel 8 Pro"
+resolution = "1344x2992"
+dpi = 489
+default_ram = "6G"
+default_cpus = 4
+manufacturer = "Google"
+device = "husky"
+name = "husky"
+
+[[profiles]]
+id = "pixel-9"
+brand = "google"
+model = "Pixel 9"
+resolution = "1080x2424"
+dpi = 422
+default_ram = "6G"
+default_cpus = 4
+manufacturer = "Google"
+device = "tokay"
+name = "tokay"
+
+[[profiles]]
+id = "galaxy-s21"
+brand = "samsung"
+model = "SM-G991B"
+resolution = "1080x2400"
+dpi = 421
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "samsung"
+device = "o1s"
+name = "o1sxxx"
+
+[[profiles]]
+id = "galaxy-s23"
+brand = "samsung"
+model = "SM-S911B"
+resolution = "1080x2340"
+dpi = 425
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "samsung"
+device = "dm1q"
+name = "dm1qxxx"
+
+[[profiles]]
+id = "galaxy-s24-ultra"
+brand = "samsung"
+model = "SM-S928B"
+resolution = "1440x3120"
+dpi = 505
+default_ram = "8G"
+default_cpus = 4
+manufacturer = "samsung"
+device = "e3q"
+name = "e3qxxx"
+
+[[profiles]]
+id = "htc-u12-plus"
+brand = "htc"
+model = "HTC U12+"
+resolution = "1440x2880"
+dpi = 537
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "HTC"
+device = "htc_imedugl"
+name = "imedugl_00401"
+
+[[profiles]]
+id = "generic-phone"
+brand = "Android"
+model = "Amulator Phone"
+resolution = "1080x1920"
+dpi = 420
+default_ram = "2G"
+default_cpus = 4
+manufacturer = "Amulator"
+device = "amulator_phone"
+name = "amulator_phone"
+
+[[profiles]]
+id = "generic-tablet"
+brand = "Android"
+model = "Amulator Tablet"
+resolution = "1920x1080"
+dpi = 240
+default_ram = "4G"
+default_cpus = 4
+manufacturer = "Amulator"
+device = "amulator_tablet"
+name = "amulator_tablet"
