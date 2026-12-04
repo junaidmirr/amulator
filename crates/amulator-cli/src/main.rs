@@ -163,6 +163,79 @@ enum Commands {
         #[command(subcommand)]
         action: SnapshotAction,
     },
+    /// Manage configured Android device instances.
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+    /// Manage Android image registry and custom x86_64 imports.
+    Image {
+        #[command(subcommand)]
+        action: ImageAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceAction {
+    /// Create a new device instance from a profile and image.
+    Create {
+        name: String,
+        #[arg(long, default_value = "generic-phone")]
+        profile: String,
+        #[arg(long, default_value = "android9")]
+        image: String,
+        #[arg(long)]
+        ram: Option<String>,
+        #[arg(long)]
+        cpus: Option<u8>,
+        #[arg(long, default_value = "virgl")]
+        gpu: String,
+        #[arg(long)]
+        disk_mb: Option<u64>,
+        #[arg(long)]
+        resolution: Option<String>,
+        #[arg(long)]
+        dpi: Option<u32>,
+        #[arg(long, default_value = "")]
+        cmdline: String,
+    },
+    /// List configured devices and their runtime status.
+    List,
+    /// Start a device instance as a background child process.
+    Start {
+        id: String,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
+    /// Stop a running device instance.
+    Stop { id: String },
+    /// Delete a stopped device instance.
+    Delete { id: String },
+    /// Clone a stopped device instance.
+    Clone { id: String, new_name: String },
+    /// Save a snapshot of a running device instance.
+    Snapshot {
+        id: String,
+        name: String,
+        #[arg(long)]
+        zstd: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageAction {
+    /// List registered Android images.
+    List,
+    /// Import an x86_64 ISO or folder (kernel + initrd + system image).
+    Import {
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Delete a custom image or clear downloaded files for a known image.
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -221,6 +294,8 @@ fn main() -> Result<()> {
         Commands::Boot(args) => run_boot(*args),
         Commands::Run(args) => run_android(*args),
         Commands::Snapshot { action } => run_snapshot(action),
+        Commands::Device { action } => run_device_cmd(action),
+        Commands::Image { action } => run_image_cmd(action),
     }
 }
 
@@ -297,6 +372,173 @@ fn run_snapshot(action: SnapshotAction) -> Result<()> {
                 bail!("snapshot save failed: {err}");
             }
             println!("{reply}");
+            Ok(())
+        }
+    }
+}
+
+fn manager_paths_from_env() -> amulator_manager_core::ManagerPaths {
+    if let Some(root) = std::env::var_os("AMULATOR_HOME") {
+        amulator_manager_core::ManagerPaths::with_root(root)
+    } else {
+        amulator_manager_core::ManagerPaths::default_macos()
+    }
+}
+
+fn run_device_cmd(action: DeviceAction) -> Result<()> {
+    use amulator_manager_core::{
+        snapshot_device, start_device, stop_device, validate_device_with_image,
+        CreateDeviceRequest, DeviceManager, DeviceStatus, ImageRegistry, ProfileCatalog,
+    };
+    let paths = manager_paths_from_env();
+    match action {
+        DeviceAction::Create {
+            name,
+            profile,
+            image,
+            ram,
+            cpus,
+            gpu,
+            disk_mb,
+            resolution,
+            dpi,
+            cmdline,
+        } => {
+            let catalog = ProfileCatalog::load_or_seed(&paths)?;
+            let prof = catalog
+                .find(&profile)
+                .ok_or_else(|| anyhow::anyhow!("unknown profile '{profile}'"))?;
+            let img = ImageRegistry::get(&paths, &image)?;
+            let default_disk = if img.id == "bliss" { 8192 } else { 4096 };
+            let dev = DeviceManager::create(
+                &paths,
+                prof,
+                CreateDeviceRequest {
+                    name,
+                    profile_id: prof.id.clone(),
+                    image_id: img.id.clone(),
+                    resolution,
+                    dpi,
+                    ram,
+                    cpus,
+                    gpu_mode: gpu,
+                    data_disk_size_mb: disk_mb.unwrap_or(default_disk),
+                    extra_cmdline: cmdline,
+                    port_forwards: Vec::new(),
+                },
+            )?;
+            if let Err(e) = validate_device_with_image(&dev, &img) {
+                let _ = DeviceManager::delete(&paths, &dev.id);
+                return Err(e);
+            }
+            println!(
+                "Created device '{}' (id={}, profile={}, image={}, {} @ {}dpi, {} RAM, {} vCPUs, {})",
+                dev.name, dev.id, dev.profile_id, dev.image_id, dev.resolution, dev.dpi, dev.ram, dev.cpus, dev.gpu_mode
+            );
+            Ok(())
+        }
+        DeviceAction::List => {
+            let devs = DeviceManager::list(&paths)?;
+            if devs.is_empty() {
+                println!("No devices configured under {}", paths.devices_dir().display());
+                return Ok(());
+            }
+            for d in devs {
+                let st = match DeviceManager::status(&paths, &d.id) {
+                    DeviceStatus::Stopped => "stopped".to_string(),
+                    DeviceStatus::Booting { pid } => format!("booting (pid {pid})"),
+                    DeviceStatus::Running { pid } => format!("running (pid {pid})"),
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}@{}\t{}\t{}",
+                    d.id, d.name, st, d.image_id, d.resolution, d.dpi, d.ram, d.gpu_mode
+                );
+            }
+            Ok(())
+        }
+        DeviceAction::Start {
+            id,
+            headless,
+            snapshot,
+        } => {
+            let pid = start_device(&paths, &id, headless, snapshot.as_deref())?;
+            println!("Started device '{id}' (pid {pid})");
+            Ok(())
+        }
+        DeviceAction::Stop { id } => {
+            stop_device(&paths, &id)?;
+            println!("Stopped device '{id}'");
+            Ok(())
+        }
+        DeviceAction::Delete { id } => {
+            DeviceManager::delete(&paths, &id)?;
+            println!("Deleted device '{id}'");
+            Ok(())
+        }
+        DeviceAction::Clone { id, new_name } => {
+            let cloned = DeviceManager::clone_device(&paths, &id, &new_name)?;
+            println!("Cloned '{id}' -> '{}' (id={})", cloned.name, cloned.id);
+            Ok(())
+        }
+        DeviceAction::Snapshot { id, name, zstd } => {
+            let reply = snapshot_device(&paths, &id, &name, zstd)?;
+            println!("{reply}");
+            Ok(())
+        }
+    }
+}
+
+fn run_image_cmd(action: ImageAction) -> Result<()> {
+    use amulator_manager_core::ImageRegistry;
+    use std::sync::atomic::AtomicBool;
+    let paths = manager_paths_from_env();
+    match action {
+        ImageAction::List => {
+            for img in ImageRegistry::list(&paths)? {
+                let ready = if ImageRegistry::is_ready(&paths, &img) {
+                    "ready"
+                } else {
+                    "not-downloaded"
+                };
+                println!(
+                    "{}\t{}\tAndroid {}\t{}\t{}",
+                    img.id,
+                    img.name,
+                    img.android_version,
+                    ready,
+                    if img.experimental {
+                        "experimental"
+                    } else {
+                        "stable"
+                    }
+                );
+            }
+            Ok(())
+        }
+        ImageAction::Import { path, name } => {
+            let cancel = AtomicBool::new(false);
+            let img = ImageRegistry::import_from_path(
+                &paths,
+                &path,
+                name.as_deref(),
+                &cancel,
+                |stage, done, total| {
+                    if total > 0 {
+                        eprintln!("[import] {stage} ({done}/{total} bytes)");
+                    } else {
+                        eprintln!("[import] {stage}");
+                    }
+                },
+            )?;
+            println!(
+                "Imported '{}' (id={}, arch={}, version={}, sha256={})",
+                img.name, img.id, img.arch, img.android_version, img.sha256
+            );
+            Ok(())
+        }
+        ImageAction::Delete { id } => {
+            ImageRegistry::delete(&paths, &id)?;
+            println!("Removed image '{id}'");
             Ok(())
         }
     }

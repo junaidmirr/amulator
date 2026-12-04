@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 amulator-display.workspace = true
 amulator-hv.workspace = true
+amulator-manager-core.workspace = true
 amulator-net.workspace = true
 amulator-vmm.workspace = true
 anyhow.workspace = true

@@ -33,3 +33,4 @@ amulator-net = { path = "crates/amulator-net" }
 amulator-virtio = { path = "crates/amulator-virtio" }
 amulator-audio = { path = "crates/amulator-audio" }
 amulator-vmm = { path = "crates/amulator-vmm" }
+amulator-manager-core = { path = "crates/amulator-manager-core" }
