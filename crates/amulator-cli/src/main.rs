@@ -607,11 +607,7 @@ fn run_android(args: RunArgs) -> Result<()> {
     }));
     let scale = args.scale.or(Some(saved.scale));
     let mic = args.mic || saved.mic;
-    let display = if is_bliss {
-        "1080x1920".to_string()
-    } else {
-        saved.display.clone()
-    };
+    let display = saved.display.clone();
 
     let use_restore = !args.cold && args.quick && default_snap.join("state.amsnap").exists();
     let gpu_choice = match args.gpu {
@@ -1007,6 +1003,13 @@ fn run_boot(args: BootArgs) -> Result<()> {
             res
         })?;
 
+    let adb_port = adb_host_port(&args.forwards);
+    let stop_boot_tweak = Arc::new(AtomicBool::new(false));
+    let tweak_stop = stop_boot_tweak.clone();
+    let boot_tweak_handle = std::thread::spawn(move || {
+        ensure_screen_stay_awake(adb_port, &tweak_stop);
+    });
+
     let banner_sink = sink.clone();
     let restart_requested = Arc::new(AtomicBool::new(false));
     let restart_flag = restart_requested.clone();
@@ -1038,17 +1041,20 @@ fn run_boot(args: BootArgs) -> Result<()> {
         move |ev| match ev {
             DisplayInputEvent::PasteClipboard => {
                 let b = banner_sink.clone();
-                std::thread::spawn(move || handle_clipboard_paste(&b));
+                std::thread::spawn(move || handle_clipboard_paste(adb_port, &b));
             }
             DisplayInputEvent::Power => {
-                std::thread::spawn(|| send_adb_keyevent("26"));
+                std::thread::spawn(move || send_adb_keyevent(adb_port, "26", false));
+            }
+            DisplayInputEvent::PowerLongPress => {
+                std::thread::spawn(move || send_adb_keyevent(adb_port, "26", true));
             }
             DisplayInputEvent::Recents => {
-                std::thread::spawn(|| send_adb_keyevent("KEYCODE_APP_SWITCH"));
+                std::thread::spawn(move || send_adb_keyevent(adb_port, "KEYCODE_APP_SWITCH", false));
             }
             DisplayInputEvent::DropFile(path) => {
                 let b = banner_sink.clone();
-                std::thread::spawn(move || handle_dropped_file(&path, &b));
+                std::thread::spawn(move || handle_dropped_file(adb_port, &path, &b));
             }
             DisplayInputEvent::SaveSettings(_) => {}
             DisplayInputEvent::RestartEmulator => {
@@ -1067,6 +1073,9 @@ fn run_boot(args: BootArgs) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("display window error: {e}"))?;
 
+    stop_boot_tweak.store(true, Ordering::Release);
+    let _ = boot_tweak_handle.join();
+
     if let Ok(Ok(stats)) = vmm_handle.join() {
         println!(
             "\nVM stopped ({:?}) after {} exits (frames={}, iosurface={}, xrgb={}).",
@@ -1080,7 +1089,9 @@ fn run_boot(args: BootArgs) -> Result<()> {
     if restart_requested.load(Ordering::Acquire) {
         if let Ok(exe) = std::env::current_exe() {
             use std::os::unix::process::CommandExt;
-            let err = Command::new(exe).args(std::env::args_os().skip(1)).exec();
+            let saved = EmulatorSettings::load_or_default();
+            let next_args = rewrite_restart_args(std::env::args_os().skip(1), &saved);
+            let err = Command::new(exe).args(next_args).exec();
             eprintln!("[amulator] restart failed: {err}");
         }
     }
@@ -1267,26 +1278,166 @@ fn escape_adb_input_text(raw: &str) -> String {
     out
 }
 
-fn send_adb_keyevent(keycode: &str) {
+fn adb_host_port(forwards: &[String]) -> u16 {
+    for fwd in forwards {
+        if let Some(rest) = fwd.strip_prefix("tcp:") {
+            if let Some((host, guest)) = rest.split_once("-:") {
+                if guest.trim() == "5555" {
+                    if let Ok(port) = host.trim().parse::<u16>() {
+                        return port;
+                    }
+                }
+            }
+        }
+    }
+    5555
+}
+
+fn ensure_screen_stay_awake(adb_port: u16, stop: &AtomicBool) {
     let Some(adb) = find_adb_binary() else {
         return;
     };
-    let _ = Command::new(&adb)
-        .args(["connect", "127.0.0.1:5555"])
-        .output();
-    let _ = Command::new(&adb)
-        .args([
-            "-s",
-            "127.0.0.1:5555",
-            "shell",
-            "input",
-            "keyevent",
-            keycode,
-        ])
-        .output();
+    let target = format!("127.0.0.1:{adb_port}");
+    let t0 = std::time::Instant::now();
+    while !stop.load(Ordering::Acquire) && t0.elapsed().as_secs() < 90 {
+        let _ = Command::new(&adb).args(["connect", &target]).output();
+        let booted = Command::new(&adb)
+            .args(["-s", &target, "shell", "getprop", "sys.boot_completed"])
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
+        if booted {
+            let cur = Command::new(&adb)
+                .args([
+                    "-s",
+                    &target,
+                    "shell",
+                    "settings",
+                    "get",
+                    "system",
+                    "screen_off_timeout",
+                ])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                });
+            if cur.is_none_or(|ms| ms <= 60_000) {
+                let _ = Command::new(&adb)
+                    .args([
+                        "-s",
+                        &target,
+                        "shell",
+                        "settings",
+                        "put",
+                        "system",
+                        "screen_off_timeout",
+                        "1800000",
+                    ])
+                    .output();
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
-fn handle_clipboard_paste(sink: &WindowDisplaySink) {
+fn rewrite_restart_args<I>(args: I, saved: &EmulatorSettings) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let raw: Vec<String> = args
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(raw.len() + 2);
+    let mut i = 0;
+    let hwaccel = if saved.gpu == "software" { 0 } else { 1 };
+    let mut has_mic = false;
+    while i < raw.len() {
+        let arg = &raw[i];
+        let next = raw.get(i + 1).map(String::as_str);
+        match (arg.as_str(), next) {
+            ("--display", Some(_)) => {
+                out.push("--display".into());
+                out.push(saved.display.clone().into());
+                i += 2;
+            }
+            ("--gpu", Some(_)) => {
+                out.push("--gpu".into());
+                out.push(saved.gpu.clone().into());
+                i += 2;
+            }
+            ("--cpus", Some(_)) => {
+                out.push("--cpus".into());
+                out.push(saved.cpus.to_string().into());
+                i += 2;
+            }
+            ("--ram", Some(_)) => {
+                out.push("--ram".into());
+                out.push(saved.ram.clone().into());
+                i += 2;
+            }
+            ("--scale", Some(_)) => {
+                out.push("--scale".into());
+                out.push(format!("{:.2}", saved.scale).into());
+                i += 2;
+            }
+            ("--mic", _) => {
+                has_mic = true;
+                if saved.mic {
+                    out.push("--mic".into());
+                }
+                i += 1;
+            }
+            ("--cmdline", Some(cmd)) => {
+                let updated: Vec<String> = cmd
+                    .split_whitespace()
+                    .map(|tok| {
+                        if tok.starts_with("video=") {
+                            format!("video={}", saved.display)
+                        } else if tok.starts_with("HWACCEL=") {
+                            format!("HWACCEL={hwaccel}")
+                        } else {
+                            tok.to_string()
+                        }
+                    })
+                    .collect();
+                out.push("--cmdline".into());
+                out.push(updated.join(" ").into());
+                i += 2;
+            }
+            _ => {
+                out.push(arg.into());
+                i += 1;
+            }
+        }
+    }
+    if saved.mic && !has_mic {
+        out.push("--mic".into());
+    }
+    out
+}
+
+fn send_adb_keyevent(adb_port: u16, keycode: &str, longpress: bool) {
+    let Some(adb) = find_adb_binary() else {
+        return;
+    };
+    let target = format!("127.0.0.1:{adb_port}");
+    let _ = Command::new(&adb).args(["connect", &target]).output();
+    let mut cmd = Command::new(&adb);
+    cmd.args(["-s", &target, "shell", "input", "keyevent"]);
+    if longpress {
+        cmd.arg("--longpress");
+    }
+    cmd.arg(keycode);
+    let _ = cmd.output();
+}
+
+fn handle_clipboard_paste(adb_port: u16, sink: &WindowDisplaySink) {
     let Some(adb) = find_adb_binary() else {
         sink.set_status_banner("Paste failed: adb not found");
         return;
@@ -1301,12 +1452,11 @@ fn handle_clipboard_paste(sink: &WindowDisplaySink) {
         sink.set_status_banner("Clipboard empty (ASCII only)");
         return;
     }
-    let _ = Command::new(&adb)
-        .args(["connect", "127.0.0.1:5555"])
-        .output();
+    let target = format!("127.0.0.1:{adb_port}");
+    let _ = Command::new(&adb).args(["connect", &target]).output();
     let cmd = format!("input text '{escaped}'");
     match Command::new(&adb)
-        .args(["-s", "127.0.0.1:5555", "shell", &cmd])
+        .args(["-s", &target, "shell", &cmd])
         .output()
     {
         Ok(o) if o.status.success() => sink.set_status_banner("Clipboard pasted"),
@@ -1319,7 +1469,7 @@ fn handle_clipboard_paste(sink: &WindowDisplaySink) {
     }
 }
 
-fn handle_dropped_file(path: &std::path::Path, sink: &WindowDisplaySink) {
+fn handle_dropped_file(adb_port: u16, path: &std::path::Path, sink: &WindowDisplaySink) {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     if !is_apk_file(path) {
         sink.set_install_error(&format!("Rejected non-APK: {name}"));
@@ -1330,11 +1480,10 @@ fn handle_dropped_file(path: &std::path::Path, sink: &WindowDisplaySink) {
         return;
     };
     sink.set_install_installing(name);
-    let _ = Command::new(&adb)
-        .args(["connect", "127.0.0.1:5555"])
-        .output();
+    let target = format!("127.0.0.1:{adb_port}");
+    let _ = Command::new(&adb).args(["connect", &target]).output();
     match Command::new(&adb)
-        .args(["-s", "127.0.0.1:5555", "install", "-r"])
+        .args(["-s", &target, "install", "-r"])
         .arg(path)
         .output()
     {
@@ -1379,5 +1528,48 @@ mod tests {
         assert!(!is_apk_file(&dir));
         let _ = std::fs::remove_file(&txt);
         let _ = std::fs::remove_file(&apk);
+    }
+
+    #[test]
+    fn rewrite_restart_args_updates_display_and_cmdline() {
+        assert_eq!(adb_host_port(&["tcp:5557-:5555".into()]), 5557);
+        assert_eq!(adb_host_port(&[]), 5555);
+        let saved = EmulatorSettings {
+            gpu: "software".into(),
+            display: "1920x1080".into(),
+            scale: 0.75,
+            cpus: 4,
+            ram: "4G".into(),
+            mic: true,
+        };
+        let orig: Vec<std::ffi::OsString> = [
+            "boot",
+            "--display",
+            "1080x1920",
+            "--gpu",
+            "virgl",
+            "--cmdline",
+            "SRC=/ video=1080x1920 HWACCEL=1 quiet",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        let out: Vec<String> = rewrite_restart_args(orig, &saved)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            out,
+            vec![
+                "boot",
+                "--display",
+                "1920x1080",
+                "--gpu",
+                "software",
+                "--cmdline",
+                "SRC=/ video=1920x1080 HWACCEL=0 quiet",
+                "--mic",
+            ]
+        );
     }
 }

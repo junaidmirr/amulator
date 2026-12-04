@@ -9,6 +9,10 @@ SIZE_MB="${2:-2048}"
 
 if command -v mke2fs >/dev/null 2>&1; then
     MKE2FS="mke2fs"
+elif [[ -x "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs" ]]; then
+    MKE2FS="/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
+elif [[ -x "/usr/local/opt/e2fsprogs/sbin/mke2fs" ]]; then
+    MKE2FS="/usr/local/opt/e2fsprogs/sbin/mke2fs"
 elif command -v brew >/dev/null 2>&1 && [[ -x "$(brew --prefix e2fsprogs)/sbin/mke2fs" ]]; then
     MKE2FS="$(brew --prefix e2fsprogs)/sbin/mke2fs"
 else

@@ -77,6 +77,7 @@ extern "C" {
 struct UiShared {
     proxy: EventLoopProxy<UserEvent>,
     muted: bool,
+    power_long_fired: bool,
     mute_btn: usize,
     settings_win: usize,
     gpu_popup: usize,
@@ -85,6 +86,9 @@ struct UiShared {
     cpu_popup: usize,
     ram_popup: usize,
     mic_check: usize,
+    apply_btn: usize,
+    restart_btn: usize,
+    orig_settings: EmulatorSettings,
 }
 
 static UI_STATE: OnceLock<Mutex<Option<UiShared>>> = OnceLock::new();
@@ -111,7 +115,25 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
     };
     match tag {
         1 => {
-            let _ = st.proxy.send_event(UserEvent::Power);
+            // NSEventType: 1 = LeftMouseDown, 2 = LeftMouseUp, 16 = Periodic (held >= 0.55s)
+            let ev_type = unsafe { current_event_type() };
+            match ev_type {
+                1 => {
+                    st.power_long_fired = false;
+                }
+                16 => {
+                    if !st.power_long_fired {
+                        st.power_long_fired = true;
+                        let _ = st.proxy.send_event(UserEvent::PowerLongPress);
+                    }
+                }
+                _ => {
+                    if !st.power_long_fired {
+                        let _ = st.proxy.send_event(UserEvent::Power);
+                    }
+                    st.power_long_fired = false;
+                }
+            }
         }
         2 => {
             st.muted = !st.muted;
@@ -146,6 +168,7 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
         }
         11 => {
             // Toggle settings panel visibility.
+            sync_settings_buttons(st);
             let win = st.settings_win as *mut c_void;
             if !win.is_null() {
                 // SAFETY: `settings_win` is a valid `NSPanel*` on the main thread.
@@ -185,6 +208,10 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
                     );
                 }
             }
+            if tag != 14 {
+                st.orig_settings = new_settings.clone();
+                sync_settings_buttons(st);
+            }
             let ev = if tag == 14 {
                 UserEvent::SaveAndRestart(new_settings)
             } else {
@@ -195,7 +222,26 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
         13 => {
             let _ = st.proxy.send_event(UserEvent::ToggleFullscreen);
         }
+        15 => {
+            sync_settings_buttons(st);
+        }
         _ => {}
+    }
+}
+
+fn sync_settings_buttons(st: &UiShared) {
+    let cur = read_settings_from_controls(st);
+    let orig = &st.orig_settings;
+    let scale_changed = (cur.scale - orig.scale).abs() > 0.01;
+    let restart_changed = cur.gpu != orig.gpu
+        || cur.display != orig.display
+        || cur.cpus != orig.cpus
+        || cur.ram != orig.ram
+        || cur.mic != orig.mic;
+    // SAFETY: `apply_btn` and `restart_btn` are live `NSButton*` views on the main thread.
+    unsafe {
+        set_hidden(st.apply_btn as *mut c_void, !scale_changed || restart_changed);
+        set_hidden(st.restart_btn as *mut c_void, !restart_changed);
     }
 }
 
@@ -211,18 +257,30 @@ fn read_settings_from_controls(st: &UiShared) -> EmulatorSettings {
 
         let gpu = if gpu_idx == 1 { "software" } else { "virgl" };
         let display = match res_idx {
+            0 => "1080x1920",
             1 => "720x1280",
             2 => "1920x1080",
             3 => "1280x768",
-            _ => "1080x1920",
+            4 => "1280x720",
+            _ => st.orig_settings.display.as_str(),
         };
         let scale = match scale_idx {
             1 => 0.75,
             2 => 1.0,
             _ => 0.5,
         };
-        let cpus = if cpu_idx == 0 { 2 } else { 4 };
-        let ram = if ram_idx == 1 { "4G" } else { "2G" };
+        let cpus = match cpu_idx {
+            0 => 2,
+            2 => 6,
+            3 => 8,
+            _ => 4,
+        };
+        let ram = match ram_idx {
+            0 => "2G",
+            2 => "6G",
+            3 => "8G",
+            _ => "4G",
+        };
         EmulatorSettings {
             gpu: gpu.to_string(),
             display: display.to_string(),
@@ -249,7 +307,7 @@ impl MacToolbar {
     ) -> Option<Self> {
         let parent_win = ns_window_from_winit(win)?;
         let items: &[(&str, &str, isize)] = &[
-            ("⏻", "Power", 1),
+            ("⏻", "Power (click: sleep/wake, hold: power menu)", 1),
             ("🔊", "Mute / Unmute Audio", 2),
             ("＋", "Volume Up", 3),
             ("－", "Volume Down", 4),
@@ -308,18 +366,49 @@ impl MacToolbar {
                 );
                 if !btn.is_null() {
                     add_subview(content, btn);
+                    if tag == 1 {
+                        // Fire LeftMouseDown (1<<1), LeftMouseUp (1<<2), and Periodic (1<<16) after 0.55s hold.
+                        let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let set_delay: extern "C" fn(*mut c_void, *mut c_void, f32, f32) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let send_on: extern "C" fn(*mut c_void, *mut c_void, usize) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        set_bool(btn, sel_registerName(c"setContinuous:".as_ptr()), 1);
+                        set_delay(
+                            btn,
+                            sel_registerName(c"setPeriodicDelay:interval:".as_ptr()),
+                            0.55,
+                            60.0,
+                        );
+                        send_on(
+                            btn,
+                            sel_registerName(c"sendActionOn:".as_ptr()),
+                            (1 << 1) | (1 << 2) | (1 << 16),
+                        );
+                    }
                     if tag == 2 {
                         mute_btn_ptr = btn;
                     }
                 }
             }
 
-            let (settings_win, gpu_popup, res_popup, scale_popup, cpu_popup, ram_popup, mic_check) =
-                build_settings_panel(settings, target, action_sel);
+            let (
+                settings_win,
+                gpu_popup,
+                res_popup,
+                scale_popup,
+                cpu_popup,
+                ram_popup,
+                mic_check,
+                apply_btn,
+                restart_btn,
+            ) = build_settings_panel(settings, target, action_sel);
 
             *ui_state().lock().unwrap() = Some(UiShared {
                 proxy,
                 muted: false,
+                power_long_fired: false,
                 mute_btn: mute_btn_ptr as usize,
                 settings_win: settings_win as usize,
                 gpu_popup: gpu_popup as usize,
@@ -328,6 +417,9 @@ impl MacToolbar {
                 cpu_popup: cpu_popup as usize,
                 ram_popup: ram_popup as usize,
                 mic_check: mic_check as usize,
+                apply_btn: apply_btn as usize,
+                restart_btn: restart_btn as usize,
+                orig_settings: settings.clone(),
             });
 
             let mut tb = Self {
@@ -674,11 +766,52 @@ unsafe fn checkbox_state(chk: *mut c_void) -> isize {
     get_isize(chk, sel_registerName(c"state".as_ptr()))
 }
 
+unsafe fn current_event_type() -> usize {
+    let nsapp_cls = objc_getClass(c"NSApplication".as_ptr());
+    let get_ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let app = get_ptr(nsapp_cls, sel_registerName(c"sharedApplication".as_ptr()));
+    if app.is_null() {
+        return 0;
+    }
+    let ev = get_ptr(app, sel_registerName(c"currentEvent".as_ptr()));
+    if ev.is_null() {
+        return 0;
+    }
+    let get_usize: extern "C" fn(*mut c_void, *mut c_void) -> usize =
+        std::mem::transmute(objc_msgSend as *const ());
+    get_usize(ev, sel_registerName(c"type".as_ptr()))
+}
+
+unsafe fn set_hidden(view: *mut c_void, hidden: bool) {
+    if view.is_null() {
+        return;
+    }
+    let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+        std::mem::transmute(objc_msgSend as *const ());
+    set_bool(view, sel_registerName(c"setHidden:".as_ptr()), i8::from(hidden));
+}
+
+unsafe fn wire_control_action(ctrl: *mut c_void, target: *mut c_void, action: *mut c_void, tag: isize) {
+    if ctrl.is_null() {
+        return;
+    }
+    let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_isize: extern "C" fn(*mut c_void, *mut c_void, isize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    set_isize(ctrl, sel_registerName(c"setTag:".as_ptr()), tag);
+    set_ptr(ctrl, sel_registerName(c"setTarget:".as_ptr()), target);
+    set_ptr(ctrl, sel_registerName(c"setAction:".as_ptr()), action);
+}
+
 unsafe fn build_settings_panel(
     settings: &EmulatorSettings,
     target: *mut c_void,
     action_sel: *mut c_void,
 ) -> (
+    *mut c_void,
+    *mut c_void,
     *mut c_void,
     *mut c_void,
     *mut c_void,
@@ -699,6 +832,8 @@ unsafe fn build_settings_panel(
     );
     if panel.is_null() {
         return (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -766,11 +901,23 @@ unsafe fn build_settings_panel(
     );
     add_subview(view, gpu_popup);
 
+    let mut res_items: Vec<&str> = vec![
+        "1080x1920 (Phone Portrait)",
+        "720x1280 (Compact Portrait)",
+        "1920x1080 (Tablet Landscape)",
+        "1280x768 (Compact Landscape)",
+        "1280x720 (HD Landscape)",
+    ];
     let res_sel = match settings.display.as_str() {
+        "1080x1920" => 0,
         "720x1280" => 1,
         "1920x1080" => 2,
         "1280x768" => 3,
-        _ => 0,
+        "1280x720" => 4,
+        custom => {
+            res_items.push(custom);
+            5
+        }
     };
     let res_popup = make_popup(
         CGRect {
@@ -780,12 +927,7 @@ unsafe fn build_settings_panel(
                 height: 26.0,
             },
         },
-        &[
-            "1080x1920 (Phone Portrait)",
-            "720x1280 (Compact Portrait)",
-            "1920x1080 (Tablet Landscape)",
-            "1280x768 (Compact Landscape)",
-        ],
+        &res_items,
         res_sel,
     );
     add_subview(view, res_popup);
@@ -810,7 +952,12 @@ unsafe fn build_settings_panel(
     );
     add_subview(view, scale_popup);
 
-    let cpu_sel = usize::from(settings.cpus > 2);
+    let cpu_sel = match settings.cpus {
+        2 => 0,
+        6 => 2,
+        8 => 3,
+        _ => 1,
+    };
     let cpu_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 150.0 },
@@ -819,12 +966,17 @@ unsafe fn build_settings_panel(
                 height: 26.0,
             },
         },
-        &["2 vCPUs", "4 vCPUs"],
+        &["2 vCPUs", "4 vCPUs", "6 vCPUs", "8 vCPUs"],
         cpu_sel,
     );
     add_subview(view, cpu_popup);
 
-    let ram_sel = usize::from(settings.ram == "4G");
+    let ram_sel = match settings.ram.as_str() {
+        "2G" => 0,
+        "6G" => 2,
+        "8G" => 3,
+        _ => 1,
+    };
     let ram_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 116.0 },
@@ -833,7 +985,7 @@ unsafe fn build_settings_panel(
                 height: 26.0,
             },
         },
-        &["2G", "4G"],
+        &["2G", "4G", "6G", "8G"],
         ram_sel,
     );
     add_subview(view, ram_popup);
@@ -882,9 +1034,9 @@ unsafe fn build_settings_panel(
 
     let apply_btn = make_button(
         CGRect {
-            origin: CGPoint { x: 84.0, y: 14.0 },
+            origin: CGPoint { x: 110.0, y: 14.0 },
             size: CGSize {
-                width: 118.0,
+                width: 140.0,
                 height: 30.0,
             },
         },
@@ -895,14 +1047,15 @@ unsafe fn build_settings_panel(
         action_sel,
     );
     if !apply_btn.is_null() {
+        set_hidden(apply_btn, true);
         add_subview(view, apply_btn);
     }
 
     let restart_btn = make_button(
         CGRect {
-            origin: CGPoint { x: 210.0, y: 14.0 },
+            origin: CGPoint { x: 110.0, y: 14.0 },
             size: CGSize {
-                width: 130.0,
+                width: 140.0,
                 height: 30.0,
             },
         },
@@ -913,7 +1066,12 @@ unsafe fn build_settings_panel(
         action_sel,
     );
     if !restart_btn.is_null() {
+        set_hidden(restart_btn, true);
         add_subview(view, restart_btn);
+    }
+
+    for ctrl in [gpu_popup, res_popup, scale_popup, cpu_popup, ram_popup, mic_check] {
+        wire_control_action(ctrl, target, action_sel, 15);
     }
 
     (
@@ -924,5 +1082,7 @@ unsafe fn build_settings_panel(
         cpu_popup,
         ram_popup,
         mic_check,
+        apply_btn,
+        restart_btn,
     )
 }

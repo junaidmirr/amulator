@@ -55,6 +55,7 @@ pub enum DisplayInputEvent {
         clockwise: bool,
     },
     Power,
+    PowerLongPress,
     ToggleMute,
     Recents,
     PasteClipboard,
@@ -111,7 +112,12 @@ impl EmulatorSettings {
             let v = v.trim();
             match k.trim() {
                 "gpu" if matches!(v, "virgl" | "software") => s.gpu = v.to_string(),
-                "display" if matches!(v, "1080x1920" | "720x1280" | "1920x1080" | "1280x768") => {
+                "display"
+                    if v.split_once('x').is_some_and(|(w, h)| {
+                        w.parse::<u32>().is_ok_and(|n| (1..=4096).contains(&n))
+                            && h.parse::<u32>().is_ok_and(|n| (1..=4096).contains(&n))
+                    }) =>
+                {
                     s.display = v.to_string()
                 }
                 "scale" => {
@@ -226,6 +232,7 @@ pub(crate) enum UserEvent {
     Rotate(bool),
     KeyTap(u16),
     Power,
+    PowerLongPress,
     ToggleMute,
     Recents,
     PasteClipboard,
@@ -585,6 +592,9 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Power => {
                 (self.on_input)(DisplayInputEvent::Power);
             }
+            UserEvent::PowerLongPress => {
+                (self.on_input)(DisplayInputEvent::PowerLongPress);
+            }
             UserEvent::ToggleMute => {
                 (self.on_input)(DisplayInputEvent::ToggleMute);
             }
@@ -653,6 +663,9 @@ impl ApplicationHandler<UserEvent> for App {
                 #[cfg(target_os = "macos")]
                 if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
                     tb.sync_to_window(win);
+                }
+                if let Some(ref win) = self.window {
+                    win.request_redraw();
                 }
             }
             WindowEvent::Moved(_) => {
@@ -1139,6 +1152,13 @@ fn present_nsview_iosurface(
         }
         let sel_wants = sel_registerName(c"setWantsLayer:".as_ptr());
         set_wants_layer(ns_view, sel_wants, 1);
+        let set_isize: extern "C" fn(*mut c_void, *mut c_void, isize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        set_isize(
+            ns_view,
+            sel_registerName(c"setLayerContentsRedrawPolicy:".as_ptr()),
+            0, // NSViewLayerContentsRedrawNever: keep IOSurface layer.contents across resizes
+        );
         let sel_layer = sel_registerName(c"layer".as_ptr());
         let layer = get_layer(ns_view, sel_layer);
         if !layer.is_null() {

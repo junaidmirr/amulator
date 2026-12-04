@@ -386,6 +386,10 @@ fn run_vcpu_loop<V: Vcpu>(
                     || (port == 0xcf9 && (data & 0x06) != 0)
                     || (port == 0x64 && data == 0xfe)
                 {
+                    shutdown.store(true, Ordering::Release);
+                    if let Some(g) = wake_gate {
+                        g.wake();
+                    }
                     return Ok(RunStats {
                         stop_reason: StopReason::Halted,
                         exits,
@@ -813,6 +817,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                                 let _ = &tab_h;
                             }
                             DisplayInputEvent::Power
+                            | DisplayInputEvent::PowerLongPress
                             | DisplayInputEvent::Recents
                             | DisplayInputEvent::PasteClipboard
                             | DisplayInputEvent::DropFile(_)
