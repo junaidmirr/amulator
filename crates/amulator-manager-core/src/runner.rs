@@ -359,23 +359,36 @@ pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
     });
 
     // 3. VirGL / ANGLE Metal libraries
-    let virgl_ok = [
+    let virgl_path = [
+        "target/virglrenderer-dist/lib/libvirglrenderer.1.dylib",
+        "target/virglrenderer-dist/lib/libvirglrenderer.dylib",
         "/opt/homebrew/lib/libvirglrenderer.dylib",
         "/usr/local/lib/libvirglrenderer.dylib",
         "/opt/homebrew/opt/virglrenderer/lib/libvirglrenderer.dylib",
         "/usr/local/opt/virglrenderer/lib/libvirglrenderer.dylib",
     ]
     .iter()
-    .any(|p| Path::new(p).exists());
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+    .or_else(|| {
+        bin.as_ref().and_then(|b| {
+            let out = Command::new("otool").args(["-L"]).arg(b).output().ok()?;
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .find(|p| p.contains("libvirglrenderer"))
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+        })
+    });
     checks.push(DoctorCheck {
         name: "VirGL / ANGLE Metal".into(),
-        ok: virgl_ok,
-        detail: if virgl_ok {
-            "libvirglrenderer.dylib found".into()
-        } else {
-            "libvirglrenderer.dylib not found (3D VirGL unavailable)".into()
-        },
-        fix_hint: "Install virglrenderer / ANGLE Metal via Homebrew.".into(),
+        ok: virgl_path.is_some(),
+        detail: virgl_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "libvirglrenderer not found (3D VirGL unavailable)".into()),
+        fix_hint: "Build virglrenderer/ANGLE or install virglrenderer via Homebrew.".into(),
     });
 
     // 4. mke2fs (e2fsprogs)
