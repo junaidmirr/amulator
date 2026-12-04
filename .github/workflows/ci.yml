@@ -78,4 +78,4 @@ jobs:
       - name: cargo-deny (licenses & advisories)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: check advisories licenses sources
+          arguments: advisories licenses sources
