@@ -927,7 +927,14 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                                 .args(["connect", &target])
                                 .output();
                             if let Ok(out) = std::process::Command::new(&adb_bin)
-                                .args(["-s", &target, "shell", "setprop", "ctl.restart", "surfaceflinger"])
+                                .args([
+                                    "-s",
+                                    &target,
+                                    "shell",
+                                    "setprop",
+                                    "ctl.restart",
+                                    "surfaceflinger",
+                                ])
                                 .output()
                             {
                                 if out.status.success() {
@@ -1536,6 +1543,7 @@ fn save_vm_snapshot(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control_listener_loop(
     sock_path: &Path,
     control: &VmmControl,
@@ -1717,13 +1725,11 @@ fn handle_control_client(
                     Err(e) => format_reply(v, false, &e.to_string()),
                 }
             }
-            ControlCommand::SnapshotRestore { dir } => {
-                format_reply(
-                    v,
-                    false,
-                    &format!("live restore not supported; restart with --restore {dir}"),
-                )
-            }
+            ControlCommand::SnapshotRestore { dir } => format_reply(
+                v,
+                false,
+                &format!("live restore not supported; restart with --restore {dir}"),
+            ),
             ControlCommand::SnapshotList { dir } => {
                 let p = Path::new(&dir);
                 if !p.exists() {

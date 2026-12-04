@@ -153,9 +153,15 @@ fn arc_to_cubics(
 
     let vec_angle = |ux: f64, uy: f64, vx: f64, vy: f64| -> f64 {
         let dot = ux * vx + uy * vy;
-        let len = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt().max(1e-12);
+        let len = ((ux * ux + uy * uy) * (vx * vx + vy * vy))
+            .sqrt()
+            .max(1e-12);
         let ang = (dot / len).clamp(-1.0, 1.0).acos();
-        if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+        if ux * vy - uy * vx < 0.0 {
+            -ang
+        } else {
+            ang
+        }
     };
 
     let ux = (x1p - cxp) / rx;
@@ -171,7 +177,9 @@ fn arc_to_cubics(
         dtheta += std::f64::consts::TAU;
     }
 
-    let segs = (dtheta.abs() / (std::f64::consts::FRAC_PI_2)).ceil().max(1.0) as usize;
+    let segs = (dtheta.abs() / (std::f64::consts::FRAC_PI_2))
+        .ceil()
+        .max(1.0) as usize;
     let delta = dtheta / segs as f64;
     let alpha = (4.0 / 3.0) * (delta * 0.25).tan();
 
@@ -225,7 +233,9 @@ fn parse_path_d(d: &str, out: &mut Vec<Seg>) {
         }
         match cmd {
             b'M' | b'm' => {
-                let (Some(x), Some(y)) = (next_f(&mut idx), next_f(&mut idx)) else { break };
+                let (Some(x), Some(y)) = (next_f(&mut idx), next_f(&mut idx)) else {
+                    break;
+                };
                 if cmd == b'm' {
                     cx += x;
                     cy += y;
@@ -240,7 +250,9 @@ fn parse_path_d(d: &str, out: &mut Vec<Seg>) {
                 out.push(Seg::Move(cx, cy));
             }
             b'L' | b'l' => {
-                let (Some(x), Some(y)) = (next_f(&mut idx), next_f(&mut idx)) else { break };
+                let (Some(x), Some(y)) = (next_f(&mut idx), next_f(&mut idx)) else {
+                    break;
+                };
                 if cmd == b'l' {
                     cx += x;
                     cy += y;
@@ -261,15 +273,7 @@ fn parse_path_d(d: &str, out: &mut Vec<Seg>) {
                 out.push(Seg::Line(cx, cy));
             }
             b'A' | b'a' => {
-                let (
-                    Some(rx),
-                    Some(ry),
-                    Some(rot),
-                    Some(large),
-                    Some(sweep),
-                    Some(x),
-                    Some(y),
-                ) = (
+                let (Some(rx), Some(ry), Some(rot), Some(large), Some(sweep), Some(x), Some(y)) = (
                     next_f(&mut idx),
                     next_f(&mut idx),
                     next_f(&mut idx),
@@ -277,11 +281,14 @@ fn parse_path_d(d: &str, out: &mut Vec<Seg>) {
                     next_f(&mut idx),
                     next_f(&mut idx),
                     next_f(&mut idx),
-                )
-                else {
+                ) else {
                     break;
                 };
-                let (nx, ny) = if cmd == b'a' { (cx + x, cy + y) } else { (x, y) };
+                let (nx, ny) = if cmd == b'a' {
+                    (cx + x, cy + y)
+                } else {
+                    (x, y)
+                };
                 arc_to_cubics(cx, cy, rx, ry, rot, large != 0.0, sweep != 0.0, nx, ny, out);
                 cx = nx;
                 cy = ny;
@@ -322,7 +329,10 @@ fn parse_svg_segments(svg: &str, flip_x: bool) -> Vec<Seg> {
                 parse_f64_attr(tag, "width"),
                 parse_f64_attr(tag, "height"),
             ) {
-                let rx = parse_f64_attr(tag, "rx").unwrap_or(0.0).min(w * 0.5).min(h * 0.5);
+                let rx = parse_f64_attr(tag, "rx")
+                    .unwrap_or(0.0)
+                    .min(w * 0.5)
+                    .min(h * 0.5);
                 if rx <= 0.01 {
                     segs.push(Seg::Move(x, y));
                     segs.push(Seg::Line(x + w, y));
@@ -332,11 +342,44 @@ fn parse_svg_segments(svg: &str, flip_x: bool) -> Vec<Seg> {
                 } else {
                     segs.push(Seg::Move(x + rx, y));
                     segs.push(Seg::Line(x + w - rx, y));
-                    arc_to_cubics(x + w - rx, y, rx, rx, 0.0, false, true, x + w, y + rx, &mut segs);
+                    arc_to_cubics(
+                        x + w - rx,
+                        y,
+                        rx,
+                        rx,
+                        0.0,
+                        false,
+                        true,
+                        x + w,
+                        y + rx,
+                        &mut segs,
+                    );
                     segs.push(Seg::Line(x + w, y + h - rx));
-                    arc_to_cubics(x + w, y + h - rx, rx, rx, 0.0, false, true, x + w - rx, y + h, &mut segs);
+                    arc_to_cubics(
+                        x + w,
+                        y + h - rx,
+                        rx,
+                        rx,
+                        0.0,
+                        false,
+                        true,
+                        x + w - rx,
+                        y + h,
+                        &mut segs,
+                    );
                     segs.push(Seg::Line(x + rx, y + h));
-                    arc_to_cubics(x + rx, y + h, rx, rx, 0.0, false, true, x, y + h - rx, &mut segs);
+                    arc_to_cubics(
+                        x + rx,
+                        y + h,
+                        rx,
+                        rx,
+                        0.0,
+                        false,
+                        true,
+                        x,
+                        y + h - rx,
+                        &mut segs,
+                    );
                     segs.push(Seg::Line(x, y + rx));
                     arc_to_cubics(x, y + rx, rx, rx, 0.0, false, true, x + rx, y, &mut segs);
                     segs.push(Seg::Close);
@@ -448,7 +491,15 @@ pub(crate) unsafe fn make_template_icon(id: IconId) -> *mut c_void {
     if cs.is_null() {
         return std::ptr::null_mut();
     }
-    let ctx = CGBitmapContextCreate(std::ptr::null_mut(), PX, PX, 8, PX * 4, cs, 1 /* kCGImageAlphaPremultipliedLast */);
+    let ctx = CGBitmapContextCreate(
+        std::ptr::null_mut(),
+        PX,
+        PX,
+        8,
+        PX * 4,
+        cs,
+        1, /* kCGImageAlphaPremultipliedLast */
+    );
     CGColorSpaceRelease(cs);
     if ctx.is_null() {
         return std::ptr::null_mut();

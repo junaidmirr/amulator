@@ -2,7 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
-    #[error("invalid identifier '{0}': must be 1..=64 ASCII [a-zA-Z0-9_-] chars without traversal")]
+    #[error(
+        "invalid identifier '{0}': must be 1..=64 ASCII [a-zA-Z0-9_-] chars without traversal"
+    )]
     InvalidId(String),
     #[error("invalid name '{0}'")]
     InvalidName(String),
@@ -120,9 +122,9 @@ pub fn validate_disk_size_mb(mb: u64) -> Result<()> {
 pub fn validate_prop_value(val: &str) -> Result<()> {
     if val.is_empty()
         || val.len() > 64
-        || val.chars().any(|c| {
-            c.is_control() || matches!(c, '\'' | '"' | ';' | '&' | '|' | '$' | '`' | '\\')
-        })
+        || val
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\'' | '"' | ';' | '&' | '|' | '$' | '`' | '\\'))
     {
         return Err(ValidationError::InvalidProperty(val.to_string()));
     }

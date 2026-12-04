@@ -326,7 +326,10 @@ fn sync_settings_buttons(st: &UiShared) {
         || cur.mic != orig.mic;
     // SAFETY: `apply_btn` and `restart_btn` are live `NSButton*` views on the main thread.
     unsafe {
-        set_hidden(st.apply_btn as *mut c_void, !scale_changed || restart_changed);
+        set_hidden(
+            st.apply_btn as *mut c_void,
+            !scale_changed || restart_changed,
+        );
         set_hidden(st.restart_btn as *mut c_void, !restart_changed);
     }
 }
@@ -451,7 +454,7 @@ impl MacToolbar {
 
     pub(crate) fn sync_fullscreen_hover(&mut self, win: &Window) {
         if win.fullscreen().is_some()
-            || ns_window_from_winit(win).is_some_and(|w| is_nswindow_fullscreen(w))
+            || ns_window_from_winit(win).is_some_and(is_nswindow_fullscreen)
         {
             self.sync_to_window(win);
         }
@@ -529,31 +532,94 @@ impl MacToolbar {
                 std::mem::transmute(objc_msgSend as *const ());
             let clear = get_ptr(nscolor, sel_registerName(c"clearColor".as_ptr()));
             set_bool(tb_win, sel_registerName(c"setOpaque:".as_ptr()), 0);
-            set_ptr(tb_win, sel_registerName(c"setBackgroundColor:".as_ptr()), clear);
+            set_ptr(
+                tb_win,
+                sel_registerName(c"setBackgroundColor:".as_ptr()),
+                clear,
+            );
             set_bool(tb_win, sel_registerName(c"setHasShadow:".as_ptr()), 1);
             if !effect_view.is_null() {
-                set_ptr(tb_win, sel_registerName(c"setContentView:".as_ptr()), effect_view);
+                set_ptr(
+                    tb_win,
+                    sel_registerName(c"setContentView:".as_ptr()),
+                    effect_view,
+                );
             }
             let content = content_view(tb_win);
             let mut items = Vec::new();
             let mut more_btn_ptr = std::ptr::null_mut();
 
-            let top_groups: &[&[(IconId, &str, &str, isize, bool)]] = &[
-                &[(IconId::Power, "Power", "Power — Click: Sleep/Wake, Hold: Power Menu (Cmd+P)", 1, true)],
+            type ToolbarGroup<'a> = &'a [(IconId, &'a str, &'a str, isize, bool)];
+            let top_groups: &[ToolbarGroup<'_>] = &[
+                &[(
+                    IconId::Power,
+                    "Power",
+                    "Power — Click: Sleep/Wake, Hold: Power Menu (Cmd+P)",
+                    1,
+                    true,
+                )],
                 &[
                     (IconId::VolumeUp, "Volume Up", "Volume Up (Cmd+Up)", 3, true),
-                    (IconId::VolumeDown, "Volume Down", "Volume Down (Cmd+Down)", 4, true),
+                    (
+                        IconId::VolumeDown,
+                        "Volume Down",
+                        "Volume Down (Cmd+Down)",
+                        4,
+                        true,
+                    ),
                 ],
                 &[
-                    (IconId::RotateLeft, "Rotate Left", "Rotate Left (Cmd+Left)", 5, true),
-                    (IconId::RotateRight, "Rotate Right", "Rotate Right (Cmd+Right)", 6, true),
+                    (
+                        IconId::RotateLeft,
+                        "Rotate Left",
+                        "Rotate Left (Cmd+Left)",
+                        5,
+                        true,
+                    ),
+                    (
+                        IconId::RotateRight,
+                        "Rotate Right",
+                        "Rotate Right (Cmd+Right)",
+                        6,
+                        true,
+                    ),
                 ],
-                &[(IconId::Screenshot, "Screenshot", "Screenshot (Cmd+S)", 16, true)],
+                &[(
+                    IconId::Screenshot,
+                    "Screenshot",
+                    "Screenshot (Cmd+S)",
+                    16,
+                    true,
+                )],
                 &[
-                    (IconId::Paste, "Paste Clipboard", "Paste Clipboard (Cmd+V)", 10, true),
-                    (IconId::InstallApk, "Install APK", "Install APK...", 22, true),
-                    (IconId::Zoom, "Zoom", "Cycle Zoom (50% / 75% / 100%)", 18, false),
-                    (IconId::Fullscreen, "Fullscreen", "Toggle Full Screen (Cmd+F)", 13, false),
+                    (
+                        IconId::Paste,
+                        "Paste Clipboard",
+                        "Paste Clipboard (Cmd+V)",
+                        10,
+                        true,
+                    ),
+                    (
+                        IconId::InstallApk,
+                        "Install APK",
+                        "Install APK...",
+                        22,
+                        true,
+                    ),
+                    (
+                        IconId::Zoom,
+                        "Zoom",
+                        "Cycle Zoom (50% / 75% / 100%)",
+                        18,
+                        false,
+                    ),
+                    (
+                        IconId::Fullscreen,
+                        "Fullscreen",
+                        "Toggle Full Screen (Cmd+F)",
+                        13,
+                        false,
+                    ),
                 ],
             ];
 
@@ -578,8 +644,17 @@ impl MacToolbar {
                             let send_on: extern "C" fn(*mut c_void, *mut c_void, usize) =
                                 std::mem::transmute(objc_msgSend as *const ());
                             set_bool(btn, sel_registerName(c"setContinuous:".as_ptr()), 1);
-                            set_delay(btn, sel_registerName(c"setPeriodicDelay:interval:".as_ptr()), 0.55, 60.0);
-                            send_on(btn, sel_registerName(c"sendActionOn:".as_ptr()), (1 << 1) | (1 << 2) | (1 << 16));
+                            set_delay(
+                                btn,
+                                sel_registerName(c"setPeriodicDelay:interval:".as_ptr()),
+                                0.55,
+                                60.0,
+                            );
+                            send_on(
+                                btn,
+                                sel_registerName(c"sendActionOn:".as_ptr()),
+                                (1 << 1) | (1 << 2) | (1 << 16),
+                            );
                         }
                         if guest_only {
                             set_bool(btn, sel_registerName(c"setEnabled:".as_ptr()), 0);
@@ -1008,7 +1083,9 @@ unsafe fn pick_apk_file() -> Option<PathBuf> {
     if cstr.is_null() {
         None
     } else {
-        Some(PathBuf::from(CStr::from_ptr(cstr).to_string_lossy().into_owned()))
+        Some(PathBuf::from(
+            CStr::from_ptr(cstr).to_string_lossy().into_owned(),
+        ))
     }
 }
 
@@ -1244,9 +1321,17 @@ unsafe fn make_icon_button(
         set_usize(btn, sel_registerName(c"setImagePosition:".as_ptr()), 1); // NSImageOnly
     }
     set_bool(btn, sel_registerName(c"setBordered:".as_ptr()), 0);
-    set_bool(btn, sel_registerName(c"setRefusesFirstResponder:".as_ptr()), 1);
+    set_bool(
+        btn,
+        sel_registerName(c"setRefusesFirstResponder:".as_ptr()),
+        1,
+    );
     set_bool(btn, sel_registerName(c"setWantsLayer:".as_ptr()), 1);
-    set_ptr(btn, sel_registerName(c"setToolTip:".as_ptr()), ns_string(tooltip));
+    set_ptr(
+        btn,
+        sel_registerName(c"setToolTip:".as_ptr()),
+        ns_string(tooltip),
+    );
     set_ptr(
         btn,
         sel_registerName(c"setAccessibilityLabel:".as_ptr()),
@@ -1314,8 +1399,16 @@ unsafe fn make_button(
     if btn.is_null() {
         return btn;
     }
-    set_ptr(btn, sel_registerName(c"setTitle:".as_ptr()), ns_string(title));
-    set_ptr(btn, sel_registerName(c"setToolTip:".as_ptr()), ns_string(tooltip));
+    set_ptr(
+        btn,
+        sel_registerName(c"setTitle:".as_ptr()),
+        ns_string(title),
+    );
+    set_ptr(
+        btn,
+        sel_registerName(c"setToolTip:".as_ptr()),
+        ns_string(tooltip),
+    );
     set_usize(btn, sel_registerName(c"setBezelStyle:".as_ptr()), 1);
     set_isize(btn, sel_registerName(c"setTag:".as_ptr()), tag);
     set_ptr(btn, sel_registerName(c"setTarget:".as_ptr()), target);
@@ -1410,10 +1503,19 @@ unsafe fn set_hidden(view: *mut c_void, hidden: bool) {
     }
     let set_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
         std::mem::transmute(objc_msgSend as *const ());
-    set_bool(view, sel_registerName(c"setHidden:".as_ptr()), i8::from(hidden));
+    set_bool(
+        view,
+        sel_registerName(c"setHidden:".as_ptr()),
+        i8::from(hidden),
+    );
 }
 
-unsafe fn wire_control_action(ctrl: *mut c_void, target: *mut c_void, action: *mut c_void, tag: isize) {
+unsafe fn wire_control_action(
+    ctrl: *mut c_void,
+    target: *mut c_void,
+    action: *mut c_void,
+    tag: isize,
+) {
     if ctrl.is_null() {
         return;
     }
@@ -1474,8 +1576,16 @@ unsafe fn build_settings_panel(
     let set_isize: extern "C" fn(*mut c_void, *mut c_void, isize) =
         std::mem::transmute(objc_msgSend as *const ());
 
-    set_ptr(panel, sel_registerName(c"setTitle:".as_ptr()), ns_string("Amulator Settings"));
-    set_bool(panel, sel_registerName(c"setReleasedWhenClosed:".as_ptr()), 0);
+    set_ptr(
+        panel,
+        sel_registerName(c"setTitle:".as_ptr()),
+        ns_string("Amulator Settings"),
+    );
+    set_bool(
+        panel,
+        sel_registerName(c"setReleasedWhenClosed:".as_ptr()),
+        0,
+    );
     let view = content_view(panel);
 
     let sc_lbl = make_label(
@@ -1491,7 +1601,10 @@ unsafe fn build_settings_panel(
     let unavail = make_label(
         CGRect {
             origin: CGPoint { x: 18.0, y: 288.0 },
-            size: CGSize { width: 324.0, height: 18.0 },
+            size: CGSize {
+                width: 324.0,
+                height: 18.0,
+            },
         },
         "GPS, sensors, battery, camera: not available yet.",
     );
@@ -1510,7 +1623,10 @@ unsafe fn build_settings_panel(
         let l = make_label(
             CGRect {
                 origin: CGPoint { x: 18.0, y },
-                size: CGSize { width: 112.0, height: 20.0 },
+                size: CGSize {
+                    width: 112.0,
+                    height: 20.0,
+                },
             },
             lbl,
         );
@@ -1523,7 +1639,10 @@ unsafe fn build_settings_panel(
     let gpu_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 252.0 },
-            size: CGSize { width: 204.0, height: 26.0 },
+            size: CGSize {
+                width: 204.0,
+                height: 26.0,
+            },
         },
         &["VirGL 3D (ANGLE Metal)", "Software 2D"],
         gpu_sel,
@@ -1551,7 +1670,10 @@ unsafe fn build_settings_panel(
     let res_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 218.0 },
-            size: CGSize { width: 204.0, height: 26.0 },
+            size: CGSize {
+                width: 204.0,
+                height: 26.0,
+            },
         },
         &res_items,
         res_sel,
@@ -1568,7 +1690,10 @@ unsafe fn build_settings_panel(
     let scale_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 184.0 },
-            size: CGSize { width: 204.0, height: 26.0 },
+            size: CGSize {
+                width: 204.0,
+                height: 26.0,
+            },
         },
         &["0.5x", "0.75x", "1.0x"],
         scale_sel,
@@ -1584,7 +1709,10 @@ unsafe fn build_settings_panel(
     let cpu_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 150.0 },
-            size: CGSize { width: 204.0, height: 26.0 },
+            size: CGSize {
+                width: 204.0,
+                height: 26.0,
+            },
         },
         &["2 vCPUs", "4 vCPUs", "6 vCPUs", "8 vCPUs"],
         cpu_sel,
@@ -1600,7 +1728,10 @@ unsafe fn build_settings_panel(
     let ram_popup = make_popup(
         CGRect {
             origin: CGPoint { x: 136.0, y: 116.0 },
-            size: CGSize { width: 204.0, height: 26.0 },
+            size: CGSize {
+                width: 204.0,
+                height: 26.0,
+            },
         },
         &["2G", "4G", "6G", "8G"],
         ram_sel,
@@ -1610,7 +1741,10 @@ unsafe fn build_settings_panel(
     let mic_check = make_button(
         CGRect {
             origin: CGPoint { x: 136.0, y: 84.0 },
-            size: CGSize { width: 204.0, height: 22.0 },
+            size: CGSize {
+                width: 204.0,
+                height: 22.0,
+            },
         },
         "Enable Host Mic * (--mic)",
         "Capture host microphone into guest AC97 mic-in",
@@ -1619,15 +1753,26 @@ unsafe fn build_settings_panel(
         std::ptr::null_mut(),
     );
     if !mic_check.is_null() {
-        set_usize(mic_check, sel_registerName(c"setButtonType:".as_ptr()), NS_BUTTON_SWITCH);
-        set_isize(mic_check, sel_registerName(c"setState:".as_ptr()), isize::from(settings.mic));
+        set_usize(
+            mic_check,
+            sel_registerName(c"setButtonType:".as_ptr()),
+            NS_BUTTON_SWITCH,
+        );
+        set_isize(
+            mic_check,
+            sel_registerName(c"setState:".as_ptr()),
+            isize::from(settings.mic),
+        );
         add_subview(view, mic_check);
     }
 
     let note = make_label(
         CGRect {
             origin: CGPoint { x: 18.0, y: 54.0 },
-            size: CGSize { width: 324.0, height: 18.0 },
+            size: CGSize {
+                width: 324.0,
+                height: 18.0,
+            },
         },
         "* Options marked with * require restarting the emulator.",
     );
@@ -1638,7 +1783,10 @@ unsafe fn build_settings_panel(
     let apply_btn = make_button(
         CGRect {
             origin: CGPoint { x: 110.0, y: 14.0 },
-            size: CGSize { width: 140.0, height: 30.0 },
+            size: CGSize {
+                width: 140.0,
+                height: 30.0,
+            },
         },
         "Apply & Save",
         "Apply scale immediately and save settings",
@@ -1654,7 +1802,10 @@ unsafe fn build_settings_panel(
     let restart_btn = make_button(
         CGRect {
             origin: CGPoint { x: 110.0, y: 14.0 },
-            size: CGSize { width: 140.0, height: 30.0 },
+            size: CGSize {
+                width: 140.0,
+                height: 30.0,
+            },
         },
         "Save & Restart",
         "Save settings and restart the emulator now",
@@ -1667,7 +1818,14 @@ unsafe fn build_settings_panel(
         add_subview(view, restart_btn);
     }
 
-    for ctrl in [gpu_popup, res_popup, scale_popup, cpu_popup, ram_popup, mic_check] {
+    for ctrl in [
+        gpu_popup,
+        res_popup,
+        scale_popup,
+        cpu_popup,
+        ram_popup,
+        mic_check,
+    ] {
         wire_control_action(ctrl, target, action_sel, 15);
     }
 
@@ -1691,15 +1849,31 @@ mod tests {
     #[test]
     fn fullscreen_edge_reveal_hysteresis() {
         // Right edge on a 1920pt wide display starting at x=0:
-        assert!(!fullscreen_edge_reveal_should_show(1800.0, 0.0, 1920.0, "right", false));
-        assert!(fullscreen_edge_reveal_should_show(1915.0, 0.0, 1920.0, "right", false));
+        assert!(!fullscreen_edge_reveal_should_show(
+            1800.0, 0.0, 1920.0, "right", false
+        ));
+        assert!(fullscreen_edge_reveal_should_show(
+            1915.0, 0.0, 1920.0, "right", false
+        ));
         // Once revealed, moving onto the 48pt toolbar stays visible, then hides past 64pt:
-        assert!(fullscreen_edge_reveal_should_show(1870.0, 0.0, 1920.0, "right", true));
-        assert!(!fullscreen_edge_reveal_should_show(1840.0, 0.0, 1920.0, "right", true));
+        assert!(fullscreen_edge_reveal_should_show(
+            1870.0, 0.0, 1920.0, "right", true
+        ));
+        assert!(!fullscreen_edge_reveal_should_show(
+            1840.0, 0.0, 1920.0, "right", true
+        ));
         // Left edge on a secondary display at x=1920:
-        assert!(!fullscreen_edge_reveal_should_show(1935.0, 1920.0, 1440.0, "left", false));
-        assert!(fullscreen_edge_reveal_should_show(1924.0, 1920.0, 1440.0, "left", false));
-        assert!(fullscreen_edge_reveal_should_show(1975.0, 1920.0, 1440.0, "left", true));
-        assert!(!fullscreen_edge_reveal_should_show(2000.0, 1920.0, 1440.0, "left", true));
+        assert!(!fullscreen_edge_reveal_should_show(
+            1935.0, 1920.0, 1440.0, "left", false
+        ));
+        assert!(fullscreen_edge_reveal_should_show(
+            1924.0, 1920.0, 1440.0, "left", false
+        ));
+        assert!(fullscreen_edge_reveal_should_show(
+            1975.0, 1920.0, 1440.0, "left", true
+        ));
+        assert!(!fullscreen_edge_reveal_should_show(
+            2000.0, 1920.0, 1440.0, "left", true
+        ));
     }
 }

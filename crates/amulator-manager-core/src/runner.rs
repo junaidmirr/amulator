@@ -113,10 +113,7 @@ pub fn ensure_device_disk(paths: &ManagerPaths, dev: &DeviceConfig) -> Result<Pa
         .output()?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&disk_path);
-        anyhow::bail!(
-            "mke2fs failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        anyhow::bail!("mke2fs failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     Ok(disk_path)
 }
@@ -292,7 +289,10 @@ pub fn snapshot_device(
     zstd: bool,
 ) -> Result<String> {
     validate_safe_id(snap_name)?;
-    if !matches!(DeviceManager::status(paths, id), DeviceStatus::Running { .. }) {
+    if !matches!(
+        DeviceManager::status(paths, id),
+        DeviceStatus::Running { .. }
+    ) {
         anyhow::bail!("device '{id}' must be running to take a snapshot");
     }
     let sock = DeviceManager::control_socket_path(paths, id)?;
@@ -409,7 +409,8 @@ pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
         name: "Android Debug Bridge (adb)".into(),
         ok: adb.is_some(),
         detail: adb.unwrap_or_else(|| "adb not found (optional)".into()),
-        fix_hint: "Install Android platform-tools or brew install --cask android-platform-tools".into(),
+        fix_hint: "Install Android platform-tools or brew install --cask android-platform-tools"
+            .into(),
     });
 
     // 6. Disk space

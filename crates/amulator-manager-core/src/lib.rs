@@ -18,6 +18,8 @@ pub use runner::{
     ensure_device_disk, find_amulator_binary, run_doctor, snapshot_device, start_device,
     stop_device, validate_device_with_image, DoctorCheck, DoctorReport,
 };
+pub use settings::{detect_adb_path, ManagerSettings};
+pub use validate::ValidationError;
 
 #[cfg(test)]
 mod tests {
@@ -119,5 +121,3 @@ name = "blueline"
         assert_eq!(detect_kernel_arch(&boot_img), KernelArch::AndroidBootImg);
     }
 }
-pub use settings::{detect_adb_path, ManagerSettings};
-pub use validate::ValidationError;

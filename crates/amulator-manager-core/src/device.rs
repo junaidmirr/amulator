@@ -80,8 +80,8 @@ impl DeviceConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let cfg: DeviceConfig = toml::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let cfg: DeviceConfig =
+            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
         cfg.validate()
             .with_context(|| format!("invalid device.toml at {}", path.display()))?;
         Ok(cfg)
@@ -198,7 +198,10 @@ impl DeviceManager {
         let toml_path = paths.device_toml(id)?;
         let cfg = DeviceConfig::load(&toml_path)?;
         if cfg.id != id {
-            anyhow::bail!("device.toml id '{}' does not match directory '{id}'", cfg.id);
+            anyhow::bail!(
+                "device.toml id '{}' does not match directory '{id}'",
+                cfg.id
+            );
         }
         Ok(cfg)
     }
@@ -215,7 +218,11 @@ impl DeviceManager {
         Ok(())
     }
 
-    pub fn clone_device(paths: &ManagerPaths, src_id: &str, new_name: &str) -> Result<DeviceConfig> {
+    pub fn clone_device(
+        paths: &ManagerPaths,
+        src_id: &str,
+        new_name: &str,
+    ) -> Result<DeviceConfig> {
         if !matches!(Self::status(paths, src_id), DeviceStatus::Stopped) {
             anyhow::bail!("stop device '{src_id}' before cloning");
         }

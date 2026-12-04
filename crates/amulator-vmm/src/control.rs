@@ -72,7 +72,10 @@ pub fn parse_control_line(raw: &str) -> Result<ParsedControlRequest, String> {
     if raw.len() > MAX_CONTROL_LINE_LEN {
         return Err("line exceeds maximum length".to_string());
     }
-    if raw.chars().any(|c| c == '\0' || (c.is_control() && c != '\t')) {
+    if raw
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && c != '\t'))
+    {
         return Err("control characters not allowed".to_string());
     }
     let trimmed = raw.trim();

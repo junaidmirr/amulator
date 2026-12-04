@@ -61,7 +61,11 @@ struct WorkerProgress {
 }
 
 enum WorkerEvent {
-    Progress { label: String, done: u64, total: u64 },
+    Progress {
+        label: String,
+        done: u64,
+        total: u64,
+    },
     ImageDone(Result<String, String>),
     DoctorDone(DoctorReport),
 }
@@ -212,13 +216,14 @@ impl ManagerApp {
             cancel,
         });
         std::thread::spawn(move || {
-            let res = ImageRegistry::download_known(&paths, &id, &cancel_c, |stage, done, total| {
-                let _ = tx.send(WorkerEvent::Progress {
-                    label: stage.to_string(),
-                    done,
-                    total,
+            let res =
+                ImageRegistry::download_known(&paths, &id, &cancel_c, |stage, done, total| {
+                    let _ = tx.send(WorkerEvent::Progress {
+                        label: stage.to_string(),
+                        done,
+                        total,
+                    });
                 });
-            });
             let _ = tx.send(WorkerEvent::ImageDone(
                 res.map(|i| format!("{} is ready.", i.name))
                     .map_err(|e| e.to_string()),
@@ -242,16 +247,28 @@ impl ManagerApp {
             cancel,
         });
         std::thread::spawn(move || {
-            let res = ImageRegistry::import_from_path(&paths, &src, None, &cancel_c, |stage, done, total| {
-                let _ = tx.send(WorkerEvent::Progress {
-                    label: stage.to_string(),
-                    done,
-                    total,
-                });
-            });
+            let res = ImageRegistry::import_from_path(
+                &paths,
+                &src,
+                None,
+                &cancel_c,
+                |stage, done, total| {
+                    let _ = tx.send(WorkerEvent::Progress {
+                        label: stage.to_string(),
+                        done,
+                        total,
+                    });
+                },
+            );
             let _ = tx.send(WorkerEvent::ImageDone(
-                res.map(|i| format!("Imported '{}' (SHA-256: {}...)", i.name, &i.sha256[..12.min(i.sha256.len())]))
-                    .map_err(|e| e.to_string()),
+                res.map(|i| {
+                    format!(
+                        "Imported '{}' (SHA-256: {}...)",
+                        i.name,
+                        &i.sha256[..12.min(i.sha256.len())]
+                    )
+                })
+                .map_err(|e| e.to_string()),
             ));
         });
     }
@@ -348,7 +365,14 @@ impl ManagerApp {
             }
         });
         if let Some(img) = saved_img {
-            let names = ["devices.png", "wizard.png", "images.png", "settings.png", "doctor.png", "logs.png"];
+            let names = [
+                "devices.png",
+                "wizard.png",
+                "images.png",
+                "settings.png",
+                "doctor.png",
+                "logs.png",
+            ];
             if let Some(fname) = names.get(demo.step) {
                 let _ = std::fs::create_dir_all(&demo.dir);
                 let path = demo.dir.join(fname);
@@ -426,16 +450,28 @@ impl eframe::App for ManagerApp {
             ui.horizontal(|ui| {
                 ui.heading("Amulator");
                 ui.separator();
-                if ui.selectable_label(self.page == Page::Devices, "Devices").clicked() {
+                if ui
+                    .selectable_label(self.page == Page::Devices, "Devices")
+                    .clicked()
+                {
                     self.page = Page::Devices;
                 }
-                if ui.selectable_label(self.page == Page::Images, "Images").clicked() {
+                if ui
+                    .selectable_label(self.page == Page::Images, "Images")
+                    .clicked()
+                {
                     self.page = Page::Images;
                 }
-                if ui.selectable_label(self.page == Page::Settings, "Settings").clicked() {
+                if ui
+                    .selectable_label(self.page == Page::Settings, "Settings")
+                    .clicked()
+                {
                     self.page = Page::Settings;
                 }
-                if ui.selectable_label(self.page == Page::Doctor, "Doctor").clicked() {
+                if ui
+                    .selectable_label(self.page == Page::Doctor, "Doctor")
+                    .clicked()
+                {
                     self.page = Page::Doctor;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -561,7 +597,8 @@ impl ManagerApp {
             ui.horizontal_wrapped(|ui| {
                 for dev in devs {
                     let status = DeviceManager::status(&self.paths, &dev.id);
-                    let snaps = DeviceManager::list_snapshots(&self.paths, &dev.id).unwrap_or_default();
+                    let snaps =
+                        DeviceManager::list_snapshots(&self.paths, &dev.id).unwrap_or_default();
                     let img_ready = self
                         .images
                         .iter()
@@ -575,21 +612,35 @@ impl ManagerApp {
                             ui.set_max_width(320.0);
                             ui.horizontal(|ui| {
                                 ui.strong(&dev.name);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    match status {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| match status {
                                         DeviceStatus::Stopped => {
-                                            ui.label(if img_ready { "Stopped" } else { "Image missing" });
+                                            ui.label(if img_ready {
+                                                "Stopped"
+                                            } else {
+                                                "Image missing"
+                                            });
                                         }
                                         DeviceStatus::Booting { pid } => {
-                                            ui.colored_label(egui::Color32::from_rgb(245, 158, 11), format!("Booting ({pid})"));
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(245, 158, 11),
+                                                format!("Booting ({pid})"),
+                                            );
                                         }
                                         DeviceStatus::Running { pid } => {
-                                            ui.colored_label(egui::Color32::from_rgb(16, 185, 129), format!("Running ({pid})"));
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(16, 185, 129),
+                                                format!("Running ({pid})"),
+                                            );
                                         }
-                                    }
-                                });
+                                    },
+                                );
                             });
-                            ui.label(format!("Profile: {}  |  Image: {}", dev.profile_id, dev.image_id));
+                            ui.label(format!(
+                                "Profile: {}  |  Image: {}",
+                                dev.profile_id, dev.image_id
+                            ));
                             ui.label(format!(
                                 "{} @ {}dpi · {} RAM · {} vCPU · {}",
                                 dev.resolution, dev.dpi, dev.ram, dev.cpus, dev.gpu_mode
@@ -611,12 +662,18 @@ impl ManagerApp {
                                     }
                                     if let Some(first_snap) = snaps.first() {
                                         if ui
-                                            .add_enabled(img_ready, egui::Button::new("Quick Start"))
+                                            .add_enabled(
+                                                img_ready,
+                                                egui::Button::new("Quick Start"),
+                                            )
                                             .clicked()
                                         {
-                                            if let Err(e) =
-                                                start_device(&self.paths, &dev.id, false, Some(first_snap))
-                                            {
+                                            if let Err(e) = start_device(
+                                                &self.paths,
+                                                &dev.id,
+                                                false,
+                                                Some(first_snap),
+                                            ) {
                                                 self.banner_error = Some(e.to_string());
                                             } else {
                                                 self.reload_data();
@@ -639,7 +696,10 @@ impl ManagerApp {
                                         ui.close_menu();
                                     }
                                     if ui
-                                        .add_enabled(matches!(status, DeviceStatus::Stopped), egui::Button::new("Clone"))
+                                        .add_enabled(
+                                            matches!(status, DeviceStatus::Stopped),
+                                            egui::Button::new("Clone"),
+                                        )
                                         .clicked()
                                     {
                                         self.clone_modal = Some(CloneModal {
@@ -652,7 +712,8 @@ impl ManagerApp {
                                     }
                                     if ui.button("Open Data Folder").clicked() {
                                         if let Ok(dir) = self.paths.device_dir(&dev.id) {
-                                            let _ = std::process::Command::new("open").arg(dir).spawn();
+                                            let _ =
+                                                std::process::Command::new("open").arg(dir).spawn();
                                         }
                                         ui.close_menu();
                                     }
@@ -662,10 +723,14 @@ impl ManagerApp {
                                         ui.close_menu();
                                     }
                                     if ui
-                                        .add_enabled(matches!(status, DeviceStatus::Stopped), egui::Button::new("Delete"))
+                                        .add_enabled(
+                                            matches!(status, DeviceStatus::Stopped),
+                                            egui::Button::new("Delete"),
+                                        )
                                         .clicked()
                                     {
-                                        if let Err(e) = DeviceManager::delete(&self.paths, &dev.id) {
+                                        if let Err(e) = DeviceManager::delete(&self.paths, &dev.id)
+                                        {
                                             self.banner_error = Some(e.to_string());
                                         }
                                         self.reload_data();
@@ -684,7 +749,10 @@ impl ManagerApp {
             ui.heading("Android Images");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(self.worker_prog.is_none(), egui::Button::new("Import ISO..."))
+                    .add_enabled(
+                        self.worker_prog.is_none(),
+                        egui::Button::new("Import ISO..."),
+                    )
                     .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new()
@@ -695,7 +763,10 @@ impl ManagerApp {
                     }
                 }
                 if ui
-                    .add_enabled(self.worker_prog.is_none(), egui::Button::new("Import Folder..."))
+                    .add_enabled(
+                        self.worker_prog.is_none(),
+                        egui::Button::new("Import Folder..."),
+                    )
                     .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
@@ -710,61 +781,75 @@ impl ManagerApp {
             let imgs = self.images.clone();
             for mut img in imgs {
                 let ready = ImageRegistry::is_ready(&self.paths, &img);
-                egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(&img.name);
-                        ui.label(format!("Android {}", img.android_version));
-                        if img.experimental {
-                            ui.colored_label(egui::Color32::from_rgb(245, 158, 11), "experimental");
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ready {
-                                ui.colored_label(egui::Color32::from_rgb(16, 185, 129), "Ready");
-                            } else {
-                                ui.label("Not Downloaded");
-                            }
-                        });
-                    });
-                    if !img.warning.is_empty() {
-                        ui.label(&img.warning);
-                    }
-                    let mb = img.size_bytes / (1024 * 1024);
-                    ui.label(format!(
-                        "Arch: {} · Min RAM: {} · GPU: {} · Size: {} MiB",
-                        img.arch,
-                        img.min_ram,
-                        img.gpu_modes.join(", "),
-                        mb
-                    ));
-                    if !img.sha256.is_empty() {
-                        ui.monospace(format!("SHA-256: {}", img.sha256));
-                    }
-                    if img.experimental && img.id != "bliss" {
+                egui::Frame::group(ui.style())
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Cmdline:");
-                            if ui.text_edit_singleline(&mut img.extra_cmdline).changed() {
-                                let _ = img.save(&self.paths);
-                                self.reload_data();
+                            ui.strong(&img.name);
+                            ui.label(format!("Android {}", img.android_version));
+                            if img.experimental {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(245, 158, 11),
+                                    "experimental",
+                                );
                             }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ready {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(16, 185, 129),
+                                            "Ready",
+                                        );
+                                    } else {
+                                        ui.label("Not Downloaded");
+                                    }
+                                },
+                            );
                         });
-                    }
-                    ui.horizontal(|ui| {
-                        if !ready && !img.source_url.is_empty() {
-                            if ui
-                                .add_enabled(self.worker_prog.is_none(), egui::Button::new("Download & Verify"))
-                                .clicked()
+                        if !img.warning.is_empty() {
+                            ui.label(&img.warning);
+                        }
+                        let mb = img.size_bytes / (1024 * 1024);
+                        ui.label(format!(
+                            "Arch: {} · Min RAM: {} · GPU: {} · Size: {} MiB",
+                            img.arch,
+                            img.min_ram,
+                            img.gpu_modes.join(", "),
+                            mb
+                        ));
+                        if !img.sha256.is_empty() {
+                            ui.monospace(format!("SHA-256: {}", img.sha256));
+                        }
+                        if img.experimental && img.id != "bliss" {
+                            ui.horizontal(|ui| {
+                                ui.label("Cmdline:");
+                                if ui.text_edit_singleline(&mut img.extra_cmdline).changed() {
+                                    let _ = img.save(&self.paths);
+                                    self.reload_data();
+                                }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            if !ready
+                                && !img.source_url.is_empty()
+                                && ui
+                                    .add_enabled(
+                                        self.worker_prog.is_none(),
+                                        egui::Button::new("Download & Verify"),
+                                    )
+                                    .clicked()
                             {
                                 self.start_download_image(img.id.clone());
                             }
-                        }
-                        if ui.button("Delete").clicked() {
-                            if let Err(e) = ImageRegistry::delete(&self.paths, &img.id) {
-                                self.banner_error = Some(e.to_string());
+                            if ui.button("Delete").clicked() {
+                                if let Err(e) = ImageRegistry::delete(&self.paths, &img.id) {
+                                    self.banner_error = Some(e.to_string());
+                                }
+                                self.reload_data();
                             }
-                            self.reload_data();
-                        }
+                        });
                     });
-                });
                 ui.add_space(6.0);
             }
         });
@@ -773,53 +858,63 @@ impl ManagerApp {
     fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Manager Settings");
         ui.separator();
-        egui::Grid::new("settings_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-            ui.label("Storage Root:");
-            ui.text_edit_singleline(&mut self.settings.storage_root);
-            ui.end_row();
+        egui::Grid::new("settings_grid")
+            .num_columns(2)
+            .spacing([12.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("Storage Root:");
+                ui.text_edit_singleline(&mut self.settings.storage_root);
+                ui.end_row();
 
-            ui.label("ADB Path:");
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.settings.adb_path);
-                if ui.button("Detect").clicked() {
-                    self.settings.adb_path = detect_adb_path().unwrap_or_default();
-                }
-            });
-            ui.end_row();
-
-            ui.label("Default GPU:");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.settings.default_gpu, "virgl".into(), "VirGL 3D");
-                ui.selectable_value(&mut self.settings.default_gpu, "software".into(), "Software 2D");
-            });
-            ui.end_row();
-
-            ui.label("Default vCPUs:");
-            ui.horizontal(|ui| {
-                for c in [2u8, 4, 6, 8] {
-                    ui.selectable_value(&mut self.settings.default_cpus, c, format!("{c}"));
-                }
-            });
-            ui.end_row();
-
-            ui.label("Default RAM:");
-            ui.horizontal(|ui| {
-                for r in ["2G", "4G", "6G", "8G"] {
-                    ui.selectable_value(&mut self.settings.default_ram, r.into(), r);
-                }
-            });
-            ui.end_row();
-
-            ui.label("Theme:");
-            ui.horizontal(|ui| {
-                for (val, lbl) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-                    if ui.selectable_value(&mut self.settings.theme, val.into(), lbl).changed() {
-                        self.apply_theme(ctx);
+                ui.label("ADB Path:");
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.settings.adb_path);
+                    if ui.button("Detect").clicked() {
+                        self.settings.adb_path = detect_adb_path().unwrap_or_default();
                     }
-                }
+                });
+                ui.end_row();
+
+                ui.label("Default GPU:");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.settings.default_gpu, "virgl".into(), "VirGL 3D");
+                    ui.selectable_value(
+                        &mut self.settings.default_gpu,
+                        "software".into(),
+                        "Software 2D",
+                    );
+                });
+                ui.end_row();
+
+                ui.label("Default vCPUs:");
+                ui.horizontal(|ui| {
+                    for c in [2u8, 4, 6, 8] {
+                        ui.selectable_value(&mut self.settings.default_cpus, c, format!("{c}"));
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Default RAM:");
+                ui.horizontal(|ui| {
+                    for r in ["2G", "4G", "6G", "8G"] {
+                        ui.selectable_value(&mut self.settings.default_ram, r.into(), r);
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Theme:");
+                ui.horizontal(|ui| {
+                    for (val, lbl) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+                        if ui
+                            .selectable_value(&mut self.settings.theme, val.into(), lbl)
+                            .changed()
+                        {
+                            self.apply_theme(ctx);
+                        }
+                    }
+                });
+                ui.end_row();
             });
-            ui.end_row();
-        });
         ui.add_space(12.0);
         if ui.button("Save Settings").clicked() {
             match self.settings.save(&self.paths) {
@@ -842,20 +937,22 @@ impl ManagerApp {
         ui.separator();
         if let Some(ref rep) = self.doctor {
             for chk in &rep.checks {
-                egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if chk.ok {
-                            ui.colored_label(egui::Color32::from_rgb(16, 185, 129), "PASS");
-                        } else {
-                            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), "FAIL");
+                egui::Frame::group(ui.style())
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if chk.ok {
+                                ui.colored_label(egui::Color32::from_rgb(16, 185, 129), "PASS");
+                            } else {
+                                ui.colored_label(egui::Color32::from_rgb(239, 68, 68), "FAIL");
+                            }
+                            ui.strong(&chk.name);
+                            ui.label(&chk.detail);
+                        });
+                        if !chk.ok {
+                            ui.monospace(format!("Fix: {}", chk.fix_hint));
                         }
-                        ui.strong(&chk.name);
-                        ui.label(&chk.detail);
                     });
-                    if !chk.ok {
-                        ui.monospace(format!("Fix: {}", chk.fix_hint));
-                    }
-                });
                 ui.add_space(4.0);
             }
         }
@@ -1104,7 +1201,11 @@ impl ManagerApp {
                 ui.horizontal(|ui| {
                     ui.label("GPU:");
                     ui.selectable_value(&mut modal.device.gpu_mode, "virgl".into(), "VirGL 3D");
-                    ui.selectable_value(&mut modal.device.gpu_mode, "software".into(), "Software 2D");
+                    ui.selectable_value(
+                        &mut modal.device.gpu_mode,
+                        "software".into(),
+                        "Software 2D",
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.label("Extra Cmdline:");
@@ -1153,10 +1254,7 @@ impl ManagerApp {
                 }
                 if ui.button("Clone").clicked() {
                     match DeviceManager::clone_device(&self.paths, &modal.src_id, &modal.new_name) {
-                        Ok(_) => {
-                            self.reload_data();
-                            return;
-                        }
+                        Ok(_) => self.reload_data(),
                         Err(e) => modal.error = Some(e.to_string()),
                     }
                 }

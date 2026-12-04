@@ -104,8 +104,8 @@ impl ImageConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let cfg: ImageConfig = toml::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let cfg: ImageConfig =
+            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
         cfg.validate()
             .with_context(|| format!("invalid image.toml at {}", path.display()))?;
         Ok(cfg)
@@ -435,7 +435,10 @@ impl ImageRegistry {
                 .status()
                 .context("failed to run tar")?;
             if !status.success() {
-                anyhow::bail!("failed to extract kernel and initrd.img from {}", img.iso_filename);
+                anyhow::bail!(
+                    "failed to extract kernel and initrd.img from {}",
+                    img.iso_filename
+                );
             }
         }
 
@@ -548,9 +551,7 @@ impl ImageRegistry {
                     .iter()
                     .map(|n| src_path.join(n))
                     .find(|p| p.exists())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("folder missing initrd.img or ramdisk.img")
-                    })?;
+                    .ok_or_else(|| anyhow::anyhow!("folder missing initrd.img or ramdisk.img"))?;
                 if !kernel_src.exists() {
                     anyhow::bail!("folder missing kernel");
                 }
@@ -558,17 +559,17 @@ impl ImageRegistry {
                     .filter_map(|e| e.ok().map(|e| e.path()))
                     .find(|p| {
                         p.is_file()
-                            && p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| {
-                                    n.ends_with(".iso")
-                                        || n == "system.img"
-                                        || n == "system.sfs"
-                                        || n == "system.efs"
-                                })
+                            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                n.ends_with(".iso")
+                                    || n == "system.img"
+                                    || n == "system.sfs"
+                                    || n == "system.efs"
+                            })
                     })
                     .ok_or_else(|| {
-                        anyhow::anyhow!("folder missing system image (.iso, system.img, or system.sfs)")
+                        anyhow::anyhow!(
+                            "folder missing system image (.iso, system.img, or system.sfs)"
+                        )
                     })?;
 
                 std::fs::create_dir_all(&dest_dir)?;

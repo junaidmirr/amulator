@@ -36,7 +36,12 @@ pub trait DisplaySink: Send + Sync {
 }
 
 /// Writes an RGBA8 buffer to a PNG file.
-pub fn write_png_rgba(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+pub fn write_png_rgba(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -53,6 +58,7 @@ pub fn write_png_rgba(path: &std::path::Path, width: u32, height: u32, rgba: &[u
 
 /// Input event forwarded from the display window to `virtio-input` or host handlers.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum DisplayInputEvent {
     Key {
         keycode: u16,
@@ -148,7 +154,12 @@ pub struct EmulatorSettings {
 impl Default for EmulatorSettings {
     fn default() -> Self {
         let shot_dir = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Pictures/Amulator").display().to_string())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Pictures/Amulator")
+                    .display()
+                    .to_string()
+            })
             .unwrap_or_else(|| "/tmp/amulator-screenshots".to_string());
         Self {
             gpu: "virgl".to_string(),
@@ -239,9 +250,7 @@ impl EmulatorSettings {
                 "sc_recents" if !v.is_empty() => s.shortcuts.recents = v.to_string(),
                 "sc_paste" if !v.is_empty() => s.shortcuts.paste = v.to_string(),
                 "sc_fullscreen" if !v.is_empty() => s.shortcuts.fullscreen = v.to_string(),
-                "sc_toggle_toolbar" if !v.is_empty() => {
-                    s.shortcuts.toggle_toolbar = v.to_string()
-                }
+                "sc_toggle_toolbar" if !v.is_empty() => s.shortcuts.toggle_toolbar = v.to_string(),
                 _ => {}
             }
         }
@@ -853,7 +862,8 @@ impl ApplicationHandler<UserEvent> for App {
                         let _ = win.request_inner_size(winit::dpi::LogicalSize::new(lw, lh));
                     }
                 }
-                self.sink.set_status_banner(format!("Zoom: {}%", (s * 100.0).round() as u32));
+                self.sink
+                    .set_status_banner(format!("Zoom: {}%", (s * 100.0).round() as u32));
             }
             UserEvent::ToggleFullscreen => {
                 if let Some(ref win) = self.window {
@@ -938,7 +948,8 @@ impl ApplicationHandler<UserEvent> for App {
                         if matches_shortcut(code, &sc.rotate_left) {
                             std::mem::swap(&mut self.guest_w, &mut self.guest_h);
                             if let Some(ref win) = self.window {
-                                let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                                let logical =
+                                    win.inner_size().to_logical::<f64>(win.scale_factor());
                                 let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
                                     logical.height,
                                     logical.width,
@@ -950,7 +961,8 @@ impl ApplicationHandler<UserEvent> for App {
                         if matches_shortcut(code, &sc.rotate_right) {
                             std::mem::swap(&mut self.guest_w, &mut self.guest_h);
                             if let Some(ref win) = self.window {
-                                let logical = win.inner_size().to_logical::<f64>(win.scale_factor());
+                                let logical =
+                                    win.inner_size().to_logical::<f64>(win.scale_factor());
                                 let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
                                     logical.height,
                                     logical.width,
@@ -964,13 +976,25 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                         if matches_shortcut(code, &sc.vol_up) {
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 115, pressed: true });
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 115, pressed: false });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 115,
+                                pressed: true,
+                            });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 115,
+                                pressed: false,
+                            });
                             return;
                         }
                         if matches_shortcut(code, &sc.vol_down) {
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 114, pressed: true });
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 114, pressed: false });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 114,
+                                pressed: true,
+                            });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 114,
+                                pressed: false,
+                            });
                             return;
                         }
                         if matches_shortcut(code, &sc.screenshot) {
@@ -978,13 +1002,25 @@ impl ApplicationHandler<UserEvent> for App {
                             return;
                         }
                         if matches_shortcut(code, &sc.home) {
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 172, pressed: true });
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 172, pressed: false });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 172,
+                                pressed: true,
+                            });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 172,
+                                pressed: false,
+                            });
                             return;
                         }
                         if matches_shortcut(code, &sc.back) {
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 158, pressed: true });
-                            (self.on_input)(DisplayInputEvent::Key { keycode: 158, pressed: false });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 158,
+                                pressed: true,
+                            });
+                            (self.on_input)(DisplayInputEvent::Key {
+                                keycode: 158,
+                                pressed: false,
+                            });
                             return;
                         }
                         if matches_shortcut(code, &sc.recents) {
@@ -1157,17 +1193,17 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
-        let fs_revealed = if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar)
-        {
-            if tb.is_fullscreen_revealed() {
-                tb.sync_fullscreen_hover(win);
-                tb.is_fullscreen_revealed()
+        let fs_revealed =
+            if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
+                if tb.is_fullscreen_revealed() {
+                    tb.sync_fullscreen_hover(win);
+                    tb.is_fullscreen_revealed()
+                } else {
+                    false
+                }
             } else {
                 false
-            }
-        } else {
-            false
-        };
+            };
         #[cfg(not(target_os = "macos"))]
         let fs_revealed = false;
 
@@ -1195,7 +1231,11 @@ impl App {
         if let Some(ref mut tb) = self.toolbar {
             tb.set_guest_ready(ready);
         }
-        let status_dot = if ready { "● Running" } else { "● Booting..." };
+        let status_dot = if ready {
+            "● Running"
+        } else {
+            "● Booting..."
+        };
 
         let active_banner = {
             let mut b = self.sink.status_banner.lock().unwrap();

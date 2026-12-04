@@ -440,7 +440,10 @@ fn run_device_cmd(action: DeviceAction) -> Result<()> {
         DeviceAction::List => {
             let devs = DeviceManager::list(&paths)?;
             if devs.is_empty() {
-                println!("No devices configured under {}", paths.devices_dir().display());
+                println!(
+                    "No devices configured under {}",
+                    paths.devices_dir().display()
+                );
                 return Ok(());
             }
             for d in devs {
@@ -1360,7 +1363,10 @@ fn run_boot(args: BootArgs) -> Result<()> {
                 let b = banner_sink.clone();
                 let summary = diag_summary.clone();
                 std::thread::spawn(move || {
-                    if let Ok(mut ch) = Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                    if let Ok(mut ch) = Command::new("pbcopy")
+                        .stdin(std::process::Stdio::piped())
+                        .spawn()
+                    {
                         if let Some(mut stdin) = ch.stdin.take() {
                             let _ = stdin.write_all(summary.as_bytes());
                         }
