@@ -37,6 +37,9 @@ jobs:
             ANGLE_SRC="$(dirname "${EGL_PATH}")"
             cp -L "${ANGLE_SRC}/libEGL.dylib" target/angle-dist/
             cp -L "${ANGLE_SRC}/libGLESv2.dylib" target/angle-dist/
+            chmod u+w target/angle-dist/libEGL.dylib target/angle-dist/libGLESv2.dylib
+            install_name_tool -id "@rpath/libEGL.dylib" target/angle-dist/libEGL.dylib
+            install_name_tool -id "@rpath/libGLESv2.dylib" target/angle-dist/libGLESv2.dylib
           else
             echo "ERROR: libEGL.dylib not found on runner" >&2
             exit 1
@@ -65,6 +68,7 @@ jobs:
         # Run `./scripts/run-hvf-tests.sh` locally on a Mac Intel host for HVF guest tests.
         env:
           VIRGLRENDERER_LIB_DIR: /usr/local/opt/virglrenderer/lib
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/angle-dist:/usr/local/opt/virglrenderer/lib
         run: cargo test --workspace --lib
 
       - name: cargo-deny (licenses & advisories)
