@@ -71,6 +71,10 @@ jobs:
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/angle-dist:/usr/local/opt/virglrenderer/lib
         run: cargo test --workspace --lib -- --skip virgl_
 
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: cargo-deny (licenses & advisories)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
