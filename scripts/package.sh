@@ -18,6 +18,7 @@ SHA_FILE="${TARBALL}.sha256"
 
 echo "==> Building release binaries..."
 cargo build --release -p amulator-cli -p amulator-manager
+codesign --entitlements "${REPO_ROOT}/entitlements.plist" --force -s - "${REPO_ROOT}/target/release/amulator"
 
 rm -rf "${STAGE_DIR}"
 mkdir -p "${BIN_DIR}" "${LIB_DIR}"

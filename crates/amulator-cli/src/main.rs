@@ -1241,6 +1241,9 @@ fn run_boot(args: BootArgs) -> Result<()> {
                 Some(vmm_sink.clone()),
                 Some(input_rx),
             );
+            if let Err(ref e) = res {
+                eprintln!("amulator-vmm error: {e:#}");
+            }
             vmm_sink.request_quit();
             res
         })?;

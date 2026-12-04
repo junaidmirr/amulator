@@ -364,6 +364,7 @@ pub struct WindowDisplaySink {
     xrgb_frames: AtomicU64,
     debug_overlay: AtomicBool,
     guest_ready: AtomicBool,
+    quit_requested: AtomicBool,
     status_banner: Mutex<Option<(String, Instant)>>,
     install_state: Mutex<Option<InstallState>>,
     proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
@@ -407,6 +408,7 @@ impl WindowDisplaySink {
             xrgb_frames: AtomicU64::new(0),
             debug_overlay: AtomicBool::new(false),
             guest_ready: AtomicBool::new(false),
+            quit_requested: AtomicBool::new(false),
             status_banner: Mutex::new(None),
             install_state: Mutex::new(None),
             proxy: Mutex::new(None),
@@ -510,6 +512,7 @@ impl WindowDisplaySink {
     }
 
     pub fn request_quit(&self) {
+        self.quit_requested.store(true, Ordering::Release);
         if let Some(ref p) = *self.proxy.lock().unwrap() {
             let _ = p.send_event(UserEvent::Quit);
         }
@@ -636,6 +639,9 @@ where
         .map_err(|e| e.to_string())?;
     let proxy = event_loop.create_proxy();
     *sink.proxy.lock().unwrap() = Some(proxy.clone());
+    if sink.quit_requested.load(Ordering::Acquire) {
+        let _ = proxy.send_event(UserEvent::Quit);
+    }
 
     let mut app = App {
         title: title.to_string(),
