@@ -96,6 +96,10 @@ pub enum DisplayInputEvent {
         level: u8,
         ac: bool,
     },
+    Location {
+        lat: f64,
+        lon: f64,
+    },
     SaveSettings(EmulatorSettings),
     RestartEmulator,
 }
@@ -403,6 +407,7 @@ pub(crate) enum UserEvent {
     ToggleFullscreen,
     DropFile(PathBuf),
     Battery { level: u8, ac: bool },
+    Location { lat: f64, lon: f64 },
     ApplySettings(EmulatorSettings),
     SaveAndRestart(EmulatorSettings),
 }
@@ -889,6 +894,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Battery { level, ac } => {
                 (self.on_input)(DisplayInputEvent::Battery { level, ac });
+            }
+            UserEvent::Location { lat, lon } => {
+                (self.on_input)(DisplayInputEvent::Location { lat, lon });
             }
             UserEvent::ApplySettings(new_settings) => {
                 let needs_restart = new_settings.gpu != self.settings.gpu

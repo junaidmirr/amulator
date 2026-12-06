@@ -100,6 +100,7 @@ struct UiShared {
     mic_check: usize,
     bat_popup: usize,
     bat_ac_check: usize,
+    loc_popup: usize,
     apply_btn: usize,
     restart_btn: usize,
     orig_settings: EmulatorSettings,
@@ -274,6 +275,19 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
                 (lvl, checkbox_state(st.bat_ac_check as *mut c_void) != 0)
             };
             let _ = st.proxy.send_event(UserEvent::Battery { level, ac });
+        }
+        24 => {
+            // SAFETY: `loc_popup` is a live `NSPopUpButton*` on the main thread.
+            let (lat, lon) = unsafe {
+                match popup_index(st.loc_popup as *mut c_void) {
+                    1 => (40.7128, -74.0060),
+                    2 => (51.5074, -0.1278),
+                    3 => (35.6762, 139.6503),
+                    4 => (-33.8688, 151.2093),
+                    _ => (37.7749, -122.4194),
+                }
+            };
+            let _ = st.proxy.send_event(UserEvent::Location { lat, lon });
         }
         22 => {
             let proxy = st.proxy.clone();
@@ -746,6 +760,7 @@ impl MacToolbar {
                 mic_check: sc.mic_check as usize,
                 bat_popup: sc.bat_popup as usize,
                 bat_ac_check: sc.bat_ac_check as usize,
+                loc_popup: sc.loc_popup as usize,
                 apply_btn: sc.apply_btn as usize,
                 restart_btn: sc.restart_btn as usize,
                 orig_settings: settings.clone(),
@@ -1546,6 +1561,7 @@ struct SettingsControls {
     mic_check: *mut c_void,
     bat_popup: *mut c_void,
     bat_ac_check: *mut c_void,
+    loc_popup: *mut c_void,
     apply_btn: *mut c_void,
     restart_btn: *mut c_void,
 }
@@ -1560,7 +1576,7 @@ unsafe fn build_settings_panel(
             origin: CGPoint { x: 240.0, y: 240.0 },
             size: CGSize {
                 width: 360.0,
-                height: 394.0,
+                height: 428.0,
             },
         },
         NS_WINDOW_STYLE_TITLED | NS_WINDOW_STYLE_CLOSABLE,
@@ -1576,6 +1592,7 @@ unsafe fn build_settings_panel(
             mic_check: std::ptr::null_mut(),
             bat_popup: std::ptr::null_mut(),
             bat_ac_check: std::ptr::null_mut(),
+            loc_popup: std::ptr::null_mut(),
             apply_btn: std::ptr::null_mut(),
             restart_btn: std::ptr::null_mut(),
         };
@@ -1603,7 +1620,7 @@ unsafe fn build_settings_panel(
 
     let sc_lbl = make_label(
         CGRect {
-            origin: CGPoint { x: 18.0, y: 344.0 },
+            origin: CGPoint { x: 18.0, y: 378.0 },
             size: CGSize { width: 324.0, height: 36.0 },
         },
         "Shortcuts: Cmd+P Power | Cmd+Up/Dn Vol | Cmd+L/R Rotate\nCmd+S Shot | Cmd+H Home | Cmd+B Back | Cmd+O Recents | Cmd+F/T",
@@ -1613,25 +1630,26 @@ unsafe fn build_settings_panel(
     }
     let unavail = make_label(
         CGRect {
-            origin: CGPoint { x: 18.0, y: 322.0 },
+            origin: CGPoint { x: 18.0, y: 356.0 },
             size: CGSize {
                 width: 324.0,
                 height: 18.0,
             },
         },
-        "GPS, sensors, camera: not available yet.",
+        "Sensors, camera: not available yet.",
     );
     if !unavail.is_null() {
         add_subview(view, unavail);
     }
 
     let rows: &[(&str, f64)] = &[
-        ("Graphics *:", 290.0),
-        ("Resolution *:", 256.0),
-        ("Window Scale:", 222.0),
-        ("vCPUs *:", 188.0),
-        ("RAM *:", 154.0),
-        ("Battery:", 84.0),
+        ("Graphics *:", 324.0),
+        ("Resolution *:", 290.0),
+        ("Window Scale:", 256.0),
+        ("vCPUs *:", 222.0),
+        ("RAM *:", 188.0),
+        ("Battery:", 118.0),
+        ("Location:", 84.0),
     ];
     for &(lbl, y) in rows {
         let l = make_label(
@@ -1652,7 +1670,7 @@ unsafe fn build_settings_panel(
     let gpu_sel = usize::from(settings.gpu == "software");
     let gpu_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 286.0 },
+            origin: CGPoint { x: 136.0, y: 320.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1683,7 +1701,7 @@ unsafe fn build_settings_panel(
     };
     let res_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 252.0 },
+            origin: CGPoint { x: 136.0, y: 286.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1703,7 +1721,7 @@ unsafe fn build_settings_panel(
     };
     let scale_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 218.0 },
+            origin: CGPoint { x: 136.0, y: 252.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1722,7 +1740,7 @@ unsafe fn build_settings_panel(
     };
     let cpu_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 184.0 },
+            origin: CGPoint { x: 136.0, y: 218.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1741,7 +1759,7 @@ unsafe fn build_settings_panel(
     };
     let ram_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 150.0 },
+            origin: CGPoint { x: 136.0, y: 184.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1754,7 +1772,7 @@ unsafe fn build_settings_panel(
 
     let mic_check = make_button(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 118.0 },
+            origin: CGPoint { x: 136.0, y: 152.0 },
             size: CGSize {
                 width: 204.0,
                 height: 22.0,
@@ -1845,7 +1863,7 @@ unsafe fn build_settings_panel(
 
     let bat_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 80.0 },
+            origin: CGPoint { x: 136.0, y: 114.0 },
             size: CGSize {
                 width: 112.0,
                 height: 26.0,
@@ -1859,7 +1877,7 @@ unsafe fn build_settings_panel(
 
     let bat_ac_check = make_button(
         CGRect {
-            origin: CGPoint { x: 256.0, y: 82.0 },
+            origin: CGPoint { x: 256.0, y: 116.0 },
             size: CGSize {
                 width: 84.0,
                 height: 22.0,
@@ -1881,6 +1899,26 @@ unsafe fn build_settings_panel(
         add_subview(view, bat_ac_check);
     }
 
+    let loc_popup = make_popup(
+        CGRect {
+            origin: CGPoint { x: 136.0, y: 80.0 },
+            size: CGSize {
+                width: 204.0,
+                height: 26.0,
+            },
+        },
+        &[
+            "San Francisco (37.77, -122.42)",
+            "New York (40.71, -74.01)",
+            "London (51.51, -0.13)",
+            "Tokyo (35.68, 139.65)",
+            "Sydney (-33.87, 151.21)",
+        ],
+        0,
+    );
+    add_subview(view, loc_popup);
+    wire_control_action(loc_popup, target, action_sel, 24);
+
     SettingsControls {
         panel,
         gpu_popup,
@@ -1891,6 +1929,7 @@ unsafe fn build_settings_panel(
         mic_check,
         bat_popup,
         bat_ac_check,
+        loc_popup,
         apply_btn,
         restart_btn,
     }

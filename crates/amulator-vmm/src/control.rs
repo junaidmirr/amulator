@@ -11,7 +11,7 @@ pub enum KeyAction {
     Tap,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlCommand {
     Status,
     Stats,
@@ -26,9 +26,10 @@ pub enum ControlCommand {
     SnapshotList { dir: String },
     SetClipboard { text: String },
     Battery { level: u8, ac: bool },
+    Location { lat: f64, lon: f64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedControlRequest {
     pub versioned: bool,
     pub cmd: ControlCommand,
@@ -190,6 +191,30 @@ pub fn parse_control_line(raw: &str) -> Result<ParsedControlRequest, String> {
             return Err("unexpected extra arguments to battery".to_string());
         }
         ControlCommand::Battery { level, ac }
+    } else if let Some(rest) = body.strip_prefix("location ") {
+        let mut parts = rest.split_whitespace();
+        let lat_s = parts
+            .next()
+            .ok_or_else(|| "usage: location <lat> <lon>".to_string())?;
+        let lon_s = parts
+            .next()
+            .ok_or_else(|| "usage: location <lat> <lon>".to_string())?;
+        if parts.next().is_some() {
+            return Err("unexpected extra arguments to location".to_string());
+        }
+        let lat: f64 = lat_s
+            .parse()
+            .map_err(|_| format!("invalid latitude '{lat_s}'"))?;
+        let lon: f64 = lon_s
+            .parse()
+            .map_err(|_| format!("invalid longitude '{lon_s}'"))?;
+        if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            return Err(format!("latitude {lat} out of range -90..=90"));
+        }
+        if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+            return Err(format!("longitude {lon} out of range -180..=180"));
+        }
+        ControlCommand::Location { lat, lon }
     } else {
         return Err(format!("unknown command '{body}'"));
     };
@@ -289,6 +314,16 @@ mod tests {
                 }
             }
         );
+        assert_eq!(
+            parse_control_line("v1 location 37.7749 -122.4194").unwrap(),
+            ParsedControlRequest {
+                versioned: true,
+                cmd: ControlCommand::Location {
+                    lat: 37.7749,
+                    lon: -122.4194
+                }
+            }
+        );
     }
 
     #[test]
@@ -301,6 +336,9 @@ mod tests {
         assert!(parse_control_line("v1 snapshot save ../../escape").is_err());
         assert!(parse_control_line("v1 battery 101 ac").is_err());
         assert!(parse_control_line("v1 battery 50 nuclear").is_err());
+        assert!(parse_control_line("v1 location 91.0 0.0").is_err());
+        assert!(parse_control_line("v1 location 0.0 -181.0").is_err());
+        assert!(parse_control_line("v1 location NaN 0.0").is_err());
         assert!(parse_control_line("v1 status\x00").is_err());
         let big = format!("v1 set-clipboard {}", "a".repeat(MAX_CLIPBOARD_LEN + 1));
         assert!(parse_control_line(&big).is_err());

@@ -1353,6 +1353,10 @@ fn run_boot(args: BootArgs) -> Result<()> {
                 let b = banner_sink.clone();
                 std::thread::spawn(move || apply_guest_battery(adb_port, level, ac, Some(&b)));
             }
+            DisplayInputEvent::Location { lat, lon } => {
+                let b = banner_sink.clone();
+                std::thread::spawn(move || apply_guest_location(adb_port, lat, lon, &b));
+            }
             DisplayInputEvent::Screenshot => {
                 let b = banner_sink.clone();
                 let dir = screenshot_dir.clone();
@@ -1722,6 +1726,32 @@ fn apply_guest_battery(
         } else {
             b.set_status_banner("Battery update failed (guest not ready)");
         }
+    }
+}
+
+fn apply_guest_location(
+    adb_port: u16,
+    lat: f64,
+    lon: f64,
+    banner: &amulator_display::WindowDisplaySink,
+) {
+    let Some(adb) = find_adb_binary() else {
+        banner.set_status_banner("Location requires adb");
+        return;
+    };
+    let target = format!("127.0.0.1:{adb_port}");
+    let _ = Command::new(&adb).args(["connect", &target]).output();
+    let cmd_str = format!(
+        "appops set com.android.shell android:mock_location allow && (cmd location providers add-test-provider gps 2>/dev/null || true) && cmd location providers set-test-provider-enabled gps true && cmd location providers set-test-provider-location gps --location {lat:.6},{lon:.6}"
+    );
+    let ok = Command::new(&adb)
+        .args(["-s", &target, "shell", &cmd_str])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        banner.set_status_banner(format!("Location {lat:.4}, {lon:.4}"));
+    } else {
+        banner.set_status_banner("Location failed (requires Android 12+ guest)");
     }
 }
 
