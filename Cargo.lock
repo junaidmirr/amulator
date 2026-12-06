@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-audio"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "amulator-devices",
  "cpal",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "amulator-display",
  "amulator-hv",
@@ -189,14 +189,14 @@ dependencies = [
 
 [[package]]
 name = "amulator-devices"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "amulator-display"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "png",
  "softbuffer",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-gpu3d"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-hv"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-manager"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "amulator-manager-core",
  "anyhow",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-manager-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "libc",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-net"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-virtio"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "amulator-devices",
  "amulator-display",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "amulator-vmm"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "amulator-audio",
  "amulator-devices",
