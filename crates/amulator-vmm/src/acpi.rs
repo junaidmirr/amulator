@@ -119,8 +119,78 @@ pub fn write_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<()> {
         dev.extend_from_slice(&aml_pkg_len(dev_body.len()));
         dev.extend_from_slice(&dev_body);
 
+        // Device (ACAD) { Name (_HID, "ACPI0003") Method (_PSR, 0) { Return (One) } }
+        let mut psr_body = b"_PSR".to_vec();
+        psr_body.extend_from_slice(&[0x00, 0xa4, 0x01]); // flags=0, Return(One)
+        let mut acad_body = b"ACAD".to_vec();
+        acad_body.extend_from_slice(&[0x08, b'_', b'H', b'I', b'D', 0x0d]);
+        acad_body.extend_from_slice(b"ACPI0003\0");
+        acad_body.push(0x14); // MethodOp
+        acad_body.extend_from_slice(&aml_pkg_len(psr_body.len()));
+        acad_body.extend_from_slice(&psr_body);
+
+        let mut acad = vec![0x5b, 0x82]; // DeviceOp
+        acad.extend_from_slice(&aml_pkg_len(acad_body.len()));
+        acad.extend_from_slice(&acad_body);
+
+        // Device (BAT0) { Name (_HID, EisaId("PNP0C0A")) Method (_STA) Method (_BIF) Method (_BST) }
+        let mut sta_body = b"_STA".to_vec();
+        sta_body.extend_from_slice(&[0x00, 0xa4, 0x0a, 0x1f]); // flags=0, Return(0x1f)
+
+        let mut bif_pkg_body = vec![
+            0x0d, // 13 elements
+            0x00, // Power Unit: mWh
+            0x0b, 0x10, 0x27, // Design Capacity: 10000
+            0x0b, 0x10, 0x27, // Last Full Charge Capacity: 10000
+            0x01, // Rechargeable
+            0x0b, 0xe0, 0x2e, // Design Voltage: 12000 mV
+            0x0b, 0xf4, 0x01, // Warning: 500
+            0x0a, 0xc8, // Low: 200
+            0x01, // Granularity 1
+            0x01, // Granularity 2
+        ];
+        for s in [
+            &b"BAT0\0"[..],
+            &b"0001\0"[..],
+            &b"Li-Ion\0"[..],
+            &b"Amulator\0"[..],
+        ] {
+            bif_pkg_body.push(0x0d);
+            bif_pkg_body.extend_from_slice(s);
+        }
+        let mut bif_body = b"_BIF".to_vec();
+        bif_body.extend_from_slice(&[0x00, 0xa4, 0x12]); // flags=0, Return(Package)
+        bif_body.extend_from_slice(&aml_pkg_len(bif_pkg_body.len()));
+        bif_body.extend_from_slice(&bif_pkg_body);
+
+        let bst_pkg_body = [
+            0x04, // 4 elements
+            0x00, // State: 0 (Full / idle on AC)
+            0x00, // Present Rate: 0
+            0x0b, 0x10, 0x27, // Remaining Capacity: 10000
+            0x0b, 0xe0, 0x2e, // Present Voltage: 12000 mV
+        ];
+        let mut bst_body = b"_BST".to_vec();
+        bst_body.extend_from_slice(&[0x00, 0xa4, 0x12]); // flags=0, Return(Package)
+        bst_body.extend_from_slice(&aml_pkg_len(bst_pkg_body.len()));
+        bst_body.extend_from_slice(&bst_pkg_body);
+
+        let mut bat_body = b"BAT0".to_vec();
+        bat_body.extend_from_slice(&[0x08, b'_', b'H', b'I', b'D', 0x0c, 0x41, 0xd0, 0x0c, 0x0a]);
+        bat_body.extend_from_slice(&[0x08, b'_', b'U', b'I', b'D', 0x00]);
+        for m in [&sta_body, &bif_body, &bst_body] {
+            bat_body.push(0x14); // MethodOp
+            bat_body.extend_from_slice(&aml_pkg_len(m.len()));
+            bat_body.extend_from_slice(m);
+        }
+        let mut bat = vec![0x5b, 0x82]; // DeviceOp
+        bat.extend_from_slice(&aml_pkg_len(bat_body.len()));
+        bat.extend_from_slice(&bat_body);
+
         let mut scope_body = b"_SB_".to_vec();
         scope_body.extend_from_slice(&dev);
+        scope_body.extend_from_slice(&acad);
+        scope_body.extend_from_slice(&bat);
 
         aml.push(0x10); // ScopeOp
         aml.extend_from_slice(&aml_pkg_len(scope_body.len()));

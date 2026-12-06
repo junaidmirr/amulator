@@ -368,7 +368,9 @@ fn run_vcpu_loop<V: Vcpu>(
                     }
                     continue;
                 }
-                debug!(exits, "guest executed HLT");
+                eprintln!(
+                    "[vmm] vcpu {vcpu_id} halted: guest executed HLT with IF=0 (exits={exits})"
+                );
                 return Ok(RunStats {
                     stop_reason: StopReason::Halted,
                     exits,
@@ -386,6 +388,7 @@ fn run_vcpu_loop<V: Vcpu>(
                     || (port == 0xcf9 && (data & 0x06) != 0)
                     || (port == 0x64 && data == 0xfe)
                 {
+                    eprintln!("[vmm] vcpu {vcpu_id} shutdown via IO port {port:#x} data={data:#x} (exits={exits})");
                     shutdown.store(true, Ordering::Release);
                     if let Some(g) = wake_gate {
                         g.wake();
