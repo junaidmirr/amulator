@@ -61,6 +61,7 @@ pub struct Lapic {
     tsc_hz: u64,
     pending_ipis: VecDeque<u8>,
     pending_sipi: Option<u8>,
+    isr: [u32; 8],
 }
 
 impl Snapshot for Lapic {
@@ -211,6 +212,7 @@ impl Lapic {
             tsc_hz: 2_000_000_000,
             pending_ipis: VecDeque::new(),
             pending_sipi: None,
+            isr: [0; 8],
         }
     }
 
@@ -311,42 +313,58 @@ impl Lapic {
 
     /// Returns a pending IPI or expired timer vector if ready, plus `Some(next_ns)` to re-arm periodic.
     pub fn poll_timer(&mut self) -> (Option<u8>, Option<u64>) {
-        if let Some(vec) = self.pending_ipis.pop_front() {
-            return (Some(vec), None);
-        }
-        if self.timer_masked() {
-            return (None, None);
-        }
-        let Some(deadline) = self.timer_deadline else {
-            return (None, None);
-        };
-        let now = Instant::now();
-        if now < deadline {
-            return (None, None);
-        }
-        let vec = (self.lvt_timer & 0xff) as u8;
-        match self.timer_mode() {
-            TimerMode::Periodic if !self.timer_period.is_zero() => {
-                let mut next = deadline + self.timer_period;
-                if next <= now {
-                    next = now + self.timer_period;
+        let (vec, rearm) = if let Some(vec) = self.pending_ipis.pop_front() {
+            (Some(vec), None)
+        } else if self.timer_masked() {
+            (None, None)
+        } else if let Some(deadline) = self.timer_deadline {
+            let now = Instant::now();
+            if now < deadline {
+                (None, None)
+            } else {
+                let vec = (self.lvt_timer & 0xff) as u8;
+                match self.timer_mode() {
+                    TimerMode::Periodic if !self.timer_period.is_zero() => {
+                        let mut next = deadline + self.timer_period;
+                        if next <= now {
+                            next = now + self.timer_period;
+                        }
+                        self.timer_deadline = Some(next);
+                        self.timer_start = now;
+                        let next_ns = next.saturating_duration_since(now).as_nanos() as u64;
+                        (Some(vec), Some(next_ns))
+                    }
+                    TimerMode::TscDeadline => {
+                        self.tsc_deadline = 0;
+                        self.timer_deadline = None;
+                        (Some(vec), None)
+                    }
+                    _ => {
+                        self.timer_init = 0;
+                        self.timer_deadline = None;
+                        (Some(vec), None)
+                    }
                 }
-                self.timer_deadline = Some(next);
-                self.timer_start = now;
-                let next_ns = next.saturating_duration_since(now).as_nanos() as u64;
-                (Some(vec), Some(next_ns))
             }
-            TimerMode::TscDeadline => {
-                self.tsc_deadline = 0;
-                self.timer_deadline = None;
-                (Some(vec), None)
-            }
-            _ => {
-                self.timer_init = 0;
-                self.timer_deadline = None;
-                (Some(vec), None)
+        } else {
+            (None, None)
+        };
+        if let Some(v) = vec {
+            self.isr[usize::from(v >> 5)] |= 1 << (v & 31);
+        }
+        (vec, rearm)
+    }
+
+    fn eoi(&mut self) -> Option<u8> {
+        for word_idx in (0..8).rev() {
+            let word = self.isr[word_idx];
+            if word != 0 {
+                let bit = 31 - word.leading_zeros() as usize;
+                self.isr[word_idx] &= !(1 << bit);
+                return Some(((word_idx << 5) | bit) as u8);
             }
         }
+        None
     }
 
     fn mmio_read_local(&self, offset: u64) -> u32 {
@@ -435,6 +453,7 @@ pub struct LapicCluster {
     lapics: Vec<Lapic>,
     waker: Option<VcpuWaker>,
     timer_armer: Option<TimerArmer>,
+    pending_eois: Vec<u8>,
 }
 
 impl LapicCluster {
@@ -445,7 +464,12 @@ impl LapicCluster {
             lapics,
             waker: None,
             timer_armer: None,
+            pending_eois: Vec::new(),
         }
+    }
+
+    pub fn drain_eois(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending_eois)
     }
 
     pub fn set_tsc_hz(&mut self, tsc_hz: u64) {
@@ -501,6 +525,52 @@ impl LapicCluster {
         self.lapics
             .get_mut(usize::from(vcpu_id))
             .and_then(|l| l.pending_sipi.take())
+    }
+
+    /// Injects an x86 MSI/MSI-X message (`0xFEE0_0000` range) into the target vCPU's LAPIC.
+    pub fn inject_msi(&mut self, addr: u64, data: u32) {
+        if ((addr >> 20) & 0xfff) != 0xfee {
+            return;
+        }
+        let vector = (data & 0xff) as u8;
+        if vector < 0x10 {
+            return;
+        }
+        let delivery_mode = (data >> 8) & 0x7;
+        if delivery_mode > 1 {
+            return;
+        }
+        let dest_logical = (addr & (1 << 2)) != 0;
+        let dest = ((addr >> 12) & 0xff) as usize;
+
+        let mut targets: Vec<usize> = if dest_logical {
+            (0..self.lapics.len())
+                .filter(|&i| {
+                    let ldr_bits = (self.lapics[i].ldr >> 24) as usize;
+                    ldr_bits != 0 && (ldr_bits & dest) != 0
+                })
+                .collect()
+        } else if dest == 0xff {
+            (0..self.lapics.len()).collect()
+        } else if dest < self.lapics.len() {
+            vec![dest]
+        } else {
+            Vec::new()
+        };
+
+        if delivery_mode == 1 && targets.len() > 1 {
+            targets.truncate(1);
+        }
+
+        for idx in targets {
+            let lapic = &mut self.lapics[idx];
+            if !lapic.pending_ipis.contains(&vector) {
+                lapic.pending_ipis.push_back(vector);
+            }
+            if let Some(ref waker) = self.waker {
+                waker(idx as u8);
+            }
+        }
     }
 
     fn deliver_icr(&mut self, sender_id: u8, icr_lo: u32, icr_hi: u32) {
@@ -569,12 +639,16 @@ impl Device for LapicCluster {
         let offset = addr.saturating_sub(LAPIC_BASE);
         let sender = current_vcpu_id();
         let id = usize::from(sender);
-        let (icr_hi, arm_change) = if let Some(l) = self.lapics.get_mut(id) {
+        let (icr_hi, arm_change, eoi_vec) = if let Some(l) = self.lapics.get_mut(id) {
             let arm = l.mmio_write_local(offset, val);
-            (l.icr_hi, arm)
+            let eoi = if offset == 0x0b0 { l.eoi() } else { None };
+            (l.icr_hi, arm, eoi)
         } else {
             return;
         };
+        if let Some(vec) = eoi_vec {
+            self.pending_eois.push(vec);
+        }
         if let Some(arm) = arm_change {
             if let Some(ref armer) = self.timer_armer {
                 armer(sender, arm);

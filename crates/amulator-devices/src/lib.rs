@@ -2,6 +2,7 @@
 
 pub mod bus;
 pub mod cmos;
+pub mod ioapic;
 pub mod lapic;
 pub mod pci;
 pub mod pic;
@@ -11,6 +12,7 @@ pub mod uart;
 
 pub use bus::{Bus, Device};
 pub use cmos::CmosRtc;
+pub use ioapic::{IoApic, IOAPIC_BASE, IOAPIC_SIZE};
 pub use lapic::{
     set_current_vcpu_id, Lapic, LapicCluster, IA32_TSC_DEADLINE_MSR, LAPIC_BASE, LAPIC_SIZE,
 };

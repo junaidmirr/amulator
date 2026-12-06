@@ -224,9 +224,9 @@ pub fn write_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<()> {
     write_sdt_header(&mut fadt, b"FACP", 3);
     mem.write_bytes(FADT_ADDR, &fadt)?;
 
-    // 4. MADT ("APIC", 44-byte header + 8 bytes per CPU)
+    // 4. MADT ("APIC", 44-byte header + 8 bytes per CPU + 12-byte IOAPIC + 2x10-byte ISO)
     let count = usize::from(num_cpus.max(1));
-    let mut madt = vec![0u8; 44 + count * 8];
+    let mut madt = vec![0u8; 44 + count * 8 + 12 + 10 + 10];
     madt[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes()); // LAPIC address
     madt[40..44].copy_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT (dual 8259 PICs)
     for cpu in 0..count {
@@ -237,6 +237,29 @@ pub fn write_acpi_tables(mem: &mut GuestMemory, num_cpus: u8) -> Result<()> {
         madt[off + 3] = cpu as u8; // APIC ID
         madt[off + 4..off + 8].copy_from_slice(&1u32.to_le_bytes()); // Enabled
     }
+    let mut off = 44 + count * 8;
+    // Type 1: I/O APIC (id=0, addr=0xFEC0_0000, gsi_base=0)
+    madt[off] = 1;
+    madt[off + 1] = 12;
+    madt[off + 2] = 0;
+    madt[off + 4..off + 8].copy_from_slice(&0xfec0_0000u32.to_le_bytes());
+    madt[off + 8..off + 12].copy_from_slice(&0u32.to_le_bytes());
+    off += 12;
+    // Type 2: Interrupt Source Override (IRQ 0 -> GSI 2)
+    madt[off] = 2;
+    madt[off + 1] = 10;
+    madt[off + 2] = 0; // Bus: ISA
+    madt[off + 3] = 0; // Source: IRQ 0
+    madt[off + 4..off + 8].copy_from_slice(&2u32.to_le_bytes());
+    madt[off + 8..off + 10].copy_from_slice(&0u16.to_le_bytes());
+    off += 10;
+    // Type 2: Interrupt Source Override (IRQ 9 -> GSI 9, active-low level)
+    madt[off] = 2;
+    madt[off + 1] = 10;
+    madt[off + 2] = 0; // Bus: ISA
+    madt[off + 3] = 9; // Source: IRQ 9
+    madt[off + 4..off + 8].copy_from_slice(&9u32.to_le_bytes());
+    madt[off + 8..off + 10].copy_from_slice(&0x000fu16.to_le_bytes());
     write_sdt_header(&mut madt, b"APIC", 1);
     mem.write_bytes(MADT_ADDR, &madt)?;
 

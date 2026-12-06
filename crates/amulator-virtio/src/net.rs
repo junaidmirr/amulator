@@ -7,7 +7,7 @@ use amulator_net::{LoopbackBackend, NetBackend};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::device::VirtioDevice;
-use crate::queue::VirtQueue;
+use crate::queue::{VirtQueue, VIRTIO_RING_F_EVENT_IDX};
 
 const VIRTIO_ID_NET: u32 = 1;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
@@ -41,7 +41,7 @@ impl VirtioNet {
         if !rx_queue.ready {
             return false;
         }
-        let mut raised = false;
+        let old_used = rx_queue.next_used();
         while rx_queue.has_avail(self.mem.as_ref()) {
             let Some(frame) = self.backend.recv_frame() else {
                 break;
@@ -86,14 +86,9 @@ impl VirtioNet {
                     offset += take;
                 }
             }
-            if rx_queue
-                .push_used(self.mem.as_ref(), chain.head_idx, offset as u32)
-                .is_ok()
-            {
-                raised = true;
-            }
+            let _ = rx_queue.push_used(self.mem.as_ref(), chain.head_idx, offset as u32);
         }
-        raised
+        rx_queue.should_notify(self.mem.as_ref(), old_used)
     }
 }
 
@@ -103,7 +98,7 @@ impl VirtioDevice for VirtioNet {
     }
 
     fn features(&self) -> u64 {
-        VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS
+        VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_RING_F_EVENT_IDX
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
@@ -130,6 +125,7 @@ impl VirtioDevice for VirtioNet {
             }
             1 => {
                 if let Some(tx) = queues.get_mut(1) {
+                    let old_used = tx.next_used();
                     while let Ok(Some(chain)) = tx.pop_avail(self.mem.as_ref()) {
                         let mut pkt = Vec::new();
                         for d in chain.descs {
@@ -144,10 +140,9 @@ impl VirtioDevice for VirtioNet {
                         if pkt.len() > VIRTIO_NET_HDR_SIZE {
                             let _ = self.backend.send_frame(&pkt[VIRTIO_NET_HDR_SIZE..]);
                         }
-                        if tx.push_used(self.mem.as_ref(), chain.head_idx, 0).is_ok() {
-                            raised = true;
-                        }
+                        let _ = tx.push_used(self.mem.as_ref(), chain.head_idx, 0);
                     }
+                    raised |= tx.should_notify(self.mem.as_ref(), old_used);
                 }
                 if let Some(rx) = queues.get_mut(0) {
                     raised |= self.drain_rx(rx);

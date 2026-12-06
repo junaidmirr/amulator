@@ -15,9 +15,9 @@ use amulator_devices::snapshot::{
     SnapshotWriter, FLAG_ZSTD_RAM,
 };
 use amulator_devices::{
-    set_current_vcpu_id, Bus, CmosRtc, LapicCluster, PciHostBridge, Pic8259, Pit8254, Uart8250,
-    COM1_IRQ, COM1_PORT, IA32_TSC_DEADLINE_MSR, LAPIC_BASE, LAPIC_SIZE, PCI_CONFIG_ADDR_PORT,
-    PIT_IRQ,
+    set_current_vcpu_id, Bus, CmosRtc, IoApic, LapicCluster, PciHostBridge, Pic8259, Pit8254,
+    Uart8250, COM1_IRQ, COM1_PORT, IA32_TSC_DEADLINE_MSR, IOAPIC_BASE, IOAPIC_SIZE, LAPIC_BASE,
+    LAPIC_SIZE, PCI_CONFIG_ADDR_PORT, PIT_IRQ,
 };
 use amulator_display::{DisplayInputEvent, DisplaySink};
 use amulator_hv::{Hypervisor, MemPerm, Reg, Segment, SegmentReg, Vcpu, VcpuSnapshot, Vm, VmExit};
@@ -134,6 +134,7 @@ struct PlatformDevices {
     pit: Arc<Mutex<Pit8254>>,
     cmos: Arc<Mutex<CmosRtc>>,
     lapic: Arc<Mutex<LapicCluster>>,
+    ioapic: Arc<Mutex<IoApic>>,
     pci: Arc<Mutex<PciHostBridge>>,
     virtio_devs: Vec<(u8, Arc<Mutex<dyn VirtioTransport>>)>,
     ac97: Option<Arc<Mutex<Ac97Pci>>>,
@@ -149,6 +150,7 @@ impl PlatformDevices {
         let pit = Arc::new(Mutex::new(Pit8254::new()));
         let cmos = Arc::new(Mutex::new(CmosRtc::new()));
         let lapic = Arc::new(Mutex::new(LapicCluster::new(num_cpus)));
+        let ioapic = Arc::new(Mutex::new(IoApic::new()));
         let pci = Arc::new(Mutex::new(PciHostBridge::new()));
 
         bus.register_pio(COM1_PORT, 8, uart.clone());
@@ -159,6 +161,7 @@ impl PlatformDevices {
         bus.register_pio(0x70, 2, cmos.clone());
         bus.register_pio(PCI_CONFIG_ADDR_PORT, 8, pci.clone());
         bus.register_mmio(LAPIC_BASE, LAPIC_SIZE, lapic.clone());
+        bus.register_mmio(IOAPIC_BASE, IOAPIC_SIZE, ioapic.clone());
 
         Self {
             bus,
@@ -167,6 +170,7 @@ impl PlatformDevices {
             pit,
             cmos,
             lapic,
+            ioapic,
             pci,
             virtio_devs: Vec::new(),
             ac97: None,
@@ -189,7 +193,58 @@ impl PlatformDevices {
         self.virtio_devs.push((irq, pci_dev));
     }
 
+    fn set_isa_irq(&self, irq: u8, level: bool) {
+        let gsi = if irq == PIT_IRQ { 2 } else { irq };
+        let mut ioapic = self.ioapic.lock().unwrap();
+        if !ioapic.is_masked(gsi) {
+            if let Some((addr, data)) = ioapic.set_irq(gsi, level) {
+                drop(ioapic);
+                self.lapic.lock().unwrap().inject_msi(addr, data);
+            }
+        } else if level {
+            drop(ioapic);
+            self.pic.lock().unwrap().raise_irq(irq);
+        }
+    }
+
+    fn raise_isa_irq(&self, irq: u8) {
+        self.set_isa_irq(irq, false);
+        self.set_isa_irq(irq, true);
+    }
+
     fn has_pending_irq(&self, vcpu_id: u8, rx: Option<&mpsc::Receiver<Vec<u8>>>) -> bool {
+        let eois = self.lapic.lock().unwrap().drain_eois();
+        if !eois.is_empty() {
+            let mut msgs = Vec::new();
+            {
+                let mut ioapic = self.ioapic.lock().unwrap();
+                for vec in eois {
+                    msgs.extend(ioapic.eoi(vec));
+                }
+            }
+            if !msgs.is_empty() {
+                let mut lapic = self.lapic.lock().unwrap();
+                for (addr, data) in msgs {
+                    lapic.inject_msi(addr, data);
+                }
+            }
+        }
+        for (irq, dev) in &self.virtio_devs {
+            let mut guard = dev.lock().unwrap();
+            if let Some(msgs) = guard.poll_msix() {
+                drop(guard);
+                if !msgs.is_empty() {
+                    let mut lapic = self.lapic.lock().unwrap();
+                    for (addr, data) in msgs {
+                        lapic.inject_msi(addr, data);
+                    }
+                }
+            } else if vcpu_id == 0 {
+                let level = guard.poll_irq();
+                drop(guard);
+                self.set_isa_irq(*irq, level);
+            }
+        }
         if vcpu_id == 0 {
             if let Some(rx_chan) = rx {
                 while let Ok(bytes) = rx_chan.try_recv() {
@@ -197,26 +252,24 @@ impl PlatformDevices {
                 }
             }
 
-            if !self.pic.lock().unwrap().is_masked(PIT_IRQ) {
+            let pit_unmasked = !self.pic.lock().unwrap().is_masked(PIT_IRQ)
+                || !self.ioapic.lock().unwrap().is_masked(2);
+            if pit_unmasked {
                 let mut pit = self.pit.lock().unwrap();
                 if pit.tick() {
-                    self.pic.lock().unwrap().raise_irq(PIT_IRQ);
+                    let period = pit.period_ns();
+                    drop(pit);
+                    self.raise_isa_irq(PIT_IRQ);
                     if let Some(ref el) = self.event_loop {
-                        el.schedule_pit_timer(Some(pit.period_ns()));
+                        el.schedule_pit_timer(Some(period));
                     }
                 }
             }
-            if self.uart.lock().unwrap().irq_pending() {
-                self.pic.lock().unwrap().raise_irq(COM1_IRQ);
-            }
-            for (irq, dev) in &self.virtio_devs {
-                if dev.lock().unwrap().poll_irq() {
-                    self.pic.lock().unwrap().raise_irq(*irq);
-                }
-            }
+            let uart_irq = self.uart.lock().unwrap().irq_pending();
+            self.set_isa_irq(COM1_IRQ, uart_irq);
             if let Some(ref ac97) = self.ac97 {
                 if let Some(irq) = ac97.lock().unwrap().poll_irq() {
-                    self.pic.lock().unwrap().raise_irq(irq);
+                    self.raise_isa_irq(irq);
                 }
             }
 
@@ -1188,6 +1241,7 @@ struct LoadedSnapshot {
     uart_payload: Vec<u8>,
     pci_payload: Vec<u8>,
     lapic_payload: Vec<u8>,
+    ioapic_payload: Option<Vec<u8>>,
     vdev_payload: Vec<u8>,
     ac97_payload: Option<Vec<u8>>,
 }
@@ -1300,6 +1354,7 @@ fn load_snapshot_metadata(dir: &Path, config: &mut BootConfig) -> Result<LoadedS
         uart_payload: dec.find(*b"UART")?.payload.to_vec(),
         pci_payload: dec.find(*b"PCI0")?.payload.to_vec(),
         lapic_payload: dec.find(*b"LAPI")?.payload.to_vec(),
+        ioapic_payload: dec.find(*b"IOAP").ok().map(|s| s.payload.to_vec()),
         vdev_payload: dec.find(*b"VDEV")?.payload.to_vec(),
         ac97_payload: dec.find(*b"AC97").ok().map(|s| s.payload.to_vec()),
     })
@@ -1330,6 +1385,12 @@ fn apply_loaded_snapshot(devs: &PlatformDevices, snap: &LoadedSnapshot) -> Resul
         .lock()
         .unwrap()
         .restore_state(&mut SnapshotReader::new(&snap.lapic_payload), 1)?;
+    if let Some(ref ioapic_payload) = snap.ioapic_payload {
+        devs.ioapic
+            .lock()
+            .unwrap()
+            .restore_state(&mut SnapshotReader::new(ioapic_payload), 1)?;
+    }
 
     let mut vr = SnapshotReader::new(&snap.vdev_payload);
     let count = vr.read_u32()? as usize;
@@ -1447,6 +1508,12 @@ fn save_vm_snapshot(
         .unwrap()
         .save_state(&mut lapic_w)
         .map_err(|e| e.to_string())?;
+    let mut ioapic_w = SnapshotWriter::new();
+    devs.ioapic
+        .lock()
+        .unwrap()
+        .save_state(&mut ioapic_w)
+        .map_err(|e| e.to_string())?;
 
     let mut vdev_w = SnapshotWriter::new();
     vdev_w.write_u32(devs.virtio_devs.len() as u32);
@@ -1484,6 +1551,11 @@ fn save_vm_snapshot(
             tag: *b"LAPI",
             version: 1,
             payload: lapic_w.into_vec(),
+        },
+        OwnedSection {
+            tag: *b"IOAP",
+            version: 1,
+            payload: ioapic_w.into_vec(),
         },
         OwnedSection {
             tag: *b"PIC0",

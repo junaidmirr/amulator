@@ -678,8 +678,9 @@ fn hvf_android_x86_boots_to_adb_boot_completed() {
     let initrd_path = android_dir.join("initrd.img");
     let iso_path = android_dir.join("android-x86_64-9.0-r2.iso");
     let data_src = android_dir.join("data.img");
-    if !kernel_path.exists() || !initrd_path.exists() || !iso_path.exists() || !data_src.exists() {
-        eprintln!("SKIP: run scripts/fetch-android-image.sh and scripts/make-data-disk.sh first");
+    let make_data_script = manifest.join("../../scripts/make-data-disk.sh");
+    if !kernel_path.exists() || !initrd_path.exists() || !iso_path.exists() {
+        eprintln!("SKIP: run scripts/fetch-android-image.sh first");
         return;
     }
 
@@ -703,7 +704,17 @@ fn hvf_android_x86_boots_to_adb_boot_completed() {
     let initrd = std::fs::read(&initrd_path).unwrap();
     let tmp_data =
         std::env::temp_dir().join(format!("amulator_android_data_{}.img", std::process::id()));
-    std::fs::copy(&data_src, &tmp_data).unwrap();
+    let created_fresh = std::process::Command::new(&make_data_script)
+        .arg(&tmp_data)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !created_fresh {
+        if !data_src.exists() {
+            eprintln!("SKIP: mke2fs unavailable and target/android/data.img missing");
+            return;
+        }
+        std::fs::copy(&data_src, &tmp_data).unwrap();
+    }
 
     let boot_once = |warm: bool| -> Option<(bool, f64, u64, (u32, u32))> {
         let out = Arc::new(Mutex::new(Vec::new()));

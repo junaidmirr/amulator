@@ -9,6 +9,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemory};
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
 pub const VRING_DESC_F_INDIRECT: u16 = 4;
+pub const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum QueueError {
@@ -50,6 +51,7 @@ pub struct VirtQueue {
     pub desc_addr: u64,
     pub avail_addr: u64,
     pub used_addr: u64,
+    pub event_idx: bool,
     next_avail: u16,
     next_used: u16,
 }
@@ -108,9 +110,14 @@ impl VirtQueue {
             desc_addr: 0,
             avail_addr: 0,
             used_addr: 0,
+            event_idx: false,
             next_avail: 0,
             next_used: 0,
         }
+    }
+
+    pub fn next_used(&self) -> u16 {
+        self.next_used
     }
 
     pub fn reset(&mut self) {
@@ -119,6 +126,7 @@ impl VirtQueue {
         self.desc_addr = 0;
         self.avail_addr = 0;
         self.used_addr = 0;
+        self.event_idx = false;
         self.next_avail = 0;
         self.next_used = 0;
     }
@@ -150,7 +158,15 @@ impl VirtQueue {
             .ok_or(QueueError::MemoryOutOfBounds(self.avail_addr))?;
         let avail_idx = read_u16(mem, avail_idx_addr)?;
         if avail_idx == self.next_avail {
-            return Ok(None);
+            if self.event_idx {
+                self.write_avail_event(mem);
+                fence(Ordering::SeqCst);
+                if read_u16(mem, avail_idx_addr)? == self.next_avail {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
         }
 
         fence(Ordering::Acquire);
@@ -223,7 +239,16 @@ impl VirtQueue {
         }
 
         self.next_avail = self.next_avail.wrapping_add(1);
+        if self.event_idx {
+            self.write_avail_event(mem);
+        }
         Ok(Some(AvailChain { head_idx, descs }))
+    }
+
+    fn write_avail_event<M: GuestMemory>(&self, mem: &M) {
+        if let Some(addr) = self.used_addr.checked_add(4 + u64::from(self.size) * 8) {
+            let _ = mem.write_slice(&self.next_avail.to_le_bytes(), GuestAddress(addr));
+        }
     }
 
     /// Writes a completed chain to the used ring and advances `used.idx`.
@@ -263,6 +288,24 @@ impl VirtQueue {
             .map_err(|_| QueueError::MemoryOutOfBounds(used_idx_addr))?;
 
         Ok(())
+    }
+
+    /// Returns `true` if the guest should be notified after advancing `used.idx` from `old_used`.
+    pub fn should_notify<M: GuestMemory>(&self, mem: &M, old_used: u16) -> bool {
+        if self.next_used == old_used || !self.ready || self.size == 0 {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        if self.event_idx {
+            let used_event_addr = self.avail_addr.wrapping_add(4 + u64::from(self.size) * 2);
+            if let Ok(used_event) = read_u16(mem, used_event_addr) {
+                return self.next_used.wrapping_sub(used_event).wrapping_sub(1)
+                    < self.next_used.wrapping_sub(old_used);
+            }
+        } else if let Ok(flags) = read_u16(mem, self.avail_addr) {
+            return (flags & 1) == 0;
+        }
+        true
     }
 }
 
@@ -405,5 +448,23 @@ mod tests {
             q.pop_avail(&mem),
             Err(QueueError::LoopDetected | QueueError::ChainTooLong)
         ));
+    }
+
+    #[test]
+    fn should_notify_wraps_across_u16_boundary() {
+        let mem = test_mem();
+        let mut q = setup_queue(0x1000, 0x2000, 0x3000, 16);
+        q.event_idx = true;
+        q.next_used = 0x0001;
+        // used_event sits at avail_addr + 4 + 2 * size.
+        let used_event_addr = 0x2000 + 4 + 2 * 16;
+        mem.write_slice(&0xffffu16.to_le_bytes(), GuestAddress(used_event_addr))
+            .unwrap();
+        assert!(q.should_notify(&mem, 0xfffe));
+
+        // If used_event is outside (old_used..new_used], no notification fires.
+        mem.write_slice(&0x0001u16.to_le_bytes(), GuestAddress(used_event_addr))
+            .unwrap();
+        assert!(!q.should_notify(&mem, 0xfffe));
     }
 }

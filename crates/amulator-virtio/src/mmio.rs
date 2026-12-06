@@ -5,7 +5,7 @@ use amulator_devices::Device;
 use tracing::warn;
 
 use crate::device::VirtioDevice;
-use crate::queue::VirtQueue;
+use crate::queue::{VirtQueue, VIRTIO_RING_F_EVENT_IDX};
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
 const VIRTIO_MMIO_VERSION: u32 = 2;
@@ -18,6 +18,10 @@ const IRQ_USED_BUFFER: u32 = 1 << 0;
 pub trait VirtioTransport: Send {
     fn reset(&mut self);
     fn poll_irq(&mut self) -> bool;
+    /// Polls for MSI-X `(addr, data)` messages when MSI-X is enabled; `None` uses legacy INTx.
+    fn poll_msix(&mut self) -> Option<Vec<(u64, u32)>> {
+        None
+    }
     fn prepare_snapshot(&mut self) -> SnapResult<()>;
     fn save_transport_state(&self, w: &mut SnapshotWriter) -> SnapResult<()>;
     fn restore_transport_state(
@@ -152,6 +156,7 @@ impl Snapshot for VirtioMmio {
         }
         for q in &mut self.queues {
             q.restore_state(r, 1)?;
+            q.event_idx = (self.driver_features & VIRTIO_RING_F_EVENT_IDX) != 0;
         }
         self.device.ack_features(self.driver_features);
         self.device.restore_device_state(r, 1)
@@ -219,6 +224,10 @@ impl Device for VirtioMmio {
                     _ => {}
                 }
                 self.device.ack_features(self.driver_features);
+                let ev = (self.driver_features & VIRTIO_RING_F_EVENT_IDX) != 0;
+                for q in &mut self.queues {
+                    q.event_idx = ev;
+                }
             }
             0x024 => self.driver_features_sel = val,
             0x030 => self.queue_sel = val,

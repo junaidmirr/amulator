@@ -10,7 +10,7 @@ use amulator_devices::snapshot::{
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::device::VirtioDevice;
-use crate::queue::{AvailChain, VirtQueue};
+use crate::queue::{AvailChain, VirtQueue, VIRTIO_RING_F_EVENT_IDX};
 
 const VIRTIO_ID_BLK: u32 = 2;
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
@@ -170,7 +170,7 @@ impl VirtioDevice for VirtioBlk {
     }
 
     fn features(&self) -> u64 {
-        let mut f = VIRTIO_BLK_F_FLUSH;
+        let mut f = VIRTIO_BLK_F_FLUSH | VIRTIO_RING_F_EVENT_IDX;
         if self.read_only {
             f |= VIRTIO_BLK_F_RO;
         }
@@ -211,16 +211,11 @@ impl VirtioDevice for VirtioBlk {
         let Some(queue) = queues.get_mut(0) else {
             return false;
         };
-        let mut raised = false;
+        let old_used = queue.next_used();
         while let Ok((head_idx, written)) = self.done_rx.try_recv() {
-            if queue
-                .push_used(self.mem.as_ref(), head_idx, written)
-                .is_ok()
-            {
-                raised = true;
-            }
+            let _ = queue.push_used(self.mem.as_ref(), head_idx, written);
         }
-        raised
+        queue.should_notify(self.mem.as_ref(), old_used)
     }
 
     fn prepare_snapshot(&mut self, queues: &mut [VirtQueue]) -> SnapResult<()> {
