@@ -830,6 +830,7 @@ pub fn boot_linux_with_display<H: Hypervisor>(
                             | DisplayInputEvent::Screenshot
                             | DisplayInputEvent::SaveSnapshot
                             | DisplayInputEvent::CopyDiagnostics
+                            | DisplayInputEvent::Battery { .. }
                             | DisplayInputEvent::RestartEmulator => {}
                         }
                     }
@@ -1762,6 +1763,64 @@ fn handle_control_client(
                     format_reply(v, true, "clipboard updated")
                 } else {
                     format_reply(v, false, "pbcopy unavailable")
+                }
+            }
+            ControlCommand::Battery { level, ac } => {
+                let adb_port = config
+                    .net_forwards
+                    .iter()
+                    .find(|f| f.guest_port == 5555)
+                    .map(|f| f.host_port)
+                    .unwrap_or(5555);
+                let target = format!("127.0.0.1:{adb_port}");
+                let status = if ac {
+                    if level >= 100 {
+                        5
+                    } else {
+                        2
+                    }
+                } else {
+                    3
+                };
+                let cmd_str = format!(
+                    "cmd battery set present 1 && cmd battery set level {level} && cmd battery set ac {} && cmd battery set status {status}",
+                    u8::from(ac)
+                );
+                let adb_bin = ["adb", "/opt/homebrew/bin/adb", "/usr/local/bin/adb"]
+                    .into_iter()
+                    .find(|p| {
+                        std::process::Command::new(p)
+                            .arg("version")
+                            .output()
+                            .is_ok()
+                    })
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME").map(|h| {
+                            PathBuf::from(h).join("Library/Android/sdk/platform-tools/adb")
+                        })
+                    })
+                    .filter(|p| p.exists() || p.as_os_str() == "adb");
+                if let Some(adb) = adb_bin {
+                    let _ = std::process::Command::new(&adb)
+                        .args(["connect", &target])
+                        .output();
+                    match std::process::Command::new(&adb)
+                        .args(["-s", &target, "shell", &cmd_str])
+                        .output()
+                    {
+                        Ok(o) if o.status.success() => {
+                            format_reply(v, true, &format!("battery {level}% ac={ac}"))
+                        }
+                        Ok(o) => format_reply(
+                            v,
+                            false,
+                            &format!("adb failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                        ),
+                        Err(e) => format_reply(v, false, &e.to_string()),
+                    }
+                } else {
+                    format_reply(v, false, "adb not found")
                 }
             }
         };

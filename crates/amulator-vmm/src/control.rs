@@ -25,6 +25,7 @@ pub enum ControlCommand {
     SnapshotRestore { dir: String },
     SnapshotList { dir: String },
     SetClipboard { text: String },
+    Battery { level: u8, ac: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +170,26 @@ pub fn parse_control_line(raw: &str) -> Result<ParsedControlRequest, String> {
         ControlCommand::SetClipboard {
             text: rest.to_string(),
         }
+    } else if let Some(rest) = body.strip_prefix("battery ") {
+        let mut parts = rest.split_whitespace();
+        let lvl_s = parts
+            .next()
+            .ok_or_else(|| "usage: battery <0..=100> [ac|off]".to_string())?;
+        let level: u8 = lvl_s
+            .parse()
+            .map_err(|_| format!("invalid battery level '{lvl_s}'"))?;
+        if level > 100 {
+            return Err(format!("battery level {level} out of range 0..=100"));
+        }
+        let ac = match parts.next() {
+            None | Some("ac") => true,
+            Some("off") => false,
+            Some(other) => return Err(format!("invalid power source '{other}' (expected ac|off)")),
+        };
+        if parts.next().is_some() {
+            return Err("unexpected extra arguments to battery".to_string());
+        }
+        ControlCommand::Battery { level, ac }
     } else {
         return Err(format!("unknown command '{body}'"));
     };
@@ -248,6 +269,26 @@ mod tests {
                 }
             }
         );
+        assert_eq!(
+            parse_control_line("v1 battery 75 off").unwrap(),
+            ParsedControlRequest {
+                versioned: true,
+                cmd: ControlCommand::Battery {
+                    level: 75,
+                    ac: false
+                }
+            }
+        );
+        assert_eq!(
+            parse_control_line("battery 100").unwrap(),
+            ParsedControlRequest {
+                versioned: false,
+                cmd: ControlCommand::Battery {
+                    level: 100,
+                    ac: true
+                }
+            }
+        );
     }
 
     #[test]
@@ -258,6 +299,8 @@ mod tests {
         assert!(parse_control_line("v1 rotate upside_down").is_err());
         assert!(parse_control_line("v1 screenshot ../secret.png").is_err());
         assert!(parse_control_line("v1 snapshot save ../../escape").is_err());
+        assert!(parse_control_line("v1 battery 101 ac").is_err());
+        assert!(parse_control_line("v1 battery 50 nuclear").is_err());
         assert!(parse_control_line("v1 status\x00").is_err());
         let big = format!("v1 set-clipboard {}", "a".repeat(MAX_CLIPBOARD_LEN + 1));
         assert!(parse_control_line(&big).is_err());

@@ -1349,6 +1349,10 @@ fn run_boot(args: BootArgs) -> Result<()> {
                 let b = banner_sink.clone();
                 std::thread::spawn(move || handle_dropped_file(adb_port, &path, &b));
             }
+            DisplayInputEvent::Battery { level, ac } => {
+                let b = banner_sink.clone();
+                std::thread::spawn(move || apply_guest_battery(adb_port, level, ac, Some(&b)));
+            }
             DisplayInputEvent::Screenshot => {
                 let b = banner_sink.clone();
                 let dir = screenshot_dir.clone();
@@ -1670,12 +1674,54 @@ fn ensure_screen_stay_awake(
                     ])
                     .output();
             }
+            apply_guest_battery(adb_port, 100, true, None);
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     if !stop.load(Ordering::Acquire) && sink.frame_count() > 0 {
         sink.set_guest_ready(true);
+    }
+}
+
+fn apply_guest_battery(
+    adb_port: u16,
+    level: u8,
+    ac: bool,
+    banner: Option<&amulator_display::WindowDisplaySink>,
+) {
+    let Some(adb) = find_adb_binary() else {
+        if let Some(b) = banner {
+            b.set_status_banner("Battery requires adb");
+        }
+        return;
+    };
+    let target = format!("127.0.0.1:{adb_port}");
+    let _ = Command::new(&adb).args(["connect", &target]).output();
+    let status = if ac {
+        if level >= 100 {
+            5
+        } else {
+            2
+        }
+    } else {
+        3
+    };
+    let cmd_str = format!(
+        "cmd battery set present 1 && cmd battery set level {level} && cmd battery set ac {} && cmd battery set status {status}",
+        u8::from(ac)
+    );
+    let ok = Command::new(&adb)
+        .args(["-s", &target, "shell", &cmd_str])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if let Some(b) = banner {
+        if ok {
+            let src = if ac { "AC" } else { "Discharging" };
+            b.set_status_banner(format!("Battery {level}% ({src})"));
+        } else {
+            b.set_status_banner("Battery update failed (guest not ready)");
+        }
     }
 }
 

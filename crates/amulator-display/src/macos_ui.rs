@@ -98,6 +98,8 @@ struct UiShared {
     cpu_popup: usize,
     ram_popup: usize,
     mic_check: usize,
+    bat_popup: usize,
+    bat_ac_check: usize,
     apply_btn: usize,
     restart_btn: usize,
     orig_settings: EmulatorSettings,
@@ -258,6 +260,20 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
         }
         21 => {
             let _ = st.proxy.send_event(UserEvent::CopyDiagnostics);
+        }
+        23 => {
+            // SAFETY: `bat_popup` and `bat_ac_check` are live AppKit controls on the main thread.
+            let (level, ac) = unsafe {
+                let lvl = match popup_index(st.bat_popup as *mut c_void) {
+                    1 => 80,
+                    2 => 50,
+                    3 => 20,
+                    4 => 10,
+                    _ => 100,
+                };
+                (lvl, checkbox_state(st.bat_ac_check as *mut c_void) != 0)
+            };
+            let _ = st.proxy.send_event(UserEvent::Battery { level, ac });
         }
         22 => {
             let proxy = st.proxy.clone();
@@ -715,37 +731,29 @@ impl MacToolbar {
                 });
             }
 
-            let (
-                settings_win,
-                gpu_popup,
-                res_popup,
-                scale_popup,
-                cpu_popup,
-                ram_popup,
-                mic_check,
-                apply_btn,
-                restart_btn,
-            ) = build_settings_panel(settings, target, action_sel);
+            let sc = build_settings_panel(settings, target, action_sel);
 
             *ui_state().lock().unwrap() = Some(UiShared {
                 proxy,
                 power_long_fired: false,
-                settings_win: settings_win as usize,
+                settings_win: sc.panel as usize,
                 more_btn: more_btn_ptr as usize,
-                gpu_popup: gpu_popup as usize,
-                res_popup: res_popup as usize,
-                scale_popup: scale_popup as usize,
-                cpu_popup: cpu_popup as usize,
-                ram_popup: ram_popup as usize,
-                mic_check: mic_check as usize,
-                apply_btn: apply_btn as usize,
-                restart_btn: restart_btn as usize,
+                gpu_popup: sc.gpu_popup as usize,
+                res_popup: sc.res_popup as usize,
+                scale_popup: sc.scale_popup as usize,
+                cpu_popup: sc.cpu_popup as usize,
+                ram_popup: sc.ram_popup as usize,
+                mic_check: sc.mic_check as usize,
+                bat_popup: sc.bat_popup as usize,
+                bat_ac_check: sc.bat_ac_check as usize,
+                apply_btn: sc.apply_btn as usize,
+                restart_btn: sc.restart_btn as usize,
                 orig_settings: settings.clone(),
             });
 
             let mut tb = Self {
                 toolbar_win: tb_win,
-                settings_win,
+                settings_win: sc.panel,
                 items,
                 visible: false,
                 desired_visible: settings.toolbar_visible,
@@ -1528,44 +1536,49 @@ unsafe fn wire_control_action(
     set_ptr(ctrl, sel_registerName(c"setAction:".as_ptr()), action);
 }
 
-#[allow(clippy::type_complexity)]
+struct SettingsControls {
+    panel: *mut c_void,
+    gpu_popup: *mut c_void,
+    res_popup: *mut c_void,
+    scale_popup: *mut c_void,
+    cpu_popup: *mut c_void,
+    ram_popup: *mut c_void,
+    mic_check: *mut c_void,
+    bat_popup: *mut c_void,
+    bat_ac_check: *mut c_void,
+    apply_btn: *mut c_void,
+    restart_btn: *mut c_void,
+}
+
 unsafe fn build_settings_panel(
     settings: &EmulatorSettings,
     target: *mut c_void,
     action_sel: *mut c_void,
-) -> (
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-) {
+) -> SettingsControls {
     let panel = create_panel(
         CGRect {
             origin: CGPoint { x: 240.0, y: 240.0 },
             size: CGSize {
                 width: 360.0,
-                height: 360.0,
+                height: 394.0,
             },
         },
         NS_WINDOW_STYLE_TITLED | NS_WINDOW_STYLE_CLOSABLE,
     );
     if panel.is_null() {
-        return (
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
+        return SettingsControls {
+            panel: std::ptr::null_mut(),
+            gpu_popup: std::ptr::null_mut(),
+            res_popup: std::ptr::null_mut(),
+            scale_popup: std::ptr::null_mut(),
+            cpu_popup: std::ptr::null_mut(),
+            ram_popup: std::ptr::null_mut(),
+            mic_check: std::ptr::null_mut(),
+            bat_popup: std::ptr::null_mut(),
+            bat_ac_check: std::ptr::null_mut(),
+            apply_btn: std::ptr::null_mut(),
+            restart_btn: std::ptr::null_mut(),
+        };
     }
     let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
         std::mem::transmute(objc_msgSend as *const ());
@@ -1590,7 +1603,7 @@ unsafe fn build_settings_panel(
 
     let sc_lbl = make_label(
         CGRect {
-            origin: CGPoint { x: 18.0, y: 310.0 },
+            origin: CGPoint { x: 18.0, y: 344.0 },
             size: CGSize { width: 324.0, height: 36.0 },
         },
         "Shortcuts: Cmd+P Power | Cmd+Up/Dn Vol | Cmd+L/R Rotate\nCmd+S Shot | Cmd+H Home | Cmd+B Back | Cmd+O Recents | Cmd+F/T",
@@ -1600,24 +1613,25 @@ unsafe fn build_settings_panel(
     }
     let unavail = make_label(
         CGRect {
-            origin: CGPoint { x: 18.0, y: 288.0 },
+            origin: CGPoint { x: 18.0, y: 322.0 },
             size: CGSize {
                 width: 324.0,
                 height: 18.0,
             },
         },
-        "GPS, sensors, battery, camera: not available yet.",
+        "GPS, sensors, camera: not available yet.",
     );
     if !unavail.is_null() {
         add_subview(view, unavail);
     }
 
     let rows: &[(&str, f64)] = &[
-        ("Graphics *:", 256.0),
-        ("Resolution *:", 222.0),
-        ("Window Scale:", 188.0),
-        ("vCPUs *:", 154.0),
-        ("RAM *:", 120.0),
+        ("Graphics *:", 290.0),
+        ("Resolution *:", 256.0),
+        ("Window Scale:", 222.0),
+        ("vCPUs *:", 188.0),
+        ("RAM *:", 154.0),
+        ("Battery:", 84.0),
     ];
     for &(lbl, y) in rows {
         let l = make_label(
@@ -1638,7 +1652,7 @@ unsafe fn build_settings_panel(
     let gpu_sel = usize::from(settings.gpu == "software");
     let gpu_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 252.0 },
+            origin: CGPoint { x: 136.0, y: 286.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1669,7 +1683,7 @@ unsafe fn build_settings_panel(
     };
     let res_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 218.0 },
+            origin: CGPoint { x: 136.0, y: 252.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1689,7 +1703,7 @@ unsafe fn build_settings_panel(
     };
     let scale_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 184.0 },
+            origin: CGPoint { x: 136.0, y: 218.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1708,7 +1722,7 @@ unsafe fn build_settings_panel(
     };
     let cpu_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 150.0 },
+            origin: CGPoint { x: 136.0, y: 184.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1727,7 +1741,7 @@ unsafe fn build_settings_panel(
     };
     let ram_popup = make_popup(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 116.0 },
+            origin: CGPoint { x: 136.0, y: 150.0 },
             size: CGSize {
                 width: 204.0,
                 height: 26.0,
@@ -1740,7 +1754,7 @@ unsafe fn build_settings_panel(
 
     let mic_check = make_button(
         CGRect {
-            origin: CGPoint { x: 136.0, y: 84.0 },
+            origin: CGPoint { x: 136.0, y: 118.0 },
             size: CGSize {
                 width: 204.0,
                 height: 22.0,
@@ -1829,7 +1843,45 @@ unsafe fn build_settings_panel(
         wire_control_action(ctrl, target, action_sel, 15);
     }
 
-    (
+    let bat_popup = make_popup(
+        CGRect {
+            origin: CGPoint { x: 136.0, y: 80.0 },
+            size: CGSize {
+                width: 112.0,
+                height: 26.0,
+            },
+        },
+        &["100%", "80%", "50%", "20%", "10%"],
+        0,
+    );
+    add_subview(view, bat_popup);
+    wire_control_action(bat_popup, target, action_sel, 23);
+
+    let bat_ac_check = make_button(
+        CGRect {
+            origin: CGPoint { x: 256.0, y: 82.0 },
+            size: CGSize {
+                width: 84.0,
+                height: 22.0,
+            },
+        },
+        "AC",
+        "Toggle AC charger connected",
+        23,
+        target,
+        action_sel,
+    );
+    if !bat_ac_check.is_null() {
+        set_usize(
+            bat_ac_check,
+            sel_registerName(c"setButtonType:".as_ptr()),
+            NS_BUTTON_SWITCH,
+        );
+        set_isize(bat_ac_check, sel_registerName(c"setState:".as_ptr()), 1);
+        add_subview(view, bat_ac_check);
+    }
+
+    SettingsControls {
         panel,
         gpu_popup,
         res_popup,
@@ -1837,9 +1889,11 @@ unsafe fn build_settings_panel(
         cpu_popup,
         ram_popup,
         mic_check,
+        bat_popup,
+        bat_ac_check,
         apply_btn,
         restart_btn,
-    )
+    }
 }
 
 #[cfg(test)]

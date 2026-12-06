@@ -92,6 +92,10 @@ pub enum DisplayInputEvent {
     SaveSnapshot,
     CopyDiagnostics,
     DropFile(PathBuf),
+    Battery {
+        level: u8,
+        ac: bool,
+    },
     SaveSettings(EmulatorSettings),
     RestartEmulator,
 }
@@ -398,6 +402,7 @@ pub(crate) enum UserEvent {
     Zoom(f32),
     ToggleFullscreen,
     DropFile(PathBuf),
+    Battery { level: u8, ac: bool },
     ApplySettings(EmulatorSettings),
     SaveAndRestart(EmulatorSettings),
 }
@@ -881,6 +886,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::DropFile(path) => {
                 (self.on_input)(DisplayInputEvent::DropFile(path));
+            }
+            UserEvent::Battery { level, ac } => {
+                (self.on_input)(DisplayInputEvent::Battery { level, ac });
             }
             UserEvent::ApplySettings(new_settings) => {
                 let needs_restart = new_settings.gpu != self.settings.gpu
