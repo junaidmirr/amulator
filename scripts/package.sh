@@ -45,7 +45,11 @@ HOMEBREW_PREFIX="$(brew --prefix 2>/dev/null || echo /usr/local)"
 copy_dylib "${ANGLE_DIR}/libEGL.dylib"
 copy_dylib "${ANGLE_DIR}/libGLESv2.dylib"
 copy_dylib "${VIRGL_DIR}/libvirglrenderer.1.dylib"
-copy_dylib "${VIRGL_DIR}/libepoxy.0.dylib"
+if [[ -f "${VIRGL_DIR}/libepoxy.0.dylib" ]]; then
+    copy_dylib "${VIRGL_DIR}/libepoxy.0.dylib"
+else
+    copy_dylib "${HOMEBREW_PREFIX}/opt/libepoxy/lib/libepoxy.0.dylib"
+fi
 copy_dylib "${HOMEBREW_PREFIX}/opt/libslirp/lib/libslirp.0.dylib"
 copy_dylib "${HOMEBREW_PREFIX}/opt/glib/lib/libglib-2.0.0.dylib"
 copy_dylib "${HOMEBREW_PREFIX}/opt/gettext/lib/libintl.8.dylib"

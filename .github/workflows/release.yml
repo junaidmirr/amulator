@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-x86_64:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: brew install libslirp zstd libepoxy meson ninja pkg-config
+
+      - name: Cache virglrenderer
+        id: cache-virgl
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/opt/virglrenderer
+          key: virglrenderer-1.1.0-macos-x86_64
+
+      - name: Build virglrenderer
+        if: steps.cache-virgl.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch 1.1.0 https://gitlab.freedesktop.org/virgl/virglrenderer.git /tmp/virglrenderer
+          meson setup /tmp/virglrenderer/build /tmp/virglrenderer --prefix=/usr/local/opt/virglrenderer -Dtests=false
+          ninja -C /tmp/virglrenderer/build install
+
+      - name: Setup ANGLE libraries
+        run: |
+          mkdir -p target/angle-dist
+          EGL_PATH="$(find '/Applications/Google Chrome.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
+          if [[ -n "${EGL_PATH}" ]]; then
+            ANGLE_SRC="$(dirname "${EGL_PATH}")"
+            cp -L "${ANGLE_SRC}/libEGL.dylib" target/angle-dist/
+            cp -L "${ANGLE_SRC}/libGLESv2.dylib" target/angle-dist/
+            chmod u+w target/angle-dist/libEGL.dylib target/angle-dist/libGLESv2.dylib
+            install_name_tool -id "@rpath/libEGL.dylib" target/angle-dist/libEGL.dylib
+            install_name_tool -id "@rpath/libGLESv2.dylib" target/angle-dist/libGLESv2.dylib
+          else
+            echo "ERROR: libEGL.dylib not found on runner" >&2
+            exit 1
+          fi
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build macOS DMG and tarball
+        env:
+          VIRGLRENDERER_LIB_DIR: /usr/local/opt/virglrenderer/lib
+          ANGLE_LIB_DIR: ${{ github.workspace }}/target/angle-dist
+        run: ./scripts/package.sh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.dmg dist/*.tar.gz dist/*.sha256 --clobber
+          else
+            gh release create "${TAG}" dist/*.dmg dist/*.tar.gz dist/*.sha256 \
+              --title "Amulator ${TAG}" \
+              --generate-notes
+          fi
