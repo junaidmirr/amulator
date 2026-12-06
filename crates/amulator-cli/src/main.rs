@@ -1637,8 +1637,20 @@ fn ensure_screen_stay_awake(
     };
     let target = format!("127.0.0.1:{adb_port}");
     let t0 = std::time::Instant::now();
+    let mut battery_init = false;
     while !stop.load(Ordering::Acquire) && t0.elapsed().as_secs() < 90 {
         let _ = Command::new(&adb).args(["connect", &target]).output();
+        if !battery_init {
+            battery_init = Command::new(&adb)
+                .args([
+                    "-s",
+                    &target,
+                    "shell",
+                    "cmd battery set present 1 && cmd battery set level 100 && cmd battery set ac 1 && cmd battery set status 5",
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success());
+        }
         let booted = Command::new(&adb)
             .args(["-s", &target, "shell", "getprop", "sys.boot_completed"])
             .output()
@@ -1678,7 +1690,9 @@ fn ensure_screen_stay_awake(
                     ])
                     .output();
             }
-            apply_guest_battery(adb_port, 100, true, None);
+            if !battery_init {
+                apply_guest_battery(adb_port, 100, true, None);
+            }
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
