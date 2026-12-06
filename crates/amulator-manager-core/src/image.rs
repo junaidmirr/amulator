@@ -126,6 +126,7 @@ impl ImageConfig {
 
     pub fn build_base_cmdline(&self, gpu_mode: &str) -> String {
         let mut parts = vec![
+            "nokaslr".to_string(),
             "root=/dev/ram0".to_string(),
             "androidboot.selinux=permissive".to_string(),
             "SRC=/".to_string(),
