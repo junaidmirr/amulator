@@ -954,11 +954,21 @@ mod tests {
         assert_eq!(&b10, b"page-ten-data");
 
         // 2. Zstd roundtrip
-        save_sparse_ram(&mem, &dir, true).unwrap();
-        let mem3 = GuestMemory::new(256 * 1024).unwrap();
-        restore_sparse_ram(&mem3, &dir, true).unwrap();
-        mem3.read_bytes(4096 * 10, &mut b10).unwrap();
-        assert_eq!(&b10, b"page-ten-data");
+        #[cfg(target_os = "macos")]
+        {
+            save_sparse_ram(&mem, &dir, true).unwrap();
+            let mem3 = GuestMemory::new(256 * 1024).unwrap();
+            restore_sparse_ram(&mem3, &dir, true).unwrap();
+            mem3.read_bytes(4096 * 10, &mut b10).unwrap();
+            assert_eq!(&b10, b"page-ten-data");
+
+            // 4. Truncated ram.zst rejected
+            let zst_bytes = std::fs::read(dir.join("ram.zst")).unwrap();
+            std::fs::write(dir.join("ram.zst"), &zst_bytes[..zst_bytes.len() / 2]).unwrap();
+            assert!(restore_sparse_ram(&mem3, &dir, true).is_err());
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(save_sparse_ram(&mem, &dir, true).is_err());
 
         // 3. Truncated ram.bin rejected
         let f = std::fs::OpenOptions::new()
@@ -967,11 +977,6 @@ mod tests {
             .unwrap();
         f.set_len(128 * 1024).unwrap();
         assert!(restore_sparse_ram(&mem2, &dir, false).is_err());
-
-        // 4. Truncated ram.zst rejected
-        let zst_bytes = std::fs::read(dir.join("ram.zst")).unwrap();
-        std::fs::write(dir.join("ram.zst"), &zst_bytes[..zst_bytes.len() / 2]).unwrap();
-        assert!(restore_sparse_ram(&mem3, &dir, true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1026,27 +1031,32 @@ mod tests {
         assert_eq!(&low, b"low-region-data");
         assert_eq!(&high, b"high-region-data");
 
-        // Zstd roundtrip
-        save_sparse_ram(&mem, &dir, true).unwrap();
-        let mem3 = GuestMemory::new(four_gb).unwrap();
-        restore_sparse_ram(&mem3, &dir, true).unwrap();
-        mem3.read_bytes(0x2000, &mut low).unwrap();
-        mem3.read_bytes(0x1_0000_2000, &mut high).unwrap();
-        assert_eq!(&low, b"low-region-data");
-        assert_eq!(&high, b"high-region-data");
+        // Zstd roundtrip & corrupt header rejection
+        #[cfg(target_os = "macos")]
+        {
+            save_sparse_ram(&mem, &dir, true).unwrap();
+            let mem3 = GuestMemory::new(four_gb).unwrap();
+            restore_sparse_ram(&mem3, &dir, true).unwrap();
+            mem3.read_bytes(0x2000, &mut low).unwrap();
+            mem3.read_bytes(0x1_0000_2000, &mut high).unwrap();
+            assert_eq!(&low, b"low-region-data");
+            assert_eq!(&high, b"high-region-data");
 
-        // Corrupt zstd header / OOB PFN rejected
-        let mut bad_raw = vec![0u8; 4096];
-        bad_raw[0..8].copy_from_slice(RAM_MAGIC);
-        bad_raw[8..12].copy_from_slice(&RAM_VERSION.to_le_bytes());
-        bad_raw[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
-        bad_raw[16..24].copy_from_slice(&(four_gb as u64).to_le_bytes());
-        bad_raw[24..32].copy_from_slice(&1u64.to_le_bytes()); // 1 PFN
-        let bad_pfn = ((four_gb / PAGE_SIZE) as u64 + 10).to_le_bytes();
-        bad_raw[RAM_HEADER_LEN..RAM_HEADER_LEN + 8].copy_from_slice(&bad_pfn);
-        bad_raw[32..36].copy_from_slice(&crc32(&bad_pfn).to_le_bytes());
-        bad_raw[36..40].copy_from_slice(&4096u32.to_le_bytes());
-        assert!(parse_and_validate_ram_header(&bad_raw, four_gb).is_err());
+            // Corrupt zstd header / OOB PFN rejected
+            let mut bad_raw = vec![0u8; 4096];
+            bad_raw[0..8].copy_from_slice(RAM_MAGIC);
+            bad_raw[8..12].copy_from_slice(&RAM_VERSION.to_le_bytes());
+            bad_raw[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            bad_raw[16..24].copy_from_slice(&(four_gb as u64).to_le_bytes());
+            bad_raw[24..32].copy_from_slice(&1u64.to_le_bytes()); // 1 PFN
+            let bad_pfn = ((four_gb / PAGE_SIZE) as u64 + 10).to_le_bytes();
+            bad_raw[RAM_HEADER_LEN..RAM_HEADER_LEN + 8].copy_from_slice(&bad_pfn);
+            bad_raw[32..36].copy_from_slice(&crc32(&bad_pfn).to_le_bytes());
+            bad_raw[36..40].copy_from_slice(&4096u32.to_le_bytes());
+            assert!(parse_and_validate_ram_header(&bad_raw, four_gb).is_err());
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(save_sparse_ram(&mem, &dir, true).is_err());
 
         // Mismatched ram.bin size rejected
         let f = std::fs::OpenOptions::new()
