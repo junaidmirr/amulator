@@ -382,7 +382,9 @@ impl Vcpu for WhpxVcpu {
                         }
                     }
                 }
-                ffi::WHV_RUN_VP_EXIT_REASON_X64_INTERRUPT_WINDOW => VmExit::IrqWindow,
+                ffi::WHV_RUN_VP_EXIT_REASON_X64_INTERRUPT_WINDOW
+                | ffi::WHV_RUN_VP_EXIT_REASON_CANCELED
+                | ffi::WHV_RUN_VP_EXIT_REASON_NONE => VmExit::IrqWindow,
                 ffi::WHV_RUN_VP_EXIT_REASON_UNRECOVERABLE_EXCEPTION => VmExit::TripleFault,
                 other => VmExit::Unknown {
                     reason: u64::from(other),
