@@ -489,6 +489,7 @@ impl Vcpu for WhpxVcpu {
     }
 
     fn configure_protected_mode(&mut self, gdt_base: u64, gdt_limit: u16) -> Result<()> {
+        self.write_efer(0)?;
         self.write_reg(Reg::Cr0, 0x0000_0031)?;
         self.write_reg(Reg::Cr4, 0)?;
         self.write_reg(Reg::Rflags, 0x2)?;
@@ -497,7 +498,7 @@ impl Vcpu for WhpxVcpu {
         self.set_segment(
             Segment::Cs,
             SegmentReg {
-                selector: 0x08,
+                selector: 0x10,
                 base: 0,
                 limit: 0xffff_ffff,
                 access_rights: 0xc09b,
@@ -513,7 +514,7 @@ impl Vcpu for WhpxVcpu {
             self.set_segment(
                 seg,
                 SegmentReg {
-                    selector: 0x10,
+                    selector: 0x18,
                     base: 0,
                     limit: 0xffff_ffff,
                     access_rights: 0xc093,

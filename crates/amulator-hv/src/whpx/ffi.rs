@@ -150,10 +150,10 @@ impl WhvVpExitContext {
 pub struct WhvMemoryAccessContext {
     pub instruction_byte_count: u8,
     pub reserved: [u8; 3],
+    pub instruction_bytes: [u8; 16],
     pub access_info: u32,
     pub gpa: u64,
     pub gva: u64,
-    pub instruction_bytes: [u8; 16],
 }
 
 #[repr(C)]
@@ -161,6 +161,7 @@ pub struct WhvMemoryAccessContext {
 pub struct WhvIoPortAccessContext {
     pub instruction_byte_count: u8,
     pub reserved: [u8; 3],
+    pub instruction_bytes: [u8; 16],
     pub access_info: u32,
     pub port_number: u16,
     pub reserved2: [u16; 3],
@@ -170,7 +171,6 @@ pub struct WhvIoPortAccessContext {
     pub rdi: u64,
     pub ds: WhvX64SegmentRegister,
     pub es: WhvX64SegmentRegister,
-    pub instruction_bytes: [u8; 16],
 }
 
 #[repr(C)]
@@ -351,9 +351,12 @@ const _: () = {
     assert!(std::mem::size_of::<WhvRunVpExitContext>() == 256);
     assert!(std::mem::offset_of!(WhvRunVpExitContext, vp_context) == 8);
     assert!(std::mem::offset_of!(WhvRunVpExitContext, payload) == 48);
-    assert!(std::mem::offset_of!(WhvIoPortAccessContext, port_number) == 8);
-    assert!(std::mem::offset_of!(WhvIoPortAccessContext, rax) == 16);
-    assert!(std::mem::offset_of!(WhvMemoryAccessContext, gpa) == 8);
+    assert!(std::mem::offset_of!(WhvIoPortAccessContext, access_info) == 20);
+    assert!(std::mem::offset_of!(WhvIoPortAccessContext, port_number) == 24);
+    assert!(std::mem::offset_of!(WhvIoPortAccessContext, rax) == 32);
+    assert!(std::mem::offset_of!(WhvMemoryAccessContext, access_info) == 20);
+    assert!(std::mem::offset_of!(WhvMemoryAccessContext, gpa) == 24);
+    assert!(std::mem::offset_of!(WhvMemoryAccessContext, gva) == 32);
     assert!(std::mem::offset_of!(WhvMsrAccessContext, msr_number) == 4);
     assert!(std::mem::offset_of!(WhvMsrAccessContext, rax) == 8);
     assert!(std::mem::offset_of!(WhvMsrAccessContext, rdx) == 16);
