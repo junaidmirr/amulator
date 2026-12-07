@@ -30,26 +30,31 @@ pub struct DoctorReport {
 }
 
 pub fn find_amulator_binary() -> Option<PathBuf> {
+    let bin_name = format!("amulator{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe() {
         if exe
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n == "amulator")
+            .is_some_and(|n| n.eq_ignore_ascii_case(&bin_name))
         {
             return Some(exe);
         }
-        if let Some(sib) = exe.parent().map(|p| p.join("amulator")) {
+        if let Some(sib) = exe.parent().map(|p| p.join(&bin_name)) {
             if sib.exists() {
                 return Some(sib);
             }
         }
     }
-    for rel in ["target/release/amulator", "target/debug/amulator"] {
+    for rel in [
+        format!("target/release/{bin_name}"),
+        format!("target/debug/{bin_name}"),
+    ] {
         let p = PathBuf::from(rel);
         if p.exists() {
             return Some(p);
         }
     }
+    #[cfg(unix)]
     if let Ok(out) = Command::new("which").arg("amulator").output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -338,90 +343,137 @@ pub fn snapshot_device(
 pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
     let mut checks = Vec::new();
 
-    // 1. HVF support
-    let hvf_ok = Command::new("sysctl")
-        .args(["-n", "kern.hv_support"])
-        .output()
-        .ok()
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
-    checks.push(DoctorCheck {
-        name: "Hypervisor.framework".into(),
-        ok: hvf_ok,
-        detail: if hvf_ok {
-            "kern.hv_support = 1".into()
-        } else {
-            "kern.hv_support != 1".into()
-        },
-        fix_hint: "Requires macOS on x86_64 Intel with HVF enabled.".into(),
-    });
+    // 1. Hypervisor support
+    #[cfg(target_os = "macos")]
+    {
+        let hvf_ok = Command::new("sysctl")
+            .args(["-n", "kern.hv_support"])
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
+        checks.push(DoctorCheck {
+            name: "Hypervisor.framework".into(),
+            ok: hvf_ok,
+            detail: if hvf_ok {
+                "kern.hv_support = 1".into()
+            } else {
+                "kern.hv_support != 1".into()
+            },
+            fix_hint: "Requires macOS on x86_64 Intel with HVF enabled.".into(),
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use amulator_hv::Hypervisor;
+        let whpx_ok = amulator_hv::WhpxHypervisor::new().is_supported();
+        checks.push(DoctorCheck {
+            name: "Windows Hypervisor Platform (WHPX)".into(),
+            ok: whpx_ok,
+            detail: if whpx_ok {
+                "WinHvPlatform.dll loaded & hypervisor present".into()
+            } else {
+                "WHPX unavailable or disabled".into()
+            },
+            fix_hint: "Enable 'Windows Hypervisor Platform' in Turn Windows features on or off, then reboot.".into(),
+        });
+    }
 
     // 2. amulator binary + signing
     let bin = find_amulator_binary();
-    let signed_ok = bin.as_ref().is_some_and(|p| {
-        Command::new("codesign")
-            .args(["-d", "--entitlements", ":-"])
-            .arg(p)
-            .output()
-            .ok()
-            .is_some_and(|o| {
-                String::from_utf8_lossy(&o.stdout).contains("com.apple.security.hypervisor")
-                    || String::from_utf8_lossy(&o.stderr).contains("com.apple.security.hypervisor")
-            })
-    });
+    #[cfg(target_os = "macos")]
+    {
+        let signed_ok = bin.as_ref().is_some_and(|p| {
+            Command::new("codesign")
+                .args(["-d", "--entitlements", ":-"])
+                .arg(p)
+                .output()
+                .ok()
+                .is_some_and(|o| {
+                    String::from_utf8_lossy(&o.stdout).contains("com.apple.security.hypervisor")
+                        || String::from_utf8_lossy(&o.stderr)
+                            .contains("com.apple.security.hypervisor")
+                })
+        });
+        checks.push(DoctorCheck {
+            name: "Amulator Binary & Entitlements".into(),
+            ok: bin.is_some() && signed_ok,
+            detail: match (&bin, signed_ok) {
+                (Some(p), true) => format!("{} (signed)", p.display()),
+                (Some(p), false) => {
+                    format!("{} (missing com.apple.security.hypervisor)", p.display())
+                }
+                (None, _) => "amulator binary not found".into(),
+            },
+            fix_hint: "Run: cargo build --release -p amulator-cli && codesign --entitlements entitlements.plist --force -s - target/release/amulator".into(),
+        });
+    }
+    #[cfg(target_os = "windows")]
     checks.push(DoctorCheck {
-        name: "Amulator Binary & Entitlements".into(),
-        ok: bin.is_some() && signed_ok,
-        detail: match (&bin, signed_ok) {
-            (Some(p), true) => format!("{} (signed)", p.display()),
-            (Some(p), false) => format!("{} (missing com.apple.security.hypervisor)", p.display()),
-            (None, _) => "amulator binary not found".into(),
+        name: "Amulator Binary".into(),
+        ok: bin.is_some(),
+        detail: match &bin {
+            Some(p) => p.display().to_string(),
+            None => "amulator.exe not found".into(),
         },
-        fix_hint: "Run: cargo build --release -p amulator-cli && codesign --entitlements entitlements.plist --force -s - target/release/amulator".into(),
+        fix_hint: "Ensure amulator.exe is in the same folder as amulator-manager.exe.".into(),
     });
 
-    // 3. VirGL / ANGLE Metal libraries
-    let virgl_path = [
-        "target/virglrenderer-dist/lib/libvirglrenderer.1.dylib",
-        "target/virglrenderer-dist/lib/libvirglrenderer.dylib",
-        "/opt/homebrew/lib/libvirglrenderer.dylib",
-        "/usr/local/lib/libvirglrenderer.dylib",
-        "/opt/homebrew/opt/virglrenderer/lib/libvirglrenderer.dylib",
-        "/usr/local/opt/virglrenderer/lib/libvirglrenderer.dylib",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
-    .or_else(|| {
-        bin.as_ref().and_then(|b| {
-            let bin_dir = b.parent()?;
-            [
-                bin_dir.join("../lib/libvirglrenderer.1.dylib"),
-                bin_dir.join("../lib/libvirglrenderer.dylib"),
-            ]
-            .into_iter()
-            .find(|p| p.exists())
+    // 3. VirGL / ANGLE libraries
+    #[cfg(target_os = "windows")]
+    {
+        checks.push(DoctorCheck {
+            name: "Display / Graphics".into(),
+            ok: true,
+            detail: "2D Software / SwiftShader (use --gpu 2d; VirGL D3D11 coming in next phase)"
+                .into(),
+            fix_hint: String::new(),
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let virgl_path = [
+            "target/virglrenderer-dist/lib/libvirglrenderer.1.dylib",
+            "target/virglrenderer-dist/lib/libvirglrenderer.dylib",
+            "/opt/homebrew/lib/libvirglrenderer.dylib",
+            "/usr/local/lib/libvirglrenderer.dylib",
+            "/opt/homebrew/opt/virglrenderer/lib/libvirglrenderer.dylib",
+            "/usr/local/opt/virglrenderer/lib/libvirglrenderer.dylib",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .or_else(|| {
+            bin.as_ref().and_then(|b| {
+                let bin_dir = b.parent()?;
+                [
+                    bin_dir.join("../lib/libvirglrenderer.1.dylib"),
+                    bin_dir.join("../lib/libvirglrenderer.dylib"),
+                ]
+                .into_iter()
+                .find(|p| p.exists())
+            })
         })
-    })
-    .or_else(|| {
-        bin.as_ref().and_then(|b| {
-            let out = Command::new("otool").args(["-L"]).arg(b).output().ok()?;
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|l| l.split_whitespace().next())
-                .find(|p| p.contains("libvirglrenderer"))
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-        })
-    });
-    checks.push(DoctorCheck {
-        name: "VirGL / ANGLE Metal".into(),
-        ok: virgl_path.is_some(),
-        detail: virgl_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "libvirglrenderer not found (3D VirGL unavailable)".into()),
-        fix_hint: "Build virglrenderer/ANGLE or install virglrenderer via Homebrew.".into(),
-    });
+        .or_else(|| {
+            bin.as_ref().and_then(|b| {
+                let out = Command::new("otool").args(["-L"]).arg(b).output().ok()?;
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| l.split_whitespace().next())
+                    .find(|p| p.contains("libvirglrenderer"))
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+            })
+        });
+        checks.push(DoctorCheck {
+            name: "VirGL / ANGLE Metal".into(),
+            ok: virgl_path.is_some(),
+            detail: virgl_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "libvirglrenderer not found (3D VirGL unavailable)".into()),
+            fix_hint: "Build virglrenderer/ANGLE or install virglrenderer via Homebrew.".into(),
+        });
+    }
 
     // 4. mke2fs (e2fsprogs)
     let mke2fs = find_mke2fs();

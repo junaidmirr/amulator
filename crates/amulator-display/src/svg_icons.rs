@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,6 +559,80 @@ pub(crate) unsafe fn make_template_icon(id: IconId) -> *mut c_void {
         set_bool(ns_img, sel_registerName(c"setTemplate:".as_ptr()), 1);
     }
     ns_img
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn rasterize_icon_alpha(id: IconId, size: usize) -> Vec<u8> {
+    let (svg, flip_x) = id.svg_source();
+    let segs = parse_svg_segments(svg, flip_x);
+    let mut alpha = vec![0u8; size * size];
+    let scale = size as f64 / 24.0;
+    let stroke_r = (0.9 * scale).max(0.8);
+    let mut plot_seg = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        let steps = ((x1 - x0).hypot(y1 - y0) * scale * 2.0).ceil().max(1.0) as usize;
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let px = (x0 + (x1 - x0) * t) * scale;
+            let py = (y0 + (y1 - y0) * t) * scale;
+            let ix0 = (px - stroke_r).floor().max(0.0) as isize;
+            let ix1 = (px + stroke_r).ceil().min((size - 1) as f64) as isize;
+            let iy0 = (py - stroke_r).floor().max(0.0) as isize;
+            let iy1 = (py + stroke_r).ceil().min((size - 1) as f64) as isize;
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 {
+                    let dist = ((ix as f64 + 0.5) - px).hypot((iy as f64 + 0.5) - py);
+                    if dist <= stroke_r {
+                        let a = (((stroke_r - dist + 0.5).clamp(0.0, 1.0)) * 255.0) as u8;
+                        let idx = (iy as usize) * size + (ix as usize);
+                        alpha[idx] = alpha[idx].max(a);
+                    }
+                }
+            }
+        }
+    };
+
+    let (mut cx, mut cy, mut sx, mut sy) = (0.0, 0.0, 0.0, 0.0);
+    for seg in segs {
+        match seg {
+            Seg::Move(x, y) => {
+                cx = x;
+                cy = y;
+                sx = x;
+                sy = y;
+            }
+            Seg::Line(x, y) => {
+                plot_seg(cx, cy, x, y);
+                cx = x;
+                cy = y;
+            }
+            Seg::Cubic(x1, y1, x2, y2, x3, y3) => {
+                let (mut px, mut py) = (cx, cy);
+                for i in 1..=12 {
+                    let t = i as f64 / 12.0;
+                    let mt = 1.0 - t;
+                    let nx = mt * mt * mt * cx
+                        + 3.0 * mt * mt * t * x1
+                        + 3.0 * mt * t * t * x2
+                        + t * t * t * x3;
+                    let ny = mt * mt * mt * cy
+                        + 3.0 * mt * mt * t * y1
+                        + 3.0 * mt * t * t * y2
+                        + t * t * t * y3;
+                    plot_seg(px, py, nx, ny);
+                    px = nx;
+                    py = ny;
+                }
+                cx = x3;
+                cy = y3;
+            }
+            Seg::Close => {
+                plot_seg(cx, cy, sx, sy);
+                cx = sx;
+                cy = sy;
+            }
+        }
+    }
+    alpha
 }
 
 #[cfg(test)]

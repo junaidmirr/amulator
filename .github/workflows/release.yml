@@ -61,10 +61,44 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.dmg dist/*.tar.gz dist/*.sha256 --clobber
-          else
-            gh release create "${TAG}" dist/*.dmg dist/*.tar.gz dist/*.sha256 \
-              --title "Amulator ${TAG}" \
-              --generate-notes
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "Amulator ${TAG}" --generate-notes || true
           fi
+          gh release upload "${TAG}" dist/*.dmg dist/*.tar.gz dist/*.sha256 --clobber
+
+  release-windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release -p amulator-cli -p amulator-manager
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $stage = "dist/amulator-$ver-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/amulator.exe $stage/
+          Copy-Item target/release/amulator-manager.exe $stage/
+          if (Test-Path README.md) { Copy-Item README.md $stage/ }
+          $zip = "dist/amulator-$ver-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  amulator-$ver-windows-x86_64.zip" | Out-File -Encoding ascii "$zip.sha256"
+
+      - name: Publish Windows ZIP to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "Amulator $tag" --generate-notes
+          }
+          gh release upload $tag dist/*.zip dist/*.sha256 --clobber

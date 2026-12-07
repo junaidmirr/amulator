@@ -669,7 +669,7 @@ where
         init_h: height,
         scale,
         settings,
-        proxy,
+        proxy: proxy.clone(),
         sink,
         on_input: Box::new(on_input),
         window: None,
@@ -682,6 +682,9 @@ where
         guest_h: height.max(1),
         fps_t0: Instant::now(),
         fps_last_frames: 0,
+        #[cfg(not(target_os = "macos"))]
+        win_toolbar: WinToolbar::new(proxy.clone()),
+        win_cursor: (0.0, 0.0),
         alt_held: false,
         super_held: false,
         left_pressed: false,
@@ -705,6 +708,9 @@ struct App {
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     #[cfg(target_os = "macos")]
     toolbar: Option<macos_ui::MacToolbar>,
+    #[cfg(not(target_os = "macos"))]
+    win_toolbar: WinToolbar,
+    win_cursor: (f64, f64),
     win_w: u32,
     win_h: u32,
     guest_w: u32,
@@ -858,6 +864,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if let (Some(ref win), Some(ref mut tb)) = (&self.window, &mut self.toolbar) {
                     tb.set_visible(self.settings.toolbar_visible);
                     tb.sync_to_window(win);
+                }
+                #[cfg(not(target_os = "macos"))]
+                if let Some(ref win) = self.window {
+                    win.request_redraw();
                 }
             }
             UserEvent::DockToolbar => {
@@ -1097,6 +1107,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.win_cursor = (position.x, position.y);
+                #[cfg(not(target_os = "macos"))]
+                if self.settings.toolbar_visible
+                    && !self.left_pressed
+                    && self
+                        .win_toolbar
+                        .on_cursor_move(position.x, position.y, self.win_w)
+                {
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
                 let (x, y) = map_cursor_to_guest(
                     position.x,
                     position.y,
@@ -1151,6 +1174,21 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                #[cfg(not(target_os = "macos"))]
+                if button == MouseButton::Left
+                    && self.settings.toolbar_visible
+                    && self.win_toolbar.on_mouse(
+                        self.win_cursor.0,
+                        self.win_cursor.1,
+                        self.win_w,
+                        pressed,
+                    )
+                {
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
                 let code = match button {
                     MouseButton::Left => {
                         self.left_pressed = pressed;
@@ -1393,6 +1431,10 @@ impl App {
         }
         if let Some(ref ov) = self.sink.active_install_overlay() {
             draw_install_overlay_xrgb(&mut buf, dst_w, dst_h, ov);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if self.settings.toolbar_visible {
+            self.win_toolbar.draw(&mut buf, dst_w, dst_h);
         }
         let _ = buf.present();
     }
@@ -1990,6 +2032,192 @@ pub fn matches_shortcut(code: KeyCode, name: &str) -> bool {
         "LEFT" => code == KeyCode::ArrowLeft,
         "RIGHT" => code == KeyCode::ArrowRight,
         _ => false,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+struct WinToolbar {
+    proxy: EventLoopProxy<UserEvent>,
+    icons: Vec<(svg_icons::IconId, Vec<u8>)>,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    power_seq: Arc<std::sync::atomic::AtomicU64>,
+    power_long_fired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl WinToolbar {
+    const BTN_COUNT: usize = 8;
+    const BTN_SIZE: usize = 30;
+    const GAP: usize = 4;
+    const PAD_X: usize = 8;
+    const TOP_Y: usize = 8;
+    const ICON_SZ: usize = 18;
+
+    fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
+        let ids = [
+            svg_icons::IconId::Power,
+            svg_icons::IconId::VolumeUp,
+            svg_icons::IconId::VolumeDown,
+            svg_icons::IconId::RotateRight,
+            svg_icons::IconId::Screenshot,
+            svg_icons::IconId::Back,
+            svg_icons::IconId::Home,
+            svg_icons::IconId::Recents,
+        ];
+        let icons = ids
+            .into_iter()
+            .map(|id| (id, svg_icons::rasterize_icon_alpha(id, Self::ICON_SZ)))
+            .collect();
+        Self {
+            proxy: proxy.clone(),
+            icons,
+            hovered: None,
+            pressed: None,
+            power_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            power_long_fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn pill_rect(win_w: u32) -> (usize, usize, usize, usize) {
+        let w =
+            Self::PAD_X * 2 + Self::BTN_COUNT * Self::BTN_SIZE + (Self::BTN_COUNT - 1) * Self::GAP;
+        let h = Self::BTN_SIZE + 6;
+        let x = (win_w as usize).saturating_sub(w) / 2;
+        (x, Self::TOP_Y, w, h)
+    }
+
+    fn hit_test(&self, px: f64, py: f64, win_w: u32) -> Option<usize> {
+        let (rx, ry, rw, rh) = Self::pill_rect(win_w);
+        if px < rx as f64 || py < ry as f64 || px >= (rx + rw) as f64 || py >= (ry + rh) as f64 {
+            return None;
+        }
+        let rel_x = px as usize - rx;
+        if rel_x < Self::PAD_X {
+            return None;
+        }
+        let idx = (rel_x - Self::PAD_X) / (Self::BTN_SIZE + Self::GAP);
+        let in_btn = (rel_x - Self::PAD_X) % (Self::BTN_SIZE + Self::GAP);
+        if idx < Self::BTN_COUNT && in_btn < Self::BTN_SIZE {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn on_cursor_move(&mut self, px: f64, py: f64, win_w: u32) -> bool {
+        let next = self.hit_test(px, py, win_w);
+        let changed = next != self.hovered;
+        self.hovered = next;
+        changed || next.is_some()
+    }
+
+    fn on_mouse(&mut self, px: f64, py: f64, win_w: u32, is_down: bool) -> bool {
+        let hit = self.hit_test(px, py, win_w);
+        if is_down {
+            let Some(idx) = hit else {
+                return false;
+            };
+            self.pressed = Some(idx);
+            if idx == 0 {
+                let seq = self
+                    .power_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                self.power_long_fired
+                    .store(false, std::sync::atomic::Ordering::Release);
+                let seq_ref = self.power_seq.clone();
+                let fired_ref = self.power_long_fired.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(550));
+                    if seq_ref.load(std::sync::atomic::Ordering::Acquire) == seq {
+                        fired_ref.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = proxy.send_event(UserEvent::PowerLongPress);
+                    }
+                });
+            }
+            return true;
+        }
+
+        let Some(was_pressed) = self.pressed.take() else {
+            return false;
+        };
+        if was_pressed == 0 {
+            self.power_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if !self
+                .power_long_fired
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                && hit == Some(0)
+            {
+                let _ = self.proxy.send_event(UserEvent::Power);
+            }
+            return true;
+        }
+        if hit == Some(was_pressed) {
+            let ev = match was_pressed {
+                1 => UserEvent::KeyTap(115),
+                2 => UserEvent::KeyTap(114),
+                3 => UserEvent::Rotate(true),
+                4 => UserEvent::Screenshot,
+                5 => UserEvent::KeyTap(158),
+                6 => UserEvent::KeyTap(172),
+                7 => UserEvent::Recents,
+                _ => return true,
+            };
+            let _ = self.proxy.send_event(ev);
+        }
+        true
+    }
+
+    fn draw(&self, buf: &mut [u32], dst_w: usize, dst_h: usize) {
+        let (rx, ry, rw, rh) = Self::pill_rect(dst_w as u32);
+        if rx + rw > dst_w || ry + rh > dst_h {
+            return;
+        }
+        // Semi-transparent dark pill background.
+        for y in ry..ry + rh {
+            let row = &mut buf[y * dst_w + rx..y * dst_w + rx + rw];
+            for px in row.iter_mut() {
+                let r = ((*px >> 16) & 0xff) / 4 + 22;
+                let g = ((*px >> 8) & 0xff) / 4 + 24;
+                let b = (*px & 0xff) / 4 + 28;
+                *px = (r << 16) | (g << 8) | b;
+            }
+        }
+        for (i, (_id, mask)) in self.icons.iter().enumerate() {
+            let bx = rx + Self::PAD_X + i * (Self::BTN_SIZE + Self::GAP);
+            let by = ry + 3;
+            if self.pressed == Some(i) || self.hovered == Some(i) {
+                let bg = if self.pressed == Some(i) {
+                    0x004c_566a
+                } else {
+                    0x0034_3a46
+                };
+                for y in by..by + Self::BTN_SIZE {
+                    buf[y * dst_w + bx..y * dst_w + bx + Self::BTN_SIZE].fill(bg);
+                }
+            }
+            let ix = bx + (Self::BTN_SIZE - Self::ICON_SZ) / 2;
+            let iy = by + (Self::BTN_SIZE - Self::ICON_SZ) / 2;
+            for sy in 0..Self::ICON_SZ {
+                for sx in 0..Self::ICON_SZ {
+                    let a = u32::from(mask[sy * Self::ICON_SZ + sx]);
+                    if a == 0 {
+                        continue;
+                    }
+                    let dst = &mut buf[(iy + sy) * dst_w + (ix + sx)];
+                    let dr = (*dst >> 16) & 0xff;
+                    let dg = (*dst >> 8) & 0xff;
+                    let db = *dst & 0xff;
+                    let nr = (dr * (255 - a) + 235 * a) / 255;
+                    let ng = (dg * (255 - a) + 240 * a) / 255;
+                    let nb = (db * (255 - a) + 248 * a) / 255;
+                    *dst = (nr << 16) | (ng << 8) | nb;
+                }
+            }
+        }
     }
 }
 

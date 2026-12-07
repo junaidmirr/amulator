@@ -71,6 +71,23 @@ jobs:
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/angle-dist:/usr/local/opt/virglrenderer/lib
         run: cargo test --workspace --lib -- --skip virgl_
 
+  windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Unit tests
+        # Note: Hosted Windows runners do not expose nested WHPX.
+        run: cargo test --workspace --lib -- --skip virgl_
+
   cargo-deny:
     runs-on: ubuntu-latest
     steps:
