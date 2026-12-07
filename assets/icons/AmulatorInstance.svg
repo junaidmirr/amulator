@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <filter id="amu-sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#0F1629" filter="url(#amu-sh)"/>
+  <g transform="translate(512 512) scale(0.8) translate(-512 -512)">
+    <rect x="322" y="170" width="380" height="684" rx="84" fill="none" stroke="#5EEAD4" stroke-width="38"/>
+    <rect x="462" y="222" width="100" height="18" rx="9" fill="#5EEAD4"/>
+    <polygon points="512,372 633,442 512,512 391,442" fill="#FFD27A"/>
+    <polygon points="633,442 633,582 512,652 512,512" fill="#E39A1F"/>
+    <polygon points="391,442 391,582 512,652 512,512" fill="#F5B544"/>
+    <rect x="452" y="786" width="120" height="14" rx="7" fill="#5EEAD4"/>
+  </g>
+  <circle cx="792" cy="792" r="144" fill="#0F1629"/>
+  <circle cx="792" cy="792" r="118" fill="#22C55E"/>
+  <polygon points="756,734 854,792 756,850" fill="#0F1629"/>
+</svg>

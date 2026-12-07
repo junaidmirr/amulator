@@ -90,6 +90,7 @@ extern "C" {
 struct UiShared {
     proxy: EventLoopProxy<UserEvent>,
     power_long_fired: bool,
+    power_seq: u64,
     settings_win: usize,
     more_btn: usize,
     gpu_popup: usize,
@@ -129,22 +130,29 @@ extern "C" fn on_toolbar_action(_this: *mut c_void, _sel: *mut c_void, sender: *
     };
     match tag {
         1 => {
-            // NSEventType: 1 = LeftMouseDown, 2 = LeftMouseUp, 16 = Periodic (held >= 0.55s)
+            // NSEventType: 1 = LeftMouseDown, 2 = LeftMouseUp
             let ev_type = unsafe { current_event_type() };
-            match ev_type {
-                1 => st.power_long_fired = false,
-                16 => {
-                    if !st.power_long_fired {
-                        st.power_long_fired = true;
-                        let _ = st.proxy.send_event(UserEvent::PowerLongPress);
+            if ev_type == 1 {
+                st.power_long_fired = false;
+                st.power_seq = st.power_seq.wrapping_add(1);
+                let seq = st.power_seq;
+                let proxy = st.proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(550));
+                    let mut g = ui_state().lock().unwrap();
+                    if let Some(ref mut st) = *g {
+                        if st.power_seq == seq && !st.power_long_fired {
+                            st.power_long_fired = true;
+                            let _ = proxy.send_event(UserEvent::PowerLongPress);
+                        }
                     }
+                });
+            } else {
+                st.power_seq = st.power_seq.wrapping_add(1);
+                if !st.power_long_fired {
+                    let _ = st.proxy.send_event(UserEvent::Power);
                 }
-                _ => {
-                    if !st.power_long_fired {
-                        let _ = st.proxy.send_event(UserEvent::Power);
-                    }
-                    st.power_long_fired = false;
-                }
+                st.power_long_fired = false;
             }
         }
         2 => {
@@ -520,6 +528,7 @@ impl MacToolbar {
 
         // SAFETY: All AppKit calls execute on the main thread; selectors and classes are standard Cocoa APIs.
         unsafe {
+            set_instance_dock_icon();
             let target = create_target_instance();
             if target.is_null() {
                 return None;
@@ -669,21 +678,12 @@ impl MacToolbar {
                     let btn = make_icon_button(icon, a11y, tip, tag, target, action_sel);
                     if !btn.is_null() {
                         if tag == 1 {
-                            let set_delay: extern "C" fn(*mut c_void, *mut c_void, f32, f32) =
-                                std::mem::transmute(objc_msgSend as *const ());
                             let send_on: extern "C" fn(*mut c_void, *mut c_void, usize) =
                                 std::mem::transmute(objc_msgSend as *const ());
-                            set_bool(btn, sel_registerName(c"setContinuous:".as_ptr()), 1);
-                            set_delay(
-                                btn,
-                                sel_registerName(c"setPeriodicDelay:interval:".as_ptr()),
-                                0.55,
-                                60.0,
-                            );
                             send_on(
                                 btn,
                                 sel_registerName(c"sendActionOn:".as_ptr()),
-                                (1 << 1) | (1 << 2) | (1 << 16),
+                                (1 << 1) | (1 << 2),
                             );
                         }
                         if guest_only {
@@ -750,6 +750,7 @@ impl MacToolbar {
             *ui_state().lock().unwrap() = Some(UiShared {
                 proxy,
                 power_long_fired: false,
+                power_seq: 0,
                 settings_win: sc.panel as usize,
                 more_btn: more_btn_ptr as usize,
                 gpu_popup: sc.gpu_popup as usize,
@@ -1501,6 +1502,49 @@ unsafe fn checkbox_state(chk: *mut c_void) -> isize {
     let get_isize: extern "C" fn(*mut c_void, *mut c_void) -> isize =
         std::mem::transmute(objc_msgSend as *const ());
     get_isize(chk, sel_registerName(c"state".as_ptr()))
+}
+
+unsafe fn set_instance_dock_icon() {
+    const PNG: &[u8] = include_bytes!("../assets/instance_icon.png");
+    let msg_ptr: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let set_ptr: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    let nsdata_cls = objc_getClass(c"NSData".as_ptr());
+    let data_with_bytes: extern "C" fn(*mut c_void, *mut c_void, *const u8, usize) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let data = data_with_bytes(
+        nsdata_cls,
+        sel_registerName(c"dataWithBytes:length:".as_ptr()),
+        PNG.as_ptr(),
+        PNG.len(),
+    );
+    if data.is_null() {
+        return;
+    }
+    let nsimage_cls = objc_getClass(c"NSImage".as_ptr());
+    let alloc = msg_ptr(nsimage_cls, sel_registerName(c"alloc".as_ptr()));
+    if alloc.is_null() {
+        return;
+    }
+    let init_with_data: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let img = init_with_data(alloc, sel_registerName(c"initWithData:".as_ptr()), data);
+    if img.is_null() {
+        return;
+    }
+    let nsapp_cls = objc_getClass(c"NSApplication".as_ptr());
+    let app = msg_ptr(nsapp_cls, sel_registerName(c"sharedApplication".as_ptr()));
+    if !app.is_null() {
+        set_ptr(
+            app,
+            sel_registerName(c"setApplicationIconImage:".as_ptr()),
+            img,
+        );
+    }
+    let release: extern "C" fn(*mut c_void, *mut c_void) =
+        std::mem::transmute(objc_msgSend as *const ());
+    release(img, sel_registerName(c"release".as_ptr()));
 }
 
 unsafe fn current_event_type() -> usize {

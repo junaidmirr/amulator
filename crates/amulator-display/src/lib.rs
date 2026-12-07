@@ -393,6 +393,7 @@ pub(crate) enum UserEvent {
     Quit,
     Rotate(bool),
     KeyTap(u16),
+    KeyRelease(u16),
     Power,
     PowerLongPress,
     ToggleMute,
@@ -808,6 +809,19 @@ impl ApplicationHandler<UserEvent> for App {
                     keycode,
                     pressed: true,
                 });
+                if let Some(proxy) = self.sink.proxy.lock().unwrap().clone() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        let _ = proxy.send_event(UserEvent::KeyRelease(keycode));
+                    });
+                } else {
+                    (self.on_input)(DisplayInputEvent::Key {
+                        keycode,
+                        pressed: false,
+                    });
+                }
+            }
+            UserEvent::KeyRelease(keycode) => {
                 (self.on_input)(DisplayInputEvent::Key {
                     keycode,
                     pressed: false,

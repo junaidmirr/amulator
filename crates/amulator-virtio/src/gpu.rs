@@ -665,6 +665,10 @@ impl VirtioGpu {
                 }
                 if res_id == 0 {
                     self.scanout_resource = None;
+                    let bw = self.width.max(1);
+                    let bh = self.height.max(1);
+                    self.sink
+                        .present_xrgb(bw, bh, &vec![0u32; (bw * bh) as usize]);
                     return (RESP_OK_NODATA, Vec::new());
                 }
                 if !self.resources.contains_key(&res_id) {

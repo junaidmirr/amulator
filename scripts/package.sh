@@ -151,6 +151,9 @@ for doc in README.md LICENSE LICENSE-MIT LICENSE-APACHE THIRD_PARTY.md CHECKSUMS
         cp "${REPO_ROOT}/${doc}" "${APP_RES}/${doc}"
     fi
 done
+if [[ -f "${REPO_ROOT}/assets/icons/AppIcon.icns" ]]; then
+    cp "${REPO_ROOT}/assets/icons/AppIcon.icns" "${APP_RES}/AppIcon.icns"
+fi
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -161,6 +164,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>amulator-manager</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>dev.amulator.Amulator</string>
   <key>CFBundleInfoDictionaryVersion</key>

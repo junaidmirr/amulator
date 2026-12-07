@@ -372,6 +372,17 @@ pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
     .find(|p| p.exists())
     .or_else(|| {
         bin.as_ref().and_then(|b| {
+            let bin_dir = b.parent()?;
+            [
+                bin_dir.join("../lib/libvirglrenderer.1.dylib"),
+                bin_dir.join("../lib/libvirglrenderer.dylib"),
+            ]
+            .into_iter()
+            .find(|p| p.exists())
+        })
+    })
+    .or_else(|| {
+        bin.as_ref().and_then(|b| {
             let out = Command::new("otool").args(["-L"]).arg(b).output().ok()?;
             String::from_utf8_lossy(&out.stdout)
                 .lines()

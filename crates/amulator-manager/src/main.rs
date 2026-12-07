@@ -1273,10 +1273,13 @@ fn main() -> eframe::Result<()> {
             demo_dir = args.next().map(PathBuf::from);
         }
     }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app_icon.png"))
+        .expect("embedded app_icon.png should be valid");
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 660.0])
-            .with_min_inner_size([680.0, 480.0]),
+            .with_min_inner_size([680.0, 480.0])
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(

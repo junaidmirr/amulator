@@ -261,7 +261,8 @@ mod angle_egl {
             read: EGLSurface,
             ctx: EGLContext,
         ) -> c_uint;
-        fn eglGetCurrentContext() -> EGLContext;
+        pub(super) fn eglGetCurrentContext() -> EGLContext;
+        fn eglGetCurrentSurface(readdraw: c_int) -> EGLSurface;
         fn eglCreatePbufferFromClientBuffer(
             dpy: EGLDisplay,
             buftype: c_uint,
@@ -281,9 +282,10 @@ mod angle_egl {
     fn blob_cache_dir() -> &'static std::path::PathBuf {
         static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         DIR.get_or_init(|| {
+            // v2: bumped after disabling dual-source blending & MSAA in VirglRenderer::caps.
             let base = std::env::var_os("HOME")
-                .map(|h| std::path::PathBuf::from(h).join("Library/Caches/amulator/shaders"))
-                .unwrap_or_else(|| std::env::temp_dir().join("amulator-shaders"));
+                .map(|h| std::path::PathBuf::from(h).join("Library/Caches/amulator/shaders/v2"))
+                .unwrap_or_else(|| std::env::temp_dir().join("amulator-shaders-v2"));
             let _ = std::fs::create_dir_all(&base);
             base
         })
@@ -409,7 +411,11 @@ mod angle_egl {
             mask: c_uint,
             filter: c_uint,
         );
-        fn glFlush();
+        fn glCheckFramebufferStatus(target: c_uint) -> c_uint;
+        fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+        fn glClear(mask: c_uint);
+        fn glFinish();
+        pub(super) fn glFlush();
     }
 
     #[link(name = "IOSurface", kind = "framework")]
@@ -420,6 +426,7 @@ mod angle_egl {
         static kIOSurfacePixelFormat: *const c_void;
         fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
         fn IOSurfaceGetID(buffer: *mut c_void) -> u32;
+        fn IOSurfaceIsInUse(buffer: *mut c_void) -> u8;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -455,7 +462,8 @@ mod angle_egl {
         dpy: EGLDisplay,
         config: EGLConfig,
         root_ctx: AtomicPtr<c_void>,
-        scanout: Mutex<Option<IosurfaceTarget>>,
+        present_ctx: AtomicPtr<c_void>,
+        scanouts: Mutex<([Option<IosurfaceTarget>; 3], usize)>,
     }
 
     // SAFETY: `AngleMetalBackend` is only used on the dedicated `"amulator-virgl"` render thread.
@@ -530,8 +538,23 @@ mod angle_egl {
                 dpy,
                 config,
                 root_ctx: AtomicPtr::new(std::ptr::null_mut()),
-                scanout: Mutex::new(None),
+                present_ctx: AtomicPtr::new(std::ptr::null_mut()),
+                scanouts: Mutex::new(([None, None, None], 0)),
             })
+        }
+
+        fn ensure_present_ctx(&self, root: EGLContext) -> EGLContext {
+            let cur = self.present_ctx.load(Ordering::Acquire);
+            if !cur.is_null() {
+                return cur;
+            }
+            let attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            // SAFETY: `self.dpy`, `self.config`, and `root` are valid; `attribs` is `EGL_NONE`-terminated.
+            let ctx = unsafe { eglCreateContext(self.dpy, self.config, root, attribs.as_ptr()) };
+            if !ctx.is_null() {
+                self.present_ctx.store(ctx, Ordering::Release);
+            }
+            ctx
         }
     }
 
@@ -539,14 +562,22 @@ mod angle_egl {
         fn drop(&mut self) {
             // SAFETY: `self.dpy` was initialized in `AngleMetalBackend::new`.
             unsafe {
-                if let Ok(mut guard) = self.scanout.lock() {
-                    if let Some(t) = guard.take() {
-                        if t.src_fbo != 0 {
-                            glDeleteFramebuffers(1, &t.src_fbo);
+                if let Ok(mut guard) = self.scanouts.lock() {
+                    for slot in &mut guard.0 {
+                        if let Some(t) = slot.take() {
+                            if t.src_fbo != 0 {
+                                glDeleteFramebuffers(1, &t.src_fbo);
+                            }
+                            eglDestroySurface(self.dpy, t.egl_surface);
+                            CFRelease(t.iosurface);
                         }
-                        eglDestroySurface(self.dpy, t.egl_surface);
-                        CFRelease(t.iosurface);
                     }
+                }
+                let pctx = self
+                    .present_ctx
+                    .swap(std::ptr::null_mut(), Ordering::AcqRel);
+                if !pctx.is_null() {
+                    eglDestroyContext(self.dpy, pctx);
                 }
                 eglMakeCurrent(
                     self.dpy,
@@ -619,15 +650,37 @@ mod angle_egl {
         }
 
         fn present_iosurface(&self, tex_id: u32, w: u32, h: u32) -> Result<u32, super::Gpu3dError> {
+            const EGL_DRAW: c_int = 0x3059;
+            const EGL_READ: c_int = 0x305a;
+            const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8cd5;
             let root = self.root_ctx.load(Ordering::Acquire);
             if root.is_null() || tex_id == 0 || w == 0 || h == 0 {
                 return Err(super::Gpu3dError::Virgl(-1));
             }
-            let mut guard = self.scanout.lock().unwrap();
-            let need_new = guard.as_ref().is_none_or(|t| t.w != w || t.h != h);
+            let present_ctx = self.ensure_present_ctx(root);
+            if present_ctx.is_null() {
+                return Err(super::Gpu3dError::Virgl(-1));
+            }
+            let mut guard = self.scanouts.lock().unwrap();
+            let start = guard.1;
+            let mut idx = start;
+            for step in 0..3 {
+                let cand = (start + step) % 3;
+                let in_use = guard.0[cand]
+                    .as_ref()
+                    // SAFETY: `t.iosurface` is a retained `IOSurfaceRef`.
+                    .is_some_and(|t| unsafe { IOSurfaceIsInUse(t.iosurface) != 0 });
+                if !in_use {
+                    idx = cand;
+                    break;
+                }
+            }
+            guard.1 = (idx + 1) % 3;
+            let slot = &mut guard.0[idx];
+            let need_new = slot.as_ref().is_none_or(|t| t.w != w || t.h != h);
             if need_new {
-                if let Some(old) = guard.take() {
-                    // SAFETY: `old` is owned by `self.scanout` and replaced on resize.
+                if let Some(old) = slot.take() {
+                    // SAFETY: `old` is owned by `self.scanouts` and replaced on resize.
                     unsafe {
                         if old.src_fbo != 0 {
                             glDeleteFramebuffers(1, &old.src_fbo);
@@ -717,7 +770,7 @@ mod angle_egl {
                 }
                 // SAFETY: `iosurface` is valid.
                 let iosurface_id = unsafe { IOSurfaceGetID(iosurface) };
-                *guard = Some(IosurfaceTarget {
+                *slot = Some(IosurfaceTarget {
                     iosurface,
                     iosurface_id,
                     egl_surface,
@@ -727,15 +780,29 @@ mod angle_egl {
                 });
             }
 
-            let target = guard.as_mut().unwrap();
-            // SAFETY: running on the render thread with valid `dpy`, `egl_surface`, `root`, and `tex_id`.
+            let target = slot.as_mut().unwrap();
+            // SAFETY: running on the render thread with valid `dpy`, `egl_surface`, `present_ctx`, and `tex_id`.
             unsafe {
                 let prev_ctx = eglGetCurrentContext();
-                if eglMakeCurrent(self.dpy, target.egl_surface, target.egl_surface, root) == 0 {
+                let prev_draw = eglGetCurrentSurface(EGL_DRAW);
+                let prev_read = eglGetCurrentSurface(EGL_READ);
+                if !prev_ctx.is_null() {
+                    glFlush();
+                }
+                if eglMakeCurrent(
+                    self.dpy,
+                    target.egl_surface,
+                    target.egl_surface,
+                    present_ctx,
+                ) == 0
+                {
                     return Err(super::Gpu3dError::Virgl(-4));
                 }
                 if target.src_fbo == 0 {
                     glGenFramebuffers(1, &raw mut target.src_fbo);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                    glClearColor(0.0, 0.0, 0.0, 1.0);
+                    glClear(GL_COLOR_BUFFER_BIT);
                 }
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, target.src_fbo);
                 glFramebufferTexture2D(
@@ -745,27 +812,39 @@ mod angle_egl {
                     tex_id,
                     0,
                 );
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-                glBlitFramebuffer(
-                    0,
-                    0,
-                    w as c_int,
-                    h as c_int,
-                    0,
-                    0,
-                    w as c_int,
-                    h as c_int,
-                    GL_COLOR_BUFFER_BIT,
-                    GL_NEAREST,
-                );
+                let fb_ok =
+                    glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                if fb_ok {
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                    glBlitFramebuffer(
+                        0,
+                        0,
+                        w as c_int,
+                        h as c_int,
+                        0,
+                        0,
+                        w as c_int,
+                        h as c_int,
+                        GL_COLOR_BUFFER_BIT,
+                        GL_NEAREST,
+                    );
+                }
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-                glFlush();
-                eglMakeCurrent(
-                    self.dpy,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    prev_ctx,
-                );
+                glFinish();
+                let restore_draw = if prev_ctx.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    prev_draw
+                };
+                let restore_read = if prev_ctx.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    prev_read
+                };
+                eglMakeCurrent(self.dpy, restore_draw, restore_read, prev_ctx);
+                if !fb_ok {
+                    return Err(super::Gpu3dError::Virgl(-5));
+                }
             }
             Ok(target.iosurface_id)
         }
@@ -1096,6 +1175,15 @@ impl VirglRenderer {
             // SAFETY: `raw` has `max_size` bytes allocated.
             unsafe { virgl_renderer_fill_caps(capset_id, max_ver, raw.as_mut_ptr().cast()) };
         }
+        #[cfg(target_os = "macos")]
+        if (capset_id == 1 || capset_id == 2) && raw.len() >= 288 {
+            // ANGLE Metal rejects virgl dual-source blend shaders (index 1 missing) and MSAA stipples AA.
+            let mut bset = u32::from_le_bytes(raw[260..264].try_into().unwrap());
+            bset &= !(1 << 14); // texture_multisample = 0
+            raw[260..264].copy_from_slice(&bset.to_le_bytes());
+            raw[276..280].copy_from_slice(&0u32.to_le_bytes()); // max_dual_source_render_targets = 0
+            raw[284..288].copy_from_slice(&0u32.to_le_bytes()); // max_samples = 0
+        }
         VirglCaps {
             capset_id,
             max_ver,
@@ -1325,6 +1413,16 @@ impl RenderState {
         if rc != 0 {
             return Err(Gpu3dError::Virgl(rc));
         }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: if a virgl context is current on the render thread, flush its command buffer
+            // so cross-context IOSurface blits see completed draws on ANGLE Metal.
+            unsafe {
+                if !angle_egl::eglGetCurrentContext().is_null() {
+                    angle_egl::glFlush();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1348,6 +1446,16 @@ impl RenderState {
         };
         if rc != 0 {
             return Err(Gpu3dError::Virgl(rc));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: if a virgl context is current on the render thread, flush its command buffer
+            // so cross-context IOSurface blits see completed draws on ANGLE Metal.
+            unsafe {
+                if !angle_egl::eglGetCurrentContext().is_null() {
+                    angle_egl::glFlush();
+                }
+            }
         }
         Ok(())
     }
@@ -1376,6 +1484,16 @@ impl RenderState {
         };
         if rc != 0 {
             return Err(Gpu3dError::Virgl(rc));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: if a virgl context is current on the render thread, flush its command buffer
+            // so cross-context IOSurface blits see completed draws on ANGLE Metal.
+            unsafe {
+                if !angle_egl::eglGetCurrentContext().is_null() {
+                    angle_egl::glFlush();
+                }
+            }
         }
         Ok(())
     }
@@ -1746,6 +1864,17 @@ mod tests {
         let caps2 = renderer.caps(2);
         assert!(caps1.max_size > 0);
         assert!(caps2.max_size > 0);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                u32::from_le_bytes(caps1.raw[276..280].try_into().unwrap()),
+                0
+            );
+            assert_eq!(
+                u32::from_le_bytes(caps1.raw[284..288].try_into().unwrap()),
+                0
+            );
+        }
     }
 
     #[test]
