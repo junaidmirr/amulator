@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -91,6 +92,7 @@ impl VcpuWakeGate {
 }
 
 /// `kqueue`-backed event loop driving exact-deadline LAPIC/PIT timers and async wakeups.
+#[cfg(unix)]
 pub struct EventLoop {
     kq: RawFd,
     gate: Arc<VcpuWakeGate>,
@@ -99,6 +101,7 @@ pub struct EventLoop {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl EventLoop {
     pub fn start(gate: Arc<VcpuWakeGate>) -> std::io::Result<Self> {
         // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
@@ -258,6 +261,7 @@ impl EventLoop {
     }
 }
 
+#[cfg(unix)]
 impl Drop for EventLoop {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -277,6 +281,140 @@ impl Drop for EventLoop {
         // SAFETY: `self.kq` is owned by `EventLoop`.
         unsafe {
             libc::close(self.kq);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub struct EventLoop {
+    gate: Arc<VcpuWakeGate>,
+    state: Arc<(Mutex<WinEventState>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(not(unix))]
+#[derive(Default)]
+struct WinEventState {
+    stop: bool,
+    user_wake: bool,
+    timers: std::collections::HashMap<usize, std::time::Instant>,
+}
+
+#[cfg(not(unix))]
+impl EventLoop {
+    pub fn start(gate: Arc<VcpuWakeGate>) -> std::io::Result<Self> {
+        let state = Arc::new((Mutex::new(WinEventState::default()), Condvar::new()));
+        let state_clone = state.clone();
+        let gate_clone = gate.clone();
+        let thread = thread::Builder::new()
+            .name("amulator-events".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*state_clone;
+                let mut st = lock.lock().unwrap();
+                loop {
+                    if st.stop {
+                        break;
+                    }
+                    if st.user_wake {
+                        st.user_wake = false;
+                        drop(st);
+                        gate_clone.wake();
+                        st = lock.lock().unwrap();
+                        continue;
+                    }
+                    let now = std::time::Instant::now();
+                    let mut fired = Vec::new();
+                    let mut next_deadline: Option<std::time::Instant> = None;
+                    for (&ident, &dl) in &st.timers {
+                        if dl <= now {
+                            fired.push(ident);
+                        } else if next_deadline.is_none_or(|cur| dl < cur) {
+                            next_deadline = Some(dl);
+                        }
+                    }
+                    for ident in &fired {
+                        st.timers.remove(ident);
+                    }
+                    if !fired.is_empty() {
+                        drop(st);
+                        for ident in fired {
+                            if ident == PIT_TIMER_IDENT {
+                                gate_clone.wake_vcpu(0);
+                            } else if (LAPIC_TIMER_BASE_IDENT..PIT_TIMER_IDENT).contains(&ident) {
+                                gate_clone.wake_vcpu((ident - LAPIC_TIMER_BASE_IDENT) as u8);
+                            } else {
+                                gate_clone.wake();
+                            }
+                        }
+                        st = lock.lock().unwrap();
+                        continue;
+                    }
+                    if let Some(dl) = next_deadline {
+                        let wait = dl.saturating_duration_since(now);
+                        let (guard, _) = cv.wait_timeout(st, wait).unwrap();
+                        st = guard;
+                    } else {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            })?;
+        Ok(Self {
+            gate,
+            state,
+            thread: Some(thread),
+        })
+    }
+
+    fn schedule_timer(&self, ident: usize, delay_ns: Option<u64>) {
+        let (lock, cv) = &*self.state;
+        match delay_ns {
+            Some(ns) if ns < 10_000 => {
+                if ident == PIT_TIMER_IDENT {
+                    self.gate.wake_vcpu(0);
+                } else if (LAPIC_TIMER_BASE_IDENT..PIT_TIMER_IDENT).contains(&ident) {
+                    self.gate.wake_vcpu((ident - LAPIC_TIMER_BASE_IDENT) as u8);
+                }
+            }
+            Some(ns) => {
+                let mut st = lock.lock().unwrap();
+                st.timers
+                    .insert(ident, std::time::Instant::now() + Duration::from_nanos(ns));
+                cv.notify_all();
+            }
+            None => {
+                let mut st = lock.lock().unwrap();
+                st.timers.remove(&ident);
+            }
+        }
+    }
+
+    pub fn schedule_lapic_timer(&self, vcpu_id: u8, delay_ns: Option<u64>) {
+        self.schedule_timer(LAPIC_TIMER_BASE_IDENT + usize::from(vcpu_id), delay_ns);
+    }
+
+    pub fn schedule_pit_timer(&self, delay_ns: Option<u64>) {
+        self.schedule_timer(PIT_TIMER_IDENT, delay_ns);
+    }
+
+    pub fn trigger_user_wake(&self) {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.user_wake = true;
+        cv.notify_all();
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for EventLoop {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            st.stop = true;
+            cv.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }

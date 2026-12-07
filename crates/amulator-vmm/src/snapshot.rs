@@ -1,8 +1,10 @@
 //! Snapshot RAM (sparse `mmap` + optional `zstd`), APFS `clonefile()`, SHA-256 disk checks,
 //! and vCPU/VMM section codecs.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
@@ -18,6 +20,7 @@ pub const RAM_VERSION: u32 = 1;
 pub const PAGE_SIZE: usize = 4096;
 const RAM_HEADER_LEN: usize = 40;
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
     fn CC_SHA256_Init(c: *mut CCSha256Ctx) -> c_int;
@@ -42,13 +45,52 @@ extern "C" {
     fn ZSTD_isError(code: usize) -> c_uint;
 }
 
-use std::ffi::c_uint;
-
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct CCSha256Ctx {
     count: [u32; 2],
     hash: [u32; 8],
     wbuf: [u32; 16],
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_at_compat(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_all_at_compat(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let _ = (&mut buf, &mut offset);
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_write(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            buf = &buf[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
 }
 
 /// Computes a cryptographic SHA-256 commitment of `path` using parallel chunk hashing
@@ -83,19 +125,31 @@ pub fn sha256_file(path: &Path) -> SnapResult<[u8; 32]> {
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    let mut ctx = std::mem::MaybeUninit::<CCSha256Ctx>::uninit();
-    // SAFETY: `ctx` is an out-pointer initialized by `CC_SHA256_Init`.
-    unsafe { CC_SHA256_Init(ctx.as_mut_ptr()) };
-    let mut ctx = unsafe { ctx.assume_init() };
-    for res in results {
-        let h = res?;
-        // SAFETY: `ctx` is initialized and `h` is 32 bytes.
-        unsafe { CC_SHA256_Update(&mut ctx, h.as_ptr().cast::<c_void>(), 32) };
+    #[cfg(target_os = "macos")]
+    {
+        let mut ctx = std::mem::MaybeUninit::<CCSha256Ctx>::uninit();
+        // SAFETY: `ctx` is an out-pointer initialized by `CC_SHA256_Init`.
+        unsafe { CC_SHA256_Init(ctx.as_mut_ptr()) };
+        let mut ctx = unsafe { ctx.assume_init() };
+        for res in results {
+            let h = res?;
+            // SAFETY: `ctx` is initialized and `h` is 32 bytes.
+            unsafe { CC_SHA256_Update(&mut ctx, h.as_ptr().cast::<c_void>(), 32) };
+        }
+        let mut digest = [0u8; 32];
+        // SAFETY: `digest` is 32 bytes and `ctx` is initialized.
+        unsafe { CC_SHA256_Final(digest.as_mut_ptr(), &mut ctx) };
+        Ok(digest)
     }
-    let mut digest = [0u8; 32];
-    // SAFETY: `digest` is 32 bytes and `ctx` is initialized.
-    unsafe { CC_SHA256_Final(digest.as_mut_ptr(), &mut ctx) };
-    Ok(digest)
+    #[cfg(not(target_os = "macos"))]
+    {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for res in results {
+            hasher.update(res?);
+        }
+        Ok(hasher.finalize().into())
+    }
 }
 
 fn sha256_sidecar_path(path: &Path) -> std::path::PathBuf {
@@ -169,6 +223,7 @@ pub fn sha256_file_cached(path: &Path, force_verify: bool) -> SnapResult<[u8; 32
     Ok(digest)
 }
 
+#[cfg(target_os = "macos")]
 fn sha256_range(file: &File, start: u64, len: u64) -> SnapResult<[u8; 32]> {
     use std::os::unix::fs::FileExt;
     let mut ctx = std::mem::MaybeUninit::<CCSha256Ctx>::uninit();
@@ -197,30 +252,53 @@ fn sha256_range(file: &File, start: u64, len: u64) -> SnapResult<[u8; 32]> {
     Ok(digest)
 }
 
+#[cfg(not(target_os = "macos"))]
+fn sha256_range(file: &File, start: u64, len: u64) -> SnapResult<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut off = start;
+    let end = start + len;
+    while off < end {
+        let want = ((end - off) as usize).min(buf.len());
+        let n = read_at_compat(file, &mut buf[..want], off)
+            .map_err(|e| SnapshotError::InvalidData(format!("read_at failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        off += n as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// Clones `src` to `dst` using APFS `clonefile()` (copy-on-write, O(1) metadata),
 /// falling back to `std::fs::copy` on non-APFS or cross-volume targets.
 pub fn clone_or_copy_disk(src: &Path, dst: &Path) -> SnapResult<()> {
     let _ = std::fs::remove_file(dst);
-    let c_src = CString::new(src.as_os_str().as_encoded_bytes())
-        .map_err(|_| SnapshotError::InvalidData("disk path contains NUL".into()))?;
-    let c_dst = CString::new(dst.as_os_str().as_encoded_bytes())
-        .map_err(|_| SnapshotError::InvalidData("disk clone path contains NUL".into()))?;
-    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths.
-    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
-    if rc == 0 {
-        return Ok(());
+    #[cfg(target_os = "macos")]
+    {
+        let c_src = CString::new(src.as_os_str().as_encoded_bytes())
+            .map_err(|_| SnapshotError::InvalidData("disk path contains NUL".into()))?;
+        let c_dst = CString::new(dst.as_os_str().as_encoded_bytes())
+            .map_err(|_| SnapshotError::InvalidData("disk clone path contains NUL".into()))?;
+        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths.
+        let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
+            return Err(SnapshotError::InvalidData(format!(
+                "clonefile({} -> {}) failed: {err}",
+                src.display(),
+                dst.display()
+            )));
+        }
     }
-    let err = std::io::Error::last_os_error();
-    if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
-        std::fs::copy(src, dst)
-            .map_err(|e| SnapshotError::InvalidData(format!("disk copy failed: {e}")))?;
-        return Ok(());
-    }
-    Err(SnapshotError::InvalidData(format!(
-        "clonefile({} -> {}) failed: {err}",
-        src.display(),
-        dst.display()
-    )))
+    std::fs::copy(src, dst)
+        .map_err(|e| SnapshotError::InvalidData(format!("disk copy failed: {e}")))?;
+    Ok(())
 }
 
 fn is_zero_page(page: &[u8]) -> bool {
@@ -288,7 +366,6 @@ pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapRes
     header[36..40].copy_from_slice(&(data_offset as u32).to_le_bytes());
 
     if !use_zstd {
-        use std::os::unix::fs::FileExt;
         let path = dir.join("ram.bin");
         let f = File::create(&path)
             .map_err(|e| SnapshotError::InvalidData(format!("create ram.bin: {e}")))?;
@@ -313,7 +390,14 @@ pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapRes
             // SAFETY: `ptr + reg_off` is within the same contiguous region for `run * PAGE_SIZE` bytes.
             let slice = unsafe { std::slice::from_raw_parts(ptr.add(reg_off), run * PAGE_SIZE) };
             let file_off = start_pfn * (PAGE_SIZE as u64);
-            f.write_all_at(slice, file_off)
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::FileExt;
+                f.write_all_at(slice, file_off)
+                    .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin run: {e}")))?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            write_all_at_compat(&f, slice, file_off)
                 .map_err(|e| SnapshotError::InvalidData(format!("write ram.bin run: {e}")))?;
             i += run;
         }
@@ -333,27 +417,37 @@ pub fn save_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> SnapRes
         let page = unsafe { std::slice::from_raw_parts(ptr.add(reg_off), PAGE_SIZE) };
         raw.extend_from_slice(page);
     }
-    // SAFETY: `ZSTD_compressBound` computes worst-case compressed size for `raw.len()`.
-    let bound = unsafe { ZSTD_compressBound(raw.len()) };
-    let mut compressed = vec![0u8; bound];
-    // SAFETY: `compressed` has `bound` bytes and `raw` has `raw.len()` bytes.
-    let csize = unsafe {
-        ZSTD_compress(
-            compressed.as_mut_ptr().cast::<c_void>(),
-            compressed.len(),
-            raw.as_ptr().cast::<c_void>(),
-            raw.len(),
-            3,
-        )
-    };
-    // SAFETY: `ZSTD_isError` checks the return code from `ZSTD_compress`.
-    if unsafe { ZSTD_isError(csize) } != 0 {
-        return Err(SnapshotError::InvalidData("zstd compression failed".into()));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = raw;
+        Err(SnapshotError::InvalidData(
+            "zstd RAM snapshot unsupported on this platform".into(),
+        ))
     }
-    compressed.truncate(csize);
-    std::fs::write(dir.join("ram.zst"), &compressed)
-        .map_err(|e| SnapshotError::InvalidData(format!("write ram.zst: {e}")))?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `ZSTD_compressBound` computes worst-case compressed size for `raw.len()`.
+        let bound = unsafe { ZSTD_compressBound(raw.len()) };
+        let mut compressed = vec![0u8; bound];
+        // SAFETY: `compressed` has `bound` bytes and `raw` has `raw.len()` bytes.
+        let csize = unsafe {
+            ZSTD_compress(
+                compressed.as_mut_ptr().cast::<c_void>(),
+                compressed.len(),
+                raw.as_ptr().cast::<c_void>(),
+                raw.len(),
+                3,
+            )
+        };
+        // SAFETY: `ZSTD_isError` checks the return code from `ZSTD_compress`.
+        if unsafe { ZSTD_isError(csize) } != 0 {
+            return Err(SnapshotError::InvalidData("zstd compression failed".into()));
+        }
+        compressed.truncate(csize);
+        std::fs::write(dir.join("ram.zst"), &compressed)
+            .map_err(|e| SnapshotError::InvalidData(format!("write ram.zst: {e}")))?;
+        Ok(())
+    }
 }
 
 struct ParsedRamHeader {
@@ -467,28 +561,46 @@ pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> Snap
             if end_off > file_len {
                 return Err(SnapshotError::InvalidBounds("ram.bin region exceeds file"));
             }
-            // SAFETY: `ptr` is page-aligned for `len` bytes inside `GuestMemory`,
-            // and `file_off + len <= file_len`. `MAP_PRIVATE | MAP_FIXED` maps lazily.
-            let mapped = unsafe {
-                libc::mmap(
-                    ptr as *mut c_void,
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_FIXED,
-                    f.as_raw_fd(),
-                    file_off as libc::off_t,
-                )
-            };
-            if mapped == libc::MAP_FAILED {
-                return Err(SnapshotError::InvalidData(format!(
-                    "mmap(MAP_FIXED) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
+            #[cfg(unix)]
+            {
+                // SAFETY: `ptr` is page-aligned for `len` bytes inside `GuestMemory`,
+                // and `file_off + len <= file_len`. `MAP_PRIVATE | MAP_FIXED` maps lazily.
+                let mapped = unsafe {
+                    libc::mmap(
+                        ptr as *mut c_void,
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_FIXED,
+                        f.as_raw_fd(),
+                        file_off as libc::off_t,
+                    )
+                };
+                if mapped == libc::MAP_FAILED {
+                    return Err(SnapshotError::InvalidData(format!(
+                        "mmap(MAP_FIXED) failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                // SAFETY: `ptr` is writable for `len` bytes inside `GuestMemory`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+                let mut pos = 0usize;
+                while pos < len {
+                    let n = read_at_compat(&f, &mut dst[pos..], file_off + pos as u64)
+                        .map_err(|e| SnapshotError::InvalidData(format!("read ram.bin: {e}")))?;
+                    if n == 0 {
+                        break;
+                    }
+                    pos += n;
+                }
             }
             prefetch_regions.push((ptr as usize, len));
             file_off = end_off;
         }
         // Background page-cache prefetch of `ram.bin` via `MADV_WILLNEED` while the guest runs.
+        #[cfg(unix)]
         let _ = std::thread::Builder::new()
             .name("amulator-ram-prefetch".to_string())
             .spawn(move || {
@@ -511,54 +623,67 @@ pub fn restore_sparse_ram(mem: &GuestMemory, dir: &Path, use_zstd: bool) -> Snap
                     }
                 }
             });
+        #[cfg(not(unix))]
+        let _ = prefetch_regions;
         return Ok(());
     }
 
-    let compressed = std::fs::read(dir.join("ram.zst"))
-        .map_err(|e| SnapshotError::InvalidData(format!("read ram.zst: {e}")))?;
-    // SAFETY: `compressed` is a valid byte slice.
-    let decomp_size =
-        unsafe { ZSTD_getFrameContentSize(compressed.as_ptr().cast::<c_void>(), compressed.len()) };
-    let max_stream = (mem.size() as u64) + 64 * 1024 * 1024;
-    if decomp_size == u64::MAX || decomp_size == u64::MAX - 1 || decomp_size > max_stream {
-        return Err(SnapshotError::InvalidBounds("invalid zstd RAM frame size"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, mem);
+        Err(SnapshotError::InvalidData(
+            "zstd RAM snapshot unsupported on this platform".into(),
+        ))
     }
-    let mut raw = vec![0u8; decomp_size as usize];
-    // SAFETY: `raw` has `decomp_size` bytes and `compressed` is valid.
-    let got = unsafe {
-        ZSTD_decompress(
-            raw.as_mut_ptr().cast::<c_void>(),
-            raw.len(),
-            compressed.as_ptr().cast::<c_void>(),
-            compressed.len(),
-        )
-    };
-    // SAFETY: `ZSTD_isError` checks `ZSTD_decompress` status.
-    if unsafe { ZSTD_isError(got) } != 0 || got != raw.len() {
-        return Err(SnapshotError::InvalidData(
-            "zstd decompression failed".into(),
-        ));
-    }
-    let parsed = parse_and_validate_ram_header(&raw, mem.size())?;
-    let needed = parsed
-        .data_offset
-        .checked_add(parsed.nonzero_pages * PAGE_SIZE)
-        .ok_or(SnapshotError::InvalidBounds("zstd RAM stream overflow"))?;
-    if raw.len() < needed {
-        return Err(SnapshotError::InvalidBounds("truncated zstd RAM payloads"));
-    }
-    let _ = parsed.ram_size;
-    for (idx, &pfn) in parsed.pfns.iter().enumerate() {
-        let src_off = parsed.data_offset + idx * PAGE_SIZE;
-        let Some((ptr, reg_off)) = region_page_ptr(&regions, pfn) else {
-            return Err(SnapshotError::InvalidBounds("zstd PFN out of RAM regions"));
+    #[cfg(target_os = "macos")]
+    {
+        let compressed = std::fs::read(dir.join("ram.zst"))
+            .map_err(|e| SnapshotError::InvalidData(format!("read ram.zst: {e}")))?;
+        // SAFETY: `compressed` is a valid byte slice.
+        let decomp_size = unsafe {
+            ZSTD_getFrameContentSize(compressed.as_ptr().cast::<c_void>(), compressed.len())
         };
-        // SAFETY: `ptr + reg_off` points to `PAGE_SIZE` writable bytes inside `GuestMemory`.
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(reg_off), PAGE_SIZE) };
-        dst.copy_from_slice(&raw[src_off..src_off + PAGE_SIZE]);
+        let max_stream = (mem.size() as u64) + 64 * 1024 * 1024;
+        if decomp_size == u64::MAX || decomp_size == u64::MAX - 1 || decomp_size > max_stream {
+            return Err(SnapshotError::InvalidBounds("invalid zstd RAM frame size"));
+        }
+        let mut raw = vec![0u8; decomp_size as usize];
+        // SAFETY: `raw` has `decomp_size` bytes and `compressed` is valid.
+        let got = unsafe {
+            ZSTD_decompress(
+                raw.as_mut_ptr().cast::<c_void>(),
+                raw.len(),
+                compressed.as_ptr().cast::<c_void>(),
+                compressed.len(),
+            )
+        };
+        // SAFETY: `ZSTD_isError` checks `ZSTD_decompress` status.
+        if unsafe { ZSTD_isError(got) } != 0 || got != raw.len() {
+            return Err(SnapshotError::InvalidData(
+                "zstd decompression failed".into(),
+            ));
+        }
+        let parsed = parse_and_validate_ram_header(&raw, mem.size())?;
+        let needed = parsed
+            .data_offset
+            .checked_add(parsed.nonzero_pages * PAGE_SIZE)
+            .ok_or(SnapshotError::InvalidBounds("zstd RAM stream overflow"))?;
+        if raw.len() < needed {
+            return Err(SnapshotError::InvalidBounds("truncated zstd RAM payloads"));
+        }
+        let _ = parsed.ram_size;
+        for (idx, &pfn) in parsed.pfns.iter().enumerate() {
+            let src_off = parsed.data_offset + idx * PAGE_SIZE;
+            let Some((ptr, reg_off)) = region_page_ptr(&regions, pfn) else {
+                return Err(SnapshotError::InvalidBounds("zstd PFN out of RAM regions"));
+            };
+            // SAFETY: `ptr + reg_off` points to `PAGE_SIZE` writable bytes inside `GuestMemory`.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(reg_off), PAGE_SIZE) };
+            dst.copy_from_slice(&raw[src_off..src_off + PAGE_SIZE]);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Serializes all `VcpuSnapshot`s into a `VCPU` section payload.

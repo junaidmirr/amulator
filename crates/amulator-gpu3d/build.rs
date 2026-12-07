@@ -2,6 +2,9 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=VIRGLRENDERER_LIB_DIR");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let dist_lib = std::env::var_os("VIRGLRENDERER_LIB_DIR")
         .map(PathBuf::from)

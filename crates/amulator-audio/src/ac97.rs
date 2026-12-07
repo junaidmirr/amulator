@@ -8,7 +8,7 @@ use amulator_devices::snapshot::{
     Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
 };
 use amulator_devices::{Device, PciDevice};
-use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::host::HostAudio;
 

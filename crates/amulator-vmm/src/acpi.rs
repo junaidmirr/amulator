@@ -281,9 +281,13 @@ mod tests {
         assert_eq!(rsdp[0..20].iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
         assert_eq!(rsdp.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
 
-        let mut madt = [0u8; 44 + 16];
+        let mut madt_hdr = [0u8; 8];
+        mem.read_bytes(MADT_ADDR, &mut madt_hdr).unwrap();
+        assert_eq!(&madt_hdr[0..4], b"APIC");
+        let madt_len = u32::from_le_bytes(madt_hdr[4..8].try_into().unwrap()) as usize;
+        assert_eq!(madt_len, 44 + 2 * 8 + 12 + 2 * 10);
+        let mut madt = vec![0u8; madt_len];
         mem.read_bytes(MADT_ADDR, &mut madt).unwrap();
-        assert_eq!(&madt[0..4], b"APIC");
         assert_eq!(madt.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
         assert_eq!(madt[44 + 3], 0);
         assert_eq!(madt[44 + 8 + 3], 1);

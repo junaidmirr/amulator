@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use vm_memory::{Bytes, GuestAddress, GuestMemory as _, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend as _, GuestMemoryMmap};
 
 use crate::error::{Result, VmmError};
 

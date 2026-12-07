@@ -2,6 +2,9 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    if std::env::var_os("CARGO_CFG_UNIX").is_none() {
+        return;
+    }
     if let Ok(output) = Command::new("pkg-config")
         .args(["--libs-only-L", "--libs-only-l", "slirp"])
         .output()

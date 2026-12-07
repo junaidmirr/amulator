@@ -12,23 +12,25 @@ use crate::memory::GuestMemory;
 pub fn host_tsc_hz() -> u64 {
     static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *HZ.get_or_init(|| {
-        let mut freq: u64 = 0;
-        let mut size = std::mem::size_of::<u64>();
-        // SAFETY: `hw.cpufrequency` is a static C string and `freq`/`size` point to stack storage.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                c"hw.cpufrequency".as_ptr(),
-                (&raw mut freq).cast(),
-                &raw mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && freq >= 100_000_000 {
-            freq
-        } else {
-            2_000_000_000
+        #[cfg(target_os = "macos")]
+        {
+            let mut freq: u64 = 0;
+            let mut size = std::mem::size_of::<u64>();
+            // SAFETY: `hw.cpufrequency` is a static C string and `freq`/`size` point to stack storage.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    c"hw.cpufrequency".as_ptr(),
+                    (&raw mut freq).cast(),
+                    &raw mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && freq >= 100_000_000 {
+                return freq;
+            }
         }
+        2_000_000_000
     })
 }
 

@@ -1,4 +1,5 @@
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
@@ -10,6 +11,54 @@ use amulator_devices::snapshot::{
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::device::VirtioDevice;
+
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = (&mut buf, &mut offset);
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            buf = &mut buf[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+}
+
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = (&mut buf, &mut offset);
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_write(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            buf = &buf[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+}
 use crate::queue::{AvailChain, VirtQueue, VIRTIO_RING_F_EVENT_IDX};
 
 const VIRTIO_ID_BLK: u32 = 2;
@@ -323,10 +372,7 @@ fn process_chain(
             if let Some((offset, total_len)) = validated_span(sector, disk_bytes, data_descs, true)
             {
                 scratch.resize(total_len, 0);
-                if file
-                    .read_exact_at(&mut scratch[..total_len], offset)
-                    .is_err()
-                {
+                if read_exact_at(file, &mut scratch[..total_len], offset).is_err() {
                     VIRTIO_BLK_S_IOERR
                 } else {
                     let mut st = VIRTIO_BLK_S_OK;
@@ -374,7 +420,7 @@ fn process_chain(
                     pos += n;
                 }
                 if st == VIRTIO_BLK_S_OK
-                    && file.write_all_at(&scratch[..total_len], offset).is_err()
+                    && write_all_at(file, &scratch[..total_len], offset).is_err()
                 {
                     st = VIRTIO_BLK_S_IOERR;
                 }

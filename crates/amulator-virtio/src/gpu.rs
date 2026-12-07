@@ -10,10 +10,10 @@ use amulator_devices::snapshot::{
 };
 use amulator_display::DisplaySink;
 use amulator_gpu3d::{
-    Gpu3dError, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBackendKind, VirglBox,
+    Gpu3dError, IoVec, ResourceCreateArgs, SendIovecs, Transfer3dArgs, VirglBackendKind, VirglBox,
     VirglLogCallback, VirglService, MAX_SUBMIT_BYTES,
 };
-use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::device::VirtioDevice;
 use crate::queue::{AvailChain, ChainDesc, VirtQueue};
@@ -464,7 +464,7 @@ impl VirtioGpu {
                     let Ok(slice) = self.mem.get_slice(GuestAddress(gpa), len as usize) else {
                         return (RESP_ERR_INVALID_PARAMETER, Vec::new());
                     };
-                    iovs.push(libc::iovec {
+                    iovs.push(IoVec {
                         iov_base: slice.ptr_guard_mut().as_ptr().cast(),
                         iov_len: len as usize,
                     });

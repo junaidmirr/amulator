@@ -8,7 +8,7 @@ use amulator_display::{
     run_window_loop_with_settings, DisplayInputEvent, DisplaySink, EmulatorSettings,
     HeadlessDisplay, WindowDisplaySink,
 };
-use amulator_hv::{HvfHypervisor, Hypervisor};
+use amulator_hv::{HostHypervisor, Hypervisor};
 use amulator_net::PortForward;
 use amulator_vmm::{
     boot_linux_with_display, run_hello_guest, BootConfig, DiskConfig, GpuMode, GuestMode,
@@ -342,6 +342,12 @@ fn drop_guest_caches() {
         .output();
 }
 
+#[cfg(not(unix))]
+fn run_snapshot(_action: SnapshotAction) -> Result<()> {
+    anyhow::bail!("live control-socket snapshot is not yet supported on Windows")
+}
+
+#[cfg(unix)]
 fn run_snapshot(action: SnapshotAction) -> Result<()> {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
@@ -554,7 +560,7 @@ fn run_doctor() -> Result<()> {
         .unwrap_or_else(|| "unknown".into());
     let arch = std::env::consts::ARCH;
 
-    let hv = HvfHypervisor::new();
+    let hv = HostHypervisor::new();
     let hv_supported = hv.is_supported();
     let has_entitlement = check_hypervisor_entitlement();
 
@@ -952,6 +958,7 @@ fn run_android(args: RunArgs) -> Result<()> {
                     .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
                 if ok {
                     std::thread::sleep(std::time::Duration::from_secs(5));
+                    #[cfg(unix)]
                     if !stop_c.load(Ordering::Acquire) {
                         drop_guest_caches();
                         if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock_c) {
@@ -1017,7 +1024,7 @@ fn run_android(args: RunArgs) -> Result<()> {
 }
 
 fn run_test(mode: ModeArg) -> Result<()> {
-    let hv = HvfHypervisor::new();
+    let hv = HostHypervisor::new();
     if !hv.is_supported() {
         bail!("Hypervisor.framework is not supported on this host (kern.hv_support != 1)");
     }
@@ -1078,7 +1085,7 @@ fn parse_display_size(spec: &str) -> Result<(u32, u32)> {
 }
 
 fn run_boot(args: BootArgs) -> Result<()> {
-    let hv = HvfHypervisor::new();
+    let hv = HostHypervisor::new();
     if !hv.is_supported() {
         bail!("Hypervisor.framework is not supported on this host (kern.hv_support != 1)");
     }
@@ -1232,7 +1239,7 @@ fn run_boot(args: BootArgs) -> Result<()> {
     let vmm_handle = std::thread::Builder::new()
         .name("amulator-vmm".to_string())
         .spawn(move || {
-            let hv = HvfHypervisor::new();
+            let hv = HostHypervisor::new();
             let res = boot_linux_with_display(
                 &hv,
                 &kernel,
@@ -1386,11 +1393,14 @@ fn run_boot(args: BootArgs) -> Result<()> {
             DisplayInputEvent::SaveSettings(_) => {}
             DisplayInputEvent::RestartEmulator => {
                 restart_flag.store(true, Ordering::Release);
+                #[cfg(unix)]
                 if let Some(ref sock) = restart_sock {
                     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) {
                         let _ = stream.write_all(b"quit\n");
                     }
                 }
+                #[cfg(not(unix))]
+                let _ = &restart_sock;
                 banner_sink.request_quit();
             }
             other => {
@@ -1415,18 +1425,35 @@ fn run_boot(args: BootArgs) -> Result<()> {
     }
     if restart_requested.load(Ordering::Acquire) {
         if let Ok(exe) = std::env::current_exe() {
-            use std::os::unix::process::CommandExt;
             let saved = EmulatorSettings::load_or_default();
             let next_args = rewrite_restart_args(std::env::args_os().skip(1), &saved);
-            let err = Command::new(exe).args(next_args).exec();
-            eprintln!("[amulator] restart failed: {err}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let err = Command::new(exe).args(next_args).exec();
+                eprintln!("[amulator] restart failed: {err}");
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(err) = Command::new(exe).args(next_args).spawn() {
+                    eprintln!("[amulator] restart failed: {err}");
+                }
+            }
         }
     }
     Ok(())
 }
 
 fn sysctl_str(name: &std::ffi::CStr) -> Option<String> {
-    amulator_hv::hvf::sysctl_string(name)
+    #[cfg(target_os = "macos")]
+    {
+        amulator_hv::hvf::sysctl_string(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
 fn check_hypervisor_entitlement() -> bool {
@@ -1446,9 +1473,12 @@ fn check_hypervisor_entitlement() -> bool {
         || stderr.contains("com.apple.security.hypervisor")
 }
 
+#[cfg(unix)]
 static HAS_ORIG_TERMIOS: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static mut ORIG_TERMIOS: std::mem::MaybeUninit<libc::termios> = std::mem::MaybeUninit::uninit();
 
+#[cfg(unix)]
 extern "C" fn restore_tty_on_signal(_sig: libc::c_int) {
     if HAS_ORIG_TERMIOS.load(Ordering::Acquire) {
         // SAFETY: `ORIG_TERMIOS` was initialized before `HAS_ORIG_TERMIOS` was set to `true`,
@@ -1465,10 +1495,12 @@ extern "C" fn restore_tty_on_signal(_sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 struct RawTerminalGuard {
     active: bool,
 }
 
+#[cfg(unix)]
 impl RawTerminalGuard {
     fn enter() -> Self {
         // SAFETY: `isatty` and `tcgetattr`/`tcsetattr` operate on standard input fd 0.
@@ -1502,6 +1534,7 @@ impl RawTerminalGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         if self.active && HAS_ORIG_TERMIOS.swap(false, Ordering::AcqRel) {
@@ -1515,6 +1548,16 @@ impl Drop for RawTerminalGuard {
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
             }
         }
+    }
+}
+
+#[cfg(not(unix))]
+struct RawTerminalGuard;
+
+#[cfg(not(unix))]
+impl RawTerminalGuard {
+    fn enter() -> Self {
+        Self
     }
 }
 
@@ -1921,6 +1964,7 @@ fn handle_quick_snapshot(sink: &WindowDisplaySink, control: Option<&std::path::P
     };
     let dir = resolve_snapshot_dir(Path::new("quick"));
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) {
         use std::io::{BufRead, BufReader};
         let _ = writeln!(stream, "v1 snapshot save --zstd {}", dir.display());
@@ -1929,6 +1973,11 @@ fn handle_quick_snapshot(sink: &WindowDisplaySink, control: Option<&std::path::P
         sink.set_status_banner(format!("Snapshot: {}", reply.trim()));
     } else {
         sink.set_status_banner("Snapshot failed: control socket unreachable");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+        sink.set_status_banner("Snapshot failed: control socket unsupported on Windows");
     }
 }
 

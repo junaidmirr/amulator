@@ -4,7 +4,7 @@ use amulator_devices::snapshot::{
     Result as SnapResult, Snapshot, SnapshotError, SnapshotReader, SnapshotWriter,
 };
 use thiserror::Error;
-use vm_memory::{Bytes, GuestAddress, GuestMemory};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
@@ -132,7 +132,7 @@ impl VirtQueue {
     }
 
     /// Returns `true` if `avail.idx != next_avail` and the queue is ready.
-    pub fn has_avail<M: GuestMemory>(&self, mem: &M) -> bool {
+    pub fn has_avail<M: GuestMemoryBackend>(&self, mem: &M) -> bool {
         if !self.ready || self.size == 0 || self.size > self.max_size {
             return false;
         }
@@ -144,7 +144,10 @@ impl VirtQueue {
 
     /// Pops the next available descriptor chain if `avail.idx != next_avail`.
     /// Validates every guest pointer, rejects descriptor loops, and rejects over-long chains.
-    pub fn pop_avail<M: GuestMemory>(&mut self, mem: &M) -> Result<Option<AvailChain>, QueueError> {
+    pub fn pop_avail<M: GuestMemoryBackend>(
+        &mut self,
+        mem: &M,
+    ) -> Result<Option<AvailChain>, QueueError> {
         if !self.ready {
             return Err(QueueError::NotReady);
         }
@@ -245,14 +248,14 @@ impl VirtQueue {
         Ok(Some(AvailChain { head_idx, descs }))
     }
 
-    fn write_avail_event<M: GuestMemory>(&self, mem: &M) {
+    fn write_avail_event<M: GuestMemoryBackend>(&self, mem: &M) {
         if let Some(addr) = self.used_addr.checked_add(4 + u64::from(self.size) * 8) {
             let _ = mem.write_slice(&self.next_avail.to_le_bytes(), GuestAddress(addr));
         }
     }
 
     /// Writes a completed chain to the used ring and advances `used.idx`.
-    pub fn push_used<M: GuestMemory>(
+    pub fn push_used<M: GuestMemoryBackend>(
         &mut self,
         mem: &M,
         head_idx: u16,
@@ -291,7 +294,7 @@ impl VirtQueue {
     }
 
     /// Returns `true` if the guest should be notified after advancing `used.idx` from `old_used`.
-    pub fn should_notify<M: GuestMemory>(&self, mem: &M, old_used: u16) -> bool {
+    pub fn should_notify<M: GuestMemoryBackend>(&self, mem: &M, old_used: u16) -> bool {
         if self.next_used == old_used || !self.ready || self.size == 0 {
             return false;
         }
@@ -309,7 +312,7 @@ impl VirtQueue {
     }
 }
 
-fn read_u16<M: GuestMemory>(mem: &M, addr: u64) -> Result<u16, QueueError> {
+fn read_u16<M: GuestMemoryBackend>(mem: &M, addr: u64) -> Result<u16, QueueError> {
     let mut buf = [0u8; 2];
     mem.read_slice(&mut buf, GuestAddress(addr))
         .map_err(|_| QueueError::MemoryOutOfBounds(addr))?;

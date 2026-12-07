@@ -1,5 +1,8 @@
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -244,6 +247,7 @@ pub fn stop_device(paths: &ManagerPaths, id: &str) -> Result<()> {
         DeviceStatus::Stopped => anyhow::bail!("device '{id}' is not running"),
         DeviceStatus::Booting { pid } | DeviceStatus::Running { pid } => pid,
     };
+    #[cfg(unix)]
     if let Ok(sock) = DeviceManager::control_socket_path(paths, id) {
         if let Ok(mut stream) = UnixStream::connect(&sock) {
             let _ = stream.write_all(b"quit\n");
@@ -255,23 +259,32 @@ pub fn stop_device(paths: &ManagerPaths, id: &str) -> Result<()> {
             }
         }
     }
-    if is_pid_alive(pid) {
-        // SAFETY: `pid` was verified alive and belongs to this device's tracked child process.
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
-        for _ in 0..10 {
-            if !is_pid_alive(pid) {
-                break;
+    #[cfg(unix)]
+    {
+        if is_pid_alive(pid) {
+            // SAFETY: `pid` was verified alive and belongs to this device's tracked child process.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            for _ in 0..10 {
+                if !is_pid_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        if is_pid_alive(pid) {
+            // SAFETY: fallback SIGKILL if SIGTERM did not exit within 1s.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
         }
     }
-    if is_pid_alive(pid) {
-        // SAFETY: fallback SIGKILL if SIGTERM did not exit within 1s.
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-        }
+    #[cfg(not(unix))]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .status();
     }
     if let Ok(pid_path) = DeviceManager::pid_file_path(paths, id) {
         let _ = std::fs::remove_file(pid_path);
@@ -298,20 +311,28 @@ pub fn snapshot_device(
     let sock = DeviceManager::control_socket_path(paths, id)?;
     let snap_dir = paths.device_snapshots_dir(id)?.join(snap_name);
     std::fs::create_dir_all(&snap_dir)?;
-    let mut stream = UnixStream::connect(&sock)
-        .with_context(|| format!("failed to connect to {}", sock.display()))?;
-    if zstd {
-        writeln!(stream, "save --zstd {}", snap_dir.display())?;
-    } else {
-        writeln!(stream, "save {}", snap_dir.display())?;
+    #[cfg(not(unix))]
+    {
+        let _ = (sock, snap_dir, zstd);
+        anyhow::bail!("live control-socket snapshot is not yet supported on Windows")
     }
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply)?;
-    let reply = reply.trim().to_string();
-    if !reply.starts_with("OK") {
-        anyhow::bail!("snapshot failed: {reply}");
+    #[cfg(unix)]
+    {
+        let mut stream = UnixStream::connect(&sock)
+            .with_context(|| format!("failed to connect to {}", sock.display()))?;
+        if zstd {
+            writeln!(stream, "save --zstd {}", snap_dir.display())?;
+        } else {
+            writeln!(stream, "save {}", snap_dir.display())?;
+        }
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply)?;
+        let reply = reply.trim().to_string();
+        if !reply.starts_with("OK") {
+            anyhow::bail!("snapshot failed: {reply}");
+        }
+        Ok(reply)
     }
-    Ok(reply)
 }
 
 pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
@@ -436,6 +457,12 @@ pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
     DoctorReport { checks }
 }
 
+#[cfg(not(unix))]
+fn free_space_gb(_path: &Path) -> u64 {
+    0
+}
+
+#[cfg(unix)]
 fn free_space_gb(path: &Path) -> u64 {
     let check_path = if path.exists() {
         path.to_path_buf()

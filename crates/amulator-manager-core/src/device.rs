@@ -292,6 +292,7 @@ impl DeviceManager {
             let _ = std::fs::remove_file(&pid_path);
             return DeviceStatus::Stopped;
         }
+        #[cfg(unix)]
         if let Ok(sock) = Self::control_socket_path(paths, id) {
             if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
                 return DeviceStatus::Running { pid };
@@ -305,6 +306,13 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }

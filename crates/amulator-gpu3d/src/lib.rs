@@ -68,16 +68,28 @@ pub struct Transfer3dArgs {
     pub offset: u64,
 }
 
-/// Wrapper for `Vec<libc::iovec>` sent to the dedicated render thread.
+#[cfg(unix)]
+pub type IoVec = libc::iovec;
+
+#[cfg(not(unix))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IoVec {
+    pub iov_base: *mut c_void,
+    pub iov_len: usize,
+}
+
+/// Wrapper for `Vec<IoVec>` sent to the dedicated render thread.
 /// # Safety
-/// The backing guest memory pointers inside `iovec` must remain valid until
+/// The backing guest memory pointers inside `IoVec` must remain valid until
 /// `resource_detach_iov` or `resource_unref` completes.
 #[derive(Debug)]
-pub struct SendIovecs(pub Vec<libc::iovec>);
+pub struct SendIovecs(pub Vec<IoVec>);
 
-// SAFETY: `libc::iovec` points into VM `GuestMemoryMmap` which is thread-safe and outlives resources.
+// SAFETY: `IoVec` points into VM `GuestMemoryMmap` which is thread-safe and outlives resources.
 unsafe impl Send for SendIovecs {}
 
+#[cfg(target_os = "macos")]
 #[link(name = "virglrenderer")]
 extern "C" {
     fn virgl_renderer_init(
@@ -95,18 +107,18 @@ extern "C" {
     fn virgl_renderer_ctx_detach_resource(ctx_id: c_int, res_handle: c_int);
     fn virgl_renderer_resource_create(
         args: *mut ResourceCreateArgs,
-        iov: *mut libc::iovec,
+        iov: *mut IoVec,
         num_iovs: u32,
     ) -> c_int;
     fn virgl_renderer_resource_unref(res_handle: u32);
     fn virgl_renderer_resource_attach_iov(
         res_handle: c_int,
-        iov: *mut libc::iovec,
+        iov: *mut IoVec,
         num_iovs: c_int,
     ) -> c_int;
     fn virgl_renderer_resource_detach_iov(
         res_handle: c_int,
-        iov: *mut *mut libc::iovec,
+        iov: *mut *mut IoVec,
         num_iovs: *mut c_int,
     );
     fn virgl_renderer_submit_cmd(buffer: *mut c_void, ctx_id: c_int, ndw: c_int) -> c_int;
@@ -118,7 +130,7 @@ extern "C" {
         layer_stride: u32,
         box_: *mut VirglBox,
         offset: u64,
-        iov: *mut libc::iovec,
+        iov: *mut IoVec,
         iovec_cnt: c_int,
     ) -> c_int;
     fn virgl_renderer_transfer_write_iov(
@@ -129,7 +141,7 @@ extern "C" {
         layer_stride: u32,
         box_: *mut VirglBox,
         offset: u64,
-        iov: *mut libc::iovec,
+        iov: *mut IoVec,
         iovec_cnt: u32,
     ) -> c_int;
     fn virgl_renderer_create_fence(client_fence_id: c_int, ctx_id: u32) -> c_int;
@@ -141,6 +153,86 @@ extern "C" {
         free_cb: Option<unsafe extern "C" fn(*mut c_void)>,
     );
 }
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+mod virgl_stub {
+    use super::*;
+    pub unsafe fn virgl_renderer_init(
+        _: *mut c_void,
+        _: c_int,
+        _: *mut VirglRendererCallbacks,
+    ) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_cleanup(_: *mut c_void) {}
+    pub unsafe fn virgl_renderer_poll() {}
+    pub unsafe fn virgl_renderer_get_cap_set(_: u32, _: *mut u32, _: *mut u32) {}
+    pub unsafe fn virgl_renderer_fill_caps(_: u32, _: u32, _: *mut c_void) {}
+    pub unsafe fn virgl_renderer_context_create(_: u32, _: u32, _: *const c_char) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_context_destroy(_: u32) {}
+    pub unsafe fn virgl_renderer_ctx_attach_resource(_: c_int, _: c_int) {}
+    pub unsafe fn virgl_renderer_ctx_detach_resource(_: c_int, _: c_int) {}
+    pub unsafe fn virgl_renderer_resource_create(
+        _: *mut ResourceCreateArgs,
+        _: *mut IoVec,
+        _: u32,
+    ) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_resource_unref(_: u32) {}
+    pub unsafe fn virgl_renderer_resource_attach_iov(_: c_int, _: *mut IoVec, _: c_int) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_resource_detach_iov(_: c_int, _: *mut *mut IoVec, _: *mut c_int) {}
+    pub unsafe fn virgl_renderer_submit_cmd(_: *mut c_void, _: c_int, _: c_int) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_transfer_read_iov(
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: *mut VirglBox,
+        _: u64,
+        _: *mut IoVec,
+        _: c_int,
+    ) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_transfer_write_iov(
+        _: u32,
+        _: u32,
+        _: c_int,
+        _: u32,
+        _: u32,
+        _: *mut VirglBox,
+        _: u64,
+        _: *mut IoVec,
+        _: u32,
+    ) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_create_fence(_: c_int, _: u32) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_resource_get_info(_: c_int, _: *mut VirglResourceInfo) -> c_int {
+        -1
+    }
+    pub unsafe fn virgl_renderer_reset() {}
+    pub unsafe fn virgl_set_log_callback(
+        _: Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_void)>,
+        _: *mut c_void,
+        _: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) {
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+use virgl_stub::*;
 
 #[repr(C)]
 #[derive(Default)]
@@ -1223,7 +1315,7 @@ struct ResourceState {
     format: u32,
     width: u32,
     height: u32,
-    iovecs: Option<Box<[libc::iovec]>>,
+    iovecs: Option<Box<[IoVec]>>,
 }
 
 struct RenderState {
@@ -1358,7 +1450,7 @@ impl RenderState {
         Ok(())
     }
 
-    fn attach_iov(&mut self, res_id: u32, iovs: Vec<libc::iovec>) -> Result<(), Gpu3dError> {
+    fn attach_iov(&mut self, res_id: u32, iovs: Vec<IoVec>) -> Result<(), Gpu3dError> {
         let Some(res) = self.resources.get_mut(&res_id) else {
             return Err(Gpu3dError::InvalidResource(res_id));
         };
@@ -1532,7 +1624,7 @@ impl RenderState {
             .and_then(|px| px.checked_mul(4))
             .ok_or(Gpu3dError::ResourceLimit)?;
         let mut buf = vec![0u8; byte_len];
-        let mut iov = libc::iovec {
+        let mut iov = IoVec {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: byte_len,
         };
@@ -1592,14 +1684,14 @@ impl RenderState {
         if rc != 0 || info.tex_id == 0 {
             return Err(Gpu3dError::Virgl(rc));
         }
-        let w = width.min(res.width).max(1);
-        let h = height.min(res.height).max(1);
+        let _w = width.min(res.width).max(1);
+        let _h = height.min(res.height).max(1);
         #[cfg(target_os = "macos")]
         {
             // SAFETY: `self.renderer.cookie` is valid on the render thread.
             let state = unsafe { &*(self.renderer.cookie as *const CookieState) };
-            let id = state.backend.present_iosurface(info.tex_id, w, h)?;
-            Ok((w, h, id))
+            let id = state.backend.present_iosurface(info.tex_id, _w, _h)?;
+            Ok((_w, _h, id))
         }
         #[cfg(not(target_os = "macos"))]
         Err(Gpu3dError::Virgl(-1))

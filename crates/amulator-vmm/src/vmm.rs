@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::{BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1620,6 +1621,23 @@ fn save_vm_snapshot(
     Ok(())
 }
 
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+fn control_listener_loop(
+    _sock_path: &Path,
+    _control: &VmmControl,
+    _devs: &PlatformDevices,
+    _mem: &GuestMemory,
+    _config: &BootConfig,
+    _wake_gate: &VcpuWakeGate,
+    _shutdown: &AtomicBool,
+    _display_sink: Option<&Arc<dyn DisplaySink>>,
+    _kbd_handle: Option<&amulator_virtio::InputEventHandle>,
+    _gpu_rotate: Option<&amulator_virtio::gpu::GpuRotateHandle>,
+) {
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn control_listener_loop(
     sock_path: &Path,
@@ -1668,6 +1686,7 @@ fn control_listener_loop(
     let _ = std::fs::remove_file(sock_path);
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn handle_control_client(
     mut stream: UnixStream,

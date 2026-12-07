@@ -1,6 +1,32 @@
 //! Safe network backend abstraction (`NetBackend`) and `libslirp` NAT/DHCP/DNS backend.
 
+#[cfg(unix)]
 pub mod slirp;
+
+#[cfg(not(unix))]
+pub mod slirp {
+    use crate::{NetBackend, NetError, PortForward, Result};
+
+    pub struct SlirpBackend;
+
+    impl SlirpBackend {
+        pub fn new(_forwards: &[PortForward]) -> Result<Self> {
+            Err(NetError::SlirpInit)
+        }
+
+        pub fn set_rx_waker(&mut self, _waker: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+    }
+
+    impl NetBackend for SlirpBackend {
+        fn send_frame(&mut self, _frame: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn recv_frame(&mut self) -> Option<Vec<u8>> {
+            None
+        }
+        fn set_rx_waker(&mut self, _waker: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+    }
+}
 
 use std::collections::VecDeque;
 use std::sync::Arc;
