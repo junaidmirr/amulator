@@ -1,5 +1,7 @@
 pub mod device;
+pub mod ext2;
 pub mod image;
+pub mod iso;
 pub mod paths;
 pub mod profile;
 pub mod runner;

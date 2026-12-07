@@ -111,8 +111,10 @@ pub fn ensure_device_disk(paths: &ManagerPaths, dev: &DeviceConfig) -> Result<Pa
         }
         return Ok(disk_path);
     }
-    let mke2fs = find_mke2fs()
-        .ok_or_else(|| anyhow::anyhow!("mke2fs not found; install with: brew install e2fsprogs"))?;
+    let Some(mke2fs) = find_mke2fs() else {
+        crate::ext2::format_ext2_image(&disk_path, dev.data_disk_size_mb * 1024 * 1024)?;
+        return Ok(disk_path);
+    };
     let f = std::fs::File::create(&disk_path)?;
     f.set_len(dev.data_disk_size_mb * 1024 * 1024)?;
     let out = Command::new(mke2fs)
@@ -475,16 +477,34 @@ pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
         });
     }
 
-    // 4. mke2fs (e2fsprogs)
+    // 4. mke2fs (e2fsprogs) / built-in data disk formatter
     let mke2fs = find_mke2fs();
     checks.push(DoctorCheck {
-        name: "e2fsprogs (mke2fs)".into(),
-        ok: mke2fs.is_some(),
+        name: if cfg!(target_os = "windows") {
+            "Data Disk Formatter".into()
+        } else {
+            "e2fsprogs (mke2fs)".into()
+        },
+        ok: if cfg!(target_os = "windows") {
+            true
+        } else {
+            mke2fs.is_some()
+        },
         detail: mke2fs
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "mke2fs not found".into()),
-        fix_hint: "Install with: brew install e2fsprogs".into(),
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "windows") {
+                    "built-in ext2 formatter (mke2fs.exe optional)".into()
+                } else {
+                    "mke2fs not found".into()
+                }
+            }),
+        fix_hint: if cfg!(target_os = "windows") {
+            String::new()
+        } else {
+            "Install with: brew install e2fsprogs".into()
+        },
     });
 
     // 5. adb
@@ -493,8 +513,11 @@ pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
         name: "Android Debug Bridge (adb)".into(),
         ok: adb.is_some(),
         detail: adb.unwrap_or_else(|| "adb not found (optional)".into()),
-        fix_hint: "Install Android platform-tools or brew install --cask android-platform-tools"
-            .into(),
+        fix_hint: if cfg!(target_os = "windows") {
+            "Install Android platform-tools (adb.exe) and add it to PATH.".into()
+        } else {
+            "Install Android platform-tools or brew install --cask android-platform-tools".into()
+        },
     });
 
     // 6. Disk space
@@ -509,9 +532,45 @@ pub fn run_doctor(paths: &ManagerPaths) -> DoctorReport {
     DoctorReport { checks }
 }
 
-#[cfg(not(unix))]
-fn free_space_gb(_path: &Path) -> u64 {
-    0
+#[cfg(windows)]
+fn free_space_gb(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let mut check_path = path.to_path_buf();
+    while !check_path.exists() {
+        let Some(parent) = check_path.parent() else {
+            break;
+        };
+        check_path = parent.to_path_buf();
+    }
+    let wide: Vec<u16> = check_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `avail` is a valid stack `u64`.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        avail / (1024 * 1024 * 1024)
+    }
 }
 
 #[cfg(unix)]

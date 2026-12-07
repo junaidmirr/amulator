@@ -10,11 +10,26 @@ pub struct ManagerPaths {
 
 impl ManagerPaths {
     pub fn default_macos() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Self {
-            root: home.join("Library/Application Support/Amulator"),
+        #[cfg(target_os = "windows")]
+        {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData\\Local"))
+                })
+                .unwrap_or_else(std::env::temp_dir);
+            return Self {
+                root: base.join("Amulator"),
+            };
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            Self {
+                root: home.join("Library/Application Support/Amulator"),
+            }
         }
     }
 

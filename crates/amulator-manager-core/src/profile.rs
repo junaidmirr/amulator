@@ -94,6 +94,12 @@ pub fn profile_cmdline_args(profile: &DeviceProfile, resolution: &str, dpi: u32)
 
 /// Idempotently patches an Android-x86/BlissOS `initrd.img` to apply `AMULATOR_*` profile
 /// properties into `default.prop` and `/system/build.prop` before `switch_root`.
+#[cfg(not(unix))]
+pub fn ensure_initrd_profile_hook(_initrd_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn ensure_initrd_profile_hook(initrd_path: &std::path::Path) -> Result<()> {
     let check = std::process::Command::new("bash")
         .arg("-c")

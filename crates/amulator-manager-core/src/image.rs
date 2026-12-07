@@ -427,20 +427,13 @@ impl ImageRegistry {
 
         if !dir.join("kernel").exists() || !dir.join("initrd.img").exists() {
             on_progress("Extracting kernel & initrd.img...", 0, 0);
-            let status = std::process::Command::new("tar")
-                .arg("-xf")
-                .arg(&iso_path)
-                .arg("-C")
-                .arg(&dir)
-                .args(["kernel", "initrd.img"])
-                .status()
-                .context("failed to run tar")?;
-            if !status.success() {
-                anyhow::bail!(
-                    "failed to extract kernel and initrd.img from {}",
-                    img.iso_filename
-                );
-            }
+            crate::iso::extract_root_files(&iso_path, &dir, &["kernel", "initrd.img"])
+                .with_context(|| {
+                    format!(
+                        "failed to extract kernel and initrd.img from {}",
+                        img.iso_filename
+                    )
+                })?;
         }
 
         on_progress("Patching initrd profile hook...", 0, 0);
@@ -488,25 +481,9 @@ impl ImageRegistry {
                 }
                 // Inspect ISO archive entries safely without executing anything.
                 on_progress("Inspecting ISO layout...", 0, 0);
-                let list_out = std::process::Command::new("tar")
-                    .arg("-tf")
-                    .arg(src_path)
-                    .output()
-                    .context("failed to list ISO contents with tar")?;
-                if !list_out.status.success() {
-                    anyhow::bail!("unrecognized ISO archive (could not read ISO9660 directory)");
-                }
-                let entries: Vec<&str> = std::str::from_utf8(&list_out.stdout)
-                    .unwrap_or("")
-                    .lines()
-                    .collect();
-                for e in &entries {
-                    validate_relative_subpath(e)?;
-                }
-                let has_kernel = entries.iter().any(|e| *e == "kernel" || *e == "./kernel");
-                let has_initrd = entries
-                    .iter()
-                    .any(|e| *e == "initrd.img" || *e == "./initrd.img");
+                let entries = crate::iso::list_root_entries(src_path)?;
+                let has_kernel = entries.iter().any(|e| e.name == "kernel");
+                let has_initrd = entries.iter().any(|e| e.name == "initrd.img");
                 if !has_kernel || !has_initrd {
                     anyhow::bail!(
                         "ISO does not contain Android-x86 layout (missing top-level kernel and initrd.img)"
@@ -525,16 +502,11 @@ impl ImageRegistry {
                 std::fs::copy(src_path, &dest_iso)?;
 
                 on_progress("Extracting kernel & initrd.img...", 0, 0);
-                let st = std::process::Command::new("tar")
-                    .arg("-xf")
-                    .arg(&dest_iso)
-                    .arg("-C")
-                    .arg(&dest_dir)
-                    .args(["kernel", "initrd.img"])
-                    .status()?;
-                if !st.success() {
+                if let Err(err) =
+                    crate::iso::extract_root_files(&dest_iso, &dest_dir, &["kernel", "initrd.img"])
+                {
                     let _ = std::fs::remove_dir_all(&dest_dir);
-                    anyhow::bail!("failed to extract kernel/initrd.img from ISO");
+                    return Err(err);
                 }
                 let ver = guess_android_version(&iso_name);
                 (
