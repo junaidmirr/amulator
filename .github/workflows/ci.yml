@@ -42,16 +42,17 @@ jobs:
           /opt/local/bin/ninja -C /tmp/virglrenderer/build install
 
       - name: Setup ANGLE libraries
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           mkdir -p target/angle-dist
-          EGL_PATH="$(find '/Applications/Google Chrome.app' '/Applications/Microsoft Edge.app' '/Applications/Brave Browser.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
-          if [[ -z "${EGL_PATH}" ]]; then
-            brew install --cask google-chrome
-            EGL_PATH="$(find '/Applications/Google Chrome.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
-          fi
+          EGL_PATH=""
+          while IFS= read -r candidate; do
+            if [[ -n "${candidate}" ]] && ! otool -L "${candidate}" | grep -q 'libmozglue'; then
+              EGL_PATH="${candidate}"
+              break
+            fi
+          done < <(find /Applications -name 'libEGL.dylib' 2>/dev/null || true)
           if [[ -n "${EGL_PATH}" ]]; then
+            echo "Using ANGLE from: ${EGL_PATH}"
             ANGLE_SRC="$(dirname "${EGL_PATH}")"
             cp -L "${ANGLE_SRC}/libEGL.dylib" target/angle-dist/
             cp -L "${ANGLE_SRC}/libGLESv2.dylib" target/angle-dist/
@@ -59,8 +60,14 @@ jobs:
             install_name_tool -id "@rpath/libEGL.dylib" target/angle-dist/libEGL.dylib
             install_name_tool -id "@rpath/libGLESv2.dylib" target/angle-dist/libGLESv2.dylib
           else
-            echo "ERROR: libEGL.dylib not found on runner" >&2
-            exit 1
+            echo "No standalone libEGL.dylib in /Applications; fetching from v0.3.11 release tarball"
+            curl -fsSL https://github.com/junaidmirr/amulator/releases/download/v0.3.11/amulator-0.3.11-macos-x86_64.tar.gz \
+              | tar -xz --strip-components=2 -C target/angle-dist \
+                amulator-0.3.11-macos-x86_64/lib/libEGL.dylib \
+                amulator-0.3.11-macos-x86_64/lib/libGLESv2.dylib
+            chmod u+w target/angle-dist/libEGL.dylib target/angle-dist/libGLESv2.dylib
+            install_name_tool -id "@rpath/libEGL.dylib" target/angle-dist/libEGL.dylib
+            install_name_tool -id "@rpath/libGLESv2.dylib" target/angle-dist/libGLESv2.dylib
           fi
 
       - name: Install Rust stable
