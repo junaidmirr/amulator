@@ -48,7 +48,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           mkdir -p target/angle-dist
-          EGL_PATH="$(find /Applications -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
+          EGL_PATH="$(find '/Applications/Google Chrome.app' '/Applications/Microsoft Edge.app' '/Applications/Brave Browser.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
           if [[ -z "${EGL_PATH}" ]]; then
             brew install --cask google-chrome
             EGL_PATH="$(find '/Applications/Google Chrome.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
