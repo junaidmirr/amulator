@@ -13,7 +13,16 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install native build dependencies
-        run: brew install libslirp zstd libepoxy meson ninja pkg-config
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          for pkg in libslirp zstd libepoxy meson ninja pkg-config; do
+            if ! brew list "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg" || (brew link --overwrite python@3.15 2>/dev/null || true; brew install "$pkg")
+            fi
+          done
 
       - name: Cache virglrenderer
         id: cache-virgl
@@ -30,9 +39,15 @@ jobs:
           ninja -C /tmp/virglrenderer/build install
 
       - name: Setup ANGLE libraries
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           mkdir -p target/angle-dist
-          EGL_PATH="$(find '/Applications/Google Chrome.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
+          EGL_PATH="$(find /Applications -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
+          if [[ -z "${EGL_PATH}" ]]; then
+            brew install --cask google-chrome
+            EGL_PATH="$(find '/Applications/Google Chrome.app' -name 'libEGL.dylib' -print -quit 2>/dev/null || true)"
+          fi
           if [[ -n "${EGL_PATH}" ]]; then
             ANGLE_SRC="$(dirname "${EGL_PATH}")"
             cp -L "${ANGLE_SRC}/libEGL.dylib" target/angle-dist/
