@@ -14,32 +14,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native build dependencies
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          HOMEBREW_NO_INSTALL_UPGRADE: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      - name: Install native build dependencies (MacPorts)
         run: |
-          for pkg in libslirp zstd libepoxy meson ninja pkg-config; do
-            if ! brew list "$pkg" >/dev/null 2>&1; then
-              brew install "$pkg" || (brew link --overwrite python@3.15 2>/dev/null || true; brew install "$pkg")
-            fi
-          done
+          if [[ ! -x /opt/local/bin/port ]]; then
+            PKG_URL="$(curl -fsSL https://api.github.com/repos/macports/macports-base/releases/latest | python3 -c "import json,sys; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if '15-Sequoia.pkg' in a['name']][0])")"
+            curl -fsSL "$PKG_URL" -o /tmp/macports.pkg
+            sudo installer -pkg /tmp/macports.pkg -target /
+            rm -f /tmp/macports.pkg
+          fi
+          sudo /opt/local/bin/port -N selfupdate
+          sudo /opt/local/bin/port -N install libslirp zstd libepoxy meson ninja pkgconfig
+          echo "/opt/local/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=/opt/local/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=/opt/local/lib" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L /opt/local/lib" >> "$GITHUB_ENV"
 
       - name: Cache virglrenderer
         id: cache-virgl
         uses: actions/cache@v4
         with:
           path: /usr/local/opt/virglrenderer
-          key: virglrenderer-1.1.0-macos-x86_64
+          key: virglrenderer-1.1.0-macos-x86_64-macports
 
       - name: Build virglrenderer
         if: steps.cache-virgl.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch 1.1.0 https://gitlab.freedesktop.org/virgl/virglrenderer.git /tmp/virglrenderer
-          meson setup /tmp/virglrenderer/build /tmp/virglrenderer --prefix=/usr/local/opt/virglrenderer -Dtests=false
-          ninja -C /tmp/virglrenderer/build install
+          /opt/local/bin/meson setup /tmp/virglrenderer/build /tmp/virglrenderer --prefix=/usr/local/opt/virglrenderer -Dtests=false
+          /opt/local/bin/ninja -C /tmp/virglrenderer/build install
 
       - name: Setup ANGLE libraries
         env:
