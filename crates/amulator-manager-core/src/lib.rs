@@ -1,4 +1,5 @@
 pub mod device;
+pub mod downloader;
 pub mod ext2;
 pub mod image;
 pub mod iso;

@@ -377,6 +377,7 @@ impl ImageRegistry {
     pub fn download_known(
         paths: &ManagerPaths,
         id: &str,
+        paused: &AtomicBool,
         cancel: &AtomicBool,
         mut on_progress: impl FnMut(&str, u64, u64),
     ) -> Result<ImageConfig> {
@@ -389,31 +390,14 @@ impl ImageRegistry {
         let iso_path = dir.join(&img.iso_filename);
 
         if !iso_path.exists() {
-            on_progress("Downloading ISO...", 0, img.size_bytes);
-            let mut child = std::process::Command::new("curl")
-                .args(["-fL", "-o"])
-                .arg(&iso_path)
-                .arg(&img.source_url)
-                .spawn()
-                .context("failed to spawn curl")?;
-            loop {
-                if cancel.load(Ordering::Acquire) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_file(&iso_path);
-                    anyhow::bail!("download cancelled");
-                }
-                if let Some(st) = child.try_wait()? {
-                    if !st.success() {
-                        let _ = std::fs::remove_file(&iso_path);
-                        anyhow::bail!("curl failed for {}", img.iso_filename);
-                    }
-                    break;
-                }
-                let cur = std::fs::metadata(&iso_path).map(|m| m.len()).unwrap_or(0);
-                on_progress("Downloading ISO...", cur, img.size_bytes);
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
+            crate::downloader::download_file(
+                &img.source_url,
+                &iso_path,
+                img.size_bytes,
+                paused,
+                cancel,
+                |stage, done, total| on_progress(stage, done, total),
+            )?;
         }
 
         let (actual, size) = sha256_file(&iso_path, cancel, |done, total| {

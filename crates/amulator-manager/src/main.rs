@@ -57,6 +57,7 @@ struct WorkerProgress {
     label: String,
     done: u64,
     total: u64,
+    paused: Option<Arc<AtomicBool>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -204,6 +205,8 @@ impl ManagerApp {
         if self.worker_prog.is_some() {
             return;
         }
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_c = paused.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_c = cancel.clone();
         let paths = self.paths.clone();
@@ -213,20 +216,26 @@ impl ManagerApp {
             label: format!("Downloading {id}..."),
             done: 0,
             total: 0,
+            paused: Some(paused),
             cancel,
         });
         std::thread::spawn(move || {
-            let res =
-                ImageRegistry::download_known(&paths, &id, &cancel_c, |stage, done, total| {
+            let res = ImageRegistry::download_known(
+                &paths,
+                &id,
+                &paused_c,
+                &cancel_c,
+                |stage, done, total| {
                     let _ = tx.send(WorkerEvent::Progress {
                         label: stage.to_string(),
                         done,
                         total,
                     });
-                });
+                },
+            );
             let _ = tx.send(WorkerEvent::ImageDone(
                 res.map(|i| format!("{} is ready.", i.name))
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| format!("{e:#}")),
             ));
         });
     }
@@ -244,6 +253,7 @@ impl ManagerApp {
             label: format!("Importing {}...", src.display()),
             done: 0,
             total: 0,
+            paused: None,
             cancel,
         });
         std::thread::spawn(move || {
@@ -284,6 +294,7 @@ impl ManagerApp {
             label: "Running host checks...".into(),
             done: 0,
             total: 0,
+            paused: None,
             cancel: Arc::new(AtomicBool::new(false)),
         });
         std::thread::spawn(move || {
@@ -499,7 +510,11 @@ impl eframe::App for ManagerApp {
         });
 
         if let Some(ref prog) = self.worker_prog {
+            let paused_opt = prog.paused.clone();
             let cancel_flag = prog.cancel.clone();
+            let is_paused = paused_opt
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::Acquire));
             let label = prog.label.clone();
             let done = prog.done;
             let total = prog.total;
@@ -509,8 +524,14 @@ impl eframe::App for ManagerApp {
                     if total > 0 {
                         let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
                         ui.add(egui::ProgressBar::new(frac).show_percentage());
-                    } else {
+                    } else if !is_paused {
                         ui.spinner();
+                    }
+                    if let Some(paused_flag) = paused_opt {
+                        let btn = if is_paused { "Resume" } else { "Pause" };
+                        if ui.button(btn).clicked() {
+                            paused_flag.store(!is_paused, Ordering::Release);
+                        }
                     }
                     if ui.button("Cancel").clicked() {
                         cancel_flag.store(true, Ordering::Release);
